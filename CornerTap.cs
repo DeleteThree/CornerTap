@@ -1,0 +1,744 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+class Pt { public float X, Y; }
+
+// A rectangle on the pad (0..1) and what each gesture in it does.
+// Gesture ids are "fingers-gesture": 1-tap, 2-left, 3-up and so on.
+class Zone {
+    public string Name = "Zone", When = ""; // When is only used while reading version 2 settings
+    public float L, T, R, B;
+    public SortedDictionary<string, string> Act = new SortedDictionary<string, string>();
+    public bool Contains(float x, float y) { return x >= L && x <= R && y >= T && y <= B; }
+    public bool HasSwipe(int fingers) {
+        foreach (string k in Act.Keys) if (k[0] == (char)('0' + fingers) && !k.EndsWith("tap")) return true;
+        return false;
+    }
+    public Zone Clone() { Zone z = (Zone)MemberwiseClone(); z.Act = new SortedDictionary<string, string>(Act); return z; }
+}
+
+// A set of zones and the windows it applies to: everywhere or certain apps, optionally narrowed by window title.
+class Profile {
+    public string Name = "New profile", Apps = "", Title = ""; public bool InApps;
+    public List<Zone> Zones = new List<Zone>();
+    public static bool Blank(string s) { return s.Trim(' ', ';').Length == 0; }
+    // More specific profiles win: app + title, then title, then app, then everywhere.
+    public int Score { get { return (Blank(Title) ? 0 : 2) + (InApps ? 1 : 0); } }
+    public Profile Clone() {
+        Profile p = (Profile)MemberwiseClone(); p.Zones = new List<Zone>(); foreach (Zone z in Zones) p.Zones.Add(z.Clone()); return p;
+    }
+    public bool Matches(string title, string app) {
+        if (InApps) {
+            bool hit = false;
+            foreach (string a0 in Apps.Split(';')) {
+                string a = a0.Trim(); if (a.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) a = a.Substring(0, a.Length - 4);
+                if (a.Length > 0 && string.Equals(a, app, StringComparison.OrdinalIgnoreCase)) hit = true;
+            }
+            if (!hit) return false;
+        }
+        if (Blank(Title)) return true;
+        foreach (string t0 in Title.Split(';')) { string t = t0.Trim(); if (t.Length > 0 && title.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0) return true; }
+        return false;
+    }
+}
+
+class Config {
+    public int TapMs = 350; public float SwipeMin = 0.07f;
+    public List<Profile> Profiles = new List<Profile>();
+    static readonly string[] G = { "tap", "left", "right", "up", "down" };
+
+    public Config Clone() {
+        Config c = new Config(); c.TapMs = TapMs; c.SwipeMin = SwipeMin;
+        foreach (Profile p in Profiles) c.Profiles.Add(p.Clone());
+        return c;
+    }
+    Zone First(Func<Zone, bool> want, Func<Profile, bool> ok) {
+        for (int score = 3; score >= 0; score--) foreach (Profile p in Profiles) {
+            if (p.Score != score) continue;
+            foreach (Zone z in p.Zones) if (want(z)) { if (ok(p)) return z; break; }
+        }
+        return null;
+    }
+    public Zone Find(string g, float x, float y, Func<Profile, bool> ok) {
+        return First(delegate(Zone z) { return z.Act.ContainsKey(g) && z.Contains(x, y); }, ok);
+    }
+    public bool HasSwipe(int fingers, float x, float y, Func<Profile, bool> ok) {
+        return First(delegate(Zone z) { return z.HasSwipe(fingers) && z.Contains(x, y); }, ok) != null;
+    }
+    static float F(string s) { return Math.Max(0, Math.Min(1, float.Parse(s.Trim(), CultureInfo.InvariantCulture) / 100f)); }
+    static string P(float f) { return (f * 100).ToString("0.#", CultureInfo.InvariantCulture); }
+    static void SetRect(Zone z, string[] p, int i) { z.L = F(p[i]); z.T = F(p[i + 1]); z.R = F(p[i + 2]); z.B = F(p[i + 3]); }
+    static void SetAct(Zone z, string g, string keys) {
+        try { if (KeySender.Parse(keys).Count > 0) z.Act[g] = keys; } catch (Exception) { }
+    }
+    static Config Starter() {
+        Config c = new Config(); Profile p = new Profile(); p.Name = p.Title = "YouTube"; c.Profiles.Add(p);
+        Zone a = new Zone(), b = new Zone(), m = new Zone(); a.Name = "Bottom left"; b.Name = "Bottom right"; m.Name = "Bottom centre";
+        a.R = .25f; a.T = b.T = m.T = .75f; a.B = b.B = m.B = 1; b.L = .75f; b.R = 1; m.L = .25f; m.R = .75f;
+        a.Act["1-tap"] = "<"; b.Act["1-tap"] = ">"; m.Act["1-left"] = "j"; m.Act["1-right"] = "l";
+        p.Zones.AddRange(new Zone[] { a, b, m }); return c;
+    }
+    public static Config Load(string path) {
+        if (!File.Exists(path)) return Starter();
+        Config c = new Config(); Profile prof = null; Zone cur = null; List<Zone> loose = new List<Zone>();
+        foreach (string raw in File.ReadAllLines(path)) {
+            string s = raw.Trim(); if (s.Length == 0 || s[0] == '#') continue;
+            if (s == "[profile]") { prof = new Profile(); c.Profiles.Add(prof); cur = null; continue; }
+            if (s == "[zone]") { cur = new Zone(); if (prof != null) prof.Zones.Add(cur); else loose.Add(cur); continue; }
+            int e = s.IndexOf('='); if (e < 0) continue;
+            string k = s.Substring(0, e).Trim().ToLowerInvariant(), v = s.Substring(e + 1).Trim();
+            try {
+                if (cur != null) {
+                    if (k == "name") cur.Name = v; else if (k == "rect") SetRect(cur, v.Split(','), 0); else if (k == "when") cur.When = v;
+                    else if (k.Length > 2 && k[0] >= '1' && k[0] <= '3' && k[1] == '-' && Array.IndexOf(G, k.Substring(2)) >= 0) SetAct(cur, k, v);
+                } else if (prof != null) {
+                    if (k == "name") prof.Name = v; else if (k == "title") prof.Title = v;
+                    else if (k == "apps") { prof.Apps = v; prof.InApps = !Profile.Blank(v); }
+                } else if (k == "tapms") c.TapMs = Math.Max(150, Math.Min(600, int.Parse(v)));
+                else if (k == "swipemin") c.SwipeMin = Math.Max(.05f, Math.Min(.25f, F(v)));
+            } catch (Exception) { }
+        }
+        // Version 2 kept the app or title on each zone: group those into profiles.
+        Dictionary<string, Profile> by = new Dictionary<string, Profile>();
+        foreach (Zone z in loose) {
+            Profile p;
+            if (!by.TryGetValue(z.When, out p)) {
+                p = new Profile(); by[z.When] = p; c.Profiles.Add(p); p.Name = "Everywhere";
+                if (z.When.StartsWith("title:")) p.Name = p.Title = z.When.Substring(6);
+                else if (z.When.StartsWith("app:")) { p.Name = p.Apps = z.When.Substring(4); p.InApps = true; }
+            }
+            z.When = ""; p.Zones.Add(z);
+        }
+        return c;
+    }
+    public string Text() {
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=3\r\n");
+        s.Append("tapms=" + TapMs + "\r\nswipemin=" + P(SwipeMin) + "\r\n");
+        foreach (Profile p in Profiles) {
+            s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n");
+            foreach (Zone z in p.Zones) {
+                s.Append("\r\n[zone]\r\nname=" + z.Name + "\r\nrect=" + P(z.L) + "," + P(z.T) + "," + P(z.R) + "," + P(z.B) + "\r\n");
+                foreach (KeyValuePair<string, string> a in z.Act) s.Append(a.Key + "=" + a.Value + "\r\n");
+            }
+        }
+        return s.ToString();
+    }
+    public void Save(string path) {
+        if (File.Exists(path) && !File.ReadAllText(path).Contains("version=3")) File.Copy(path, Path.ChangeExtension(path, ".v2.ini"), true);
+        string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); File.Copy(tmp, path, true); File.Delete(tmp);
+    }
+}
+
+static class KeySender {
+    [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+    [StructLayout(LayoutKind.Explicit)] struct U { [FieldOffset(0)] public MI mi; [FieldOffset(0)] public KI ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public U u; }
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] i, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char c);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ToUnicode(uint vk, uint scan, byte[] state, StringBuilder buf, int n, uint flags);
+
+    public static readonly string[,] Presets = {
+        { "Play / pause", "MediaPlayPause" }, { "Next track", "MediaNextTrack" }, { "Previous track", "MediaPreviousTrack" },
+        { "Volume up", "VolumeUp" }, { "Volume down", "VolumeDown" }, { "Mute", "VolumeMute" },
+        { "Back", "BrowserBack" }, { "Forward", "BrowserForward" }, { "Next tab", "Ctrl+Tab" }, { "Previous tab", "Ctrl+Shift+Tab" },
+        { "Close tab", "Ctrl+w" }, { "Reopen tab", "Ctrl+Shift+t" }, { "Copy", "Ctrl+c" }, { "Paste", "Ctrl+v" }, { "Undo", "Ctrl+z" },
+        { "Show desktop", "Win+d" }, { "Task view", "Win+Tab" }, { "Next desktop", "Ctrl+Win+Right" }, { "Previous desktop", "Ctrl+Win+Left" },
+        { "Screenshot", "Win+Shift+s" } };
+
+    public static List<ushort> Parse(string keys) {
+        List<ushort> r = new List<ushort>();
+        string[] parts = keys.Length == 1 ? new string[] { keys } : keys.Split('+');
+        foreach (string p0 in parts) {
+            string p = p0.Trim();
+            if (p.Length == 1) {
+                short v = VkKeyScan(p[0]); if (v == -1) throw new Exception("Cannot type key: " + p);
+                int m = (v >> 8) & 0xff;
+                if ((m & 1) != 0) Add(r, 0x10);
+                if ((m & 2) != 0) Add(r, 0x11);
+                if ((m & 4) != 0) Add(r, 0x12);
+                Add(r, (ushort)(v & 0xff));
+            } else {
+                string n = p.ToLowerInvariant();
+                if (n == "ctrl") Add(r, 0x11); else if (n == "shift") Add(r, 0x10); else if (n == "alt") Add(r, 0x12); else if (n == "win") Add(r, 0x5B);
+                else Add(r, (ushort)(int)(Keys)Enum.Parse(typeof(Keys), p, true));
+            }
+        }
+        return r;
+    }
+    static void Add(List<ushort> r, ushort v) { if (!r.Contains(v)) r.Add(v); }
+    static INPUT Make(ushort vk, bool up) {
+        INPUT i = new INPUT(); i.type = 1; i.u.ki.vk = vk; i.u.ki.scan = (ushort)MapVirtualKey(vk, 0);
+        bool ext = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B || (vk >= 0xA6 && vk <= 0xB7);
+        i.u.ki.flags = (up ? 2u : 0u) | (ext ? 1u : 0u); return i;
+    }
+    public static void Send(string keys) {
+        List<ushort> k = Parse(keys); List<INPUT> a = new List<INPUT>();
+        for (int i = 0; i < k.Count; i++) a.Add(Make(k[i], false));
+        for (int i = k.Count - 1; i >= 0; i--) a.Add(Make(k[i], true));
+        SendInput((uint)a.Count, a.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    }
+    // Turns a key press into the text stored in the settings, or null for a modifier on its own.
+    public static string FromPress(Keys data) {
+        Keys k = data & Keys.KeyCode; bool ctrl = (data & Keys.Control) != 0, alt = (data & Keys.Alt) != 0, shift = (data & Keys.Shift) != 0;
+        if (k == Keys.ControlKey || k == Keys.ShiftKey || k == Keys.Menu || k == Keys.LWin || k == Keys.RWin || k == Keys.None) return null;
+        if (!ctrl && !alt && !(k >= Keys.NumPad0 && k <= Keys.Divide)) {
+            byte[] st = new byte[256]; if (shift) st[0x10] = 0x80;
+            StringBuilder b = new StringBuilder(8);
+            if (ToUnicode((uint)k, MapVirtualKey((uint)k, 0), st, b, 8, 0) == 1 && b[0] > 32 && b[0] != 127) return b[0].ToString();
+        }
+        string n = k >= Keys.A && k <= Keys.Z ? k.ToString().ToLowerInvariant() : k.ToString();
+        return (ctrl ? "Ctrl+" : "") + (alt ? "Alt+" : "") + (shift ? "Shift+" : "") + n;
+    }
+    public static string Show(string keys) {
+        for (int i = 0; i < Presets.GetLength(0); i++) if (Presets[i, 1] == keys) return Presets[i, 0];
+        if (keys.Length <= 1) return keys;
+        string[] p = keys.Split('+');
+        for (int i = 0; i < p.Length; i++) {
+            string s = p[i];
+            if (s.Length == 1) s = s.ToUpperInvariant();
+            else if (s.Length == 2 && s[0] == 'D' && char.IsDigit(s[1])) s = s.Substring(1);
+            else if (s == "Oemcomma") s = ","; else if (s == "OemPeriod") s = "."; else if (s == "Oemplus") s = "="; else if (s == "OemMinus") s = "-";
+            else if (s == "Next") s = "Page Down"; else if (s == "Prior" || s == "PageUp") s = "Page Up"; else if (s == "Return") s = "Enter"; else if (s == "Back") s = "Backspace";
+            p[i] = s;
+        }
+        return string.Join("+", p);
+    }
+}
+
+// Which window is in front, and whether a profile applies there.
+static class Front {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    static IntPtr lastH; static uint lastPid; static string lastName = "";
+    static readonly uint Me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+    public static bool Active(Profile p) {
+        IntPtr h = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(h, out pid);
+        if (pid == Me) return false; // never act while our own settings window is in front
+        if (h != lastH || pid != lastPid) {
+            lastH = h; lastPid = pid; lastName = "";
+            try { using (System.Diagnostics.Process q = System.Diagnostics.Process.GetProcessById((int)pid)) lastName = q.ProcessName; } catch (Exception) { }
+        }
+        StringBuilder s = new StringBuilder(512); GetWindowText(h, s, 512);
+        return p.Matches(s.ToString(), lastName);
+    }
+}
+
+// Turns finger positions (0..1) into gestures. No Windows calls, so it can be self-tested.
+class Recognizer {
+    public const int SwipeMs = 500; const float Tall = 1.4f; // the pad is wider than tall
+    public Dictionary<int, Pt> Active = new Dictionary<int, Pt>();
+    public Point Cursor0; public int MaxFingers; public long Start; public float SX, SY, LX, LY; bool moved;
+    public void Update(int id, bool down, float x, float y, long now) {
+        if (!down) { Active.Remove(id); return; }
+        if (Active.Count == 0) { MaxFingers = 0; Start = now; }
+        Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; }
+        p.X = x; p.Y = y;
+        if (Active.Count < MaxFingers) return;
+        float cx = 0, cy = 0; foreach (Pt q in Active.Values) { cx += q.X; cy += q.Y; }
+        LX = cx / Active.Count; LY = cy / Active.Count;
+        if (Active.Count > MaxFingers) { MaxFingers = Active.Count; SX = LX; SY = LY; moved = false; }
+        if (Math.Abs(LX - SX) > 0.04f || Math.Abs(LY - SY) > 0.05f) moved = true;
+    }
+    // True while this touch could still become a swipe with this many fingers.
+    public bool MaybeSwipe(Config c, int fingers, long now, Func<Profile, bool> ok) {
+        return Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
+    }
+    public string Finish(long now, int tapMs, float swipeMin) {
+        if (MaxFingers < 1 || MaxFingers > 3) return null;
+        long d = now - Start; string n = MaxFingers + "-";
+        if (!moved) return d <= tapMs ? n + "tap" : null;
+        float dx = LX - SX, dy = (LY - SY) / Tall;
+        if (d > SwipeMs || Math.Max(Math.Abs(dx), Math.Abs(dy)) < swipeMin) return null;
+        if (Math.Abs(dx) > Math.Abs(dy)) return n + (dx > 0 ? "right" : "left");
+        return n + (dy > 0 ? "down" : "up");
+    }
+}
+
+// Decides which mouse clicks to block. After a zone tap, every click start is blocked until the
+// window ends, so quick repeated taps are covered even if Windows delays the earlier click.
+class ClickGate {
+    public const int WindowMs = 500;
+    long until; int pendingUp;
+    public void Arm(long now) { until = now + WindowMs; }
+    public bool Down(int msg, long now, bool touching) {
+        if (touching || now < until) { pendingUp = msg + 1; return true; }
+        if (pendingUp == msg + 1) pendingUp = 0;
+        return false;
+    }
+    public bool Up(int msg) { if (pendingUp == 0 || msg != pendingUp) return false; pendingUp = 0; return true; }
+}
+
+class Pad {
+    [DllImport("user32.dll", SetLastError = true)] static extern uint GetRawInputDeviceInfo(IntPtr h, uint cmd, IntPtr data, ref uint size);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr pp, byte[] caps);
+    [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int type, byte[] caps, ref ushort len, IntPtr pp);
+    [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage, out uint val, IntPtr pp, byte[] rep, uint len);
+    [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, [Out] ushort[] list, ref uint len, IntPtr pp, byte[] rep, uint rlen);
+    const int OK = 0x00110000;
+    class Finger { public ushort Link; public bool HasX, HasY, HasId; public int X0, X1, Y0, Y1; }
+    IntPtr pp; List<Finger> fingers = new List<Finger>(); int remaining;
+    public Recognizer Rec = new Recognizer(); public string Info = "";
+    public bool Valid { get { return fingers.Count > 0; } }
+    public Pad(IntPtr dev) {
+        uint n = 0; GetRawInputDeviceInfo(dev, 0x20000005, IntPtr.Zero, ref n); if (n == 0) return;
+        pp = Marshal.AllocHGlobal((int)n); GetRawInputDeviceInfo(dev, 0x20000005, pp, ref n);
+        byte[] caps = new byte[64]; if (HidP_GetCaps(pp, caps) != OK) return;
+        ushort cnt = BitConverter.ToUInt16(caps, 48); if (cnt == 0) return;
+        byte[] vc = new byte[72 * cnt]; if (HidP_GetValueCaps(0, vc, ref cnt, pp) != OK) return;
+        SortedDictionary<ushort, Finger> map = new SortedDictionary<ushort, Finger>();
+        for (int i = 0; i < cnt; i++) {
+            int o = i * 72; ushort page = BitConverter.ToUInt16(vc, o), link = BitConverter.ToUInt16(vc, o + 6), us = BitConverter.ToUInt16(vc, o + 56);
+            int lo = BitConverter.ToInt32(vc, o + 40), hi = BitConverter.ToInt32(vc, o + 44);
+            Finger f; if (!map.TryGetValue(link, out f)) { f = new Finger(); f.Link = link; map[link] = f; }
+            if (page == 1 && us == 0x30) { f.HasX = true; f.X0 = lo; f.X1 = hi; }
+            else if (page == 1 && us == 0x31) { f.HasY = true; f.Y0 = lo; f.Y1 = hi; }
+            else if (page == 0x0D && us == 0x51) f.HasId = true;
+        }
+        foreach (Finger f in map.Values) if (f.HasX && f.HasY && f.HasId && f.X1 > f.X0 && f.Y1 > f.Y0) fingers.Add(f);
+        if (Valid) Info = fingers.Count + " finger slots per report, X " + fingers[0].X0 + ".." + fingers[0].X1 + ", Y " + fingers[0].Y0 + ".." + fingers[0].Y1;
+    }
+    public void Report(byte[] r, long now) {
+        uint v; uint len = (uint)r.Length;
+        if (HidP_GetUsageValue(0, 0x0D, 0, 0x54, out v, pp, r, len) != OK) return;
+        if (v > 0) remaining = (int)v;
+        int use = Math.Min(remaining, fingers.Count);
+        for (int i = 0; i < use; i++) {
+            Finger f = fingers[i]; uint id, x, y;
+            if (HidP_GetUsageValue(0, 0x0D, f.Link, 0x51, out id, pp, r, len) != OK) continue;
+            if (HidP_GetUsageValue(0, 1, f.Link, 0x30, out x, pp, r, len) != OK) continue;
+            if (HidP_GetUsageValue(0, 1, f.Link, 0x31, out y, pp, r, len) != OK) continue;
+            ushort[] us = new ushort[16]; uint n = 16; bool tip = false;
+            if (HidP_GetUsages(0, 0x0D, f.Link, us, ref n, pp, r, len) == OK) for (int k = 0; k < n; k++) if (us[k] == 0x42) tip = true;
+            Rec.Update((int)id, tip, ((int)x - f.X0) / (float)(f.X1 - f.X0), ((int)y - f.Y0) / (float)(f.Y1 - f.Y0), now);
+        }
+        remaining -= use;
+    }
+}
+
+// The picture of the trackpad: drag zones to move them, drag edges to resize.
+class PadView : Control {
+    public List<Zone> Zones; public int Sel = -1; public Dictionary<IntPtr, Pad> Pads;
+    public event EventHandler Picked, Edited;
+    const int EL = 1, ET = 2, ER = 4, EB = 8, MOVE = 16; const float MinSize = .08f;
+    int drag; Point from; Zone orig;
+    public PadView() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); }
+    RectangleF Box(Zone z) { return new RectangleF(z.L * (Width - 1), z.T * (Height - 1), (z.R - z.L) * (Width - 1), (z.B - z.T) * (Height - 1)); }
+    int Hit(Zone z, Point p) {
+        RectangleF r = Box(z); int e = Math.Max(6, Width / 80);
+        if (p.X < r.Left - e || p.X > r.Right + e || p.Y < r.Top - e || p.Y > r.Bottom + e) return 0;
+        int h = 0;
+        if (Math.Abs(p.X - r.Left) <= e) h |= EL; else if (Math.Abs(p.X - r.Right) <= e) h |= ER;
+        if (Math.Abs(p.Y - r.Top) <= e) h |= ET; else if (Math.Abs(p.Y - r.Bottom) <= e) h |= EB;
+        return h != 0 ? h : r.Contains(p) ? MOVE : 0;
+    }
+    int Find(Point p, out int hit) {
+        hit = 0;
+        if (Sel >= 0 && Sel < Zones.Count && (hit = Hit(Zones[Sel], p)) != 0) return Sel;
+        for (int i = 0; i < Zones.Count; i++) if (Box(Zones[i]).Contains(p)) { hit = Hit(Zones[i], p); return i; }
+        return -1;
+    }
+    protected override void OnMouseDown(MouseEventArgs e) {
+        int h, i = Find(e.Location, out h); if (i < 0) return;
+        if (i != Sel) { Sel = i; if (Picked != null) Picked(this, EventArgs.Empty); }
+        drag = h; from = e.Location; orig = Zones[i].Clone(); Invalidate();
+    }
+    protected override void OnMouseUp(MouseEventArgs e) { drag = 0; }
+    static float Snap(float v) { return (float)Math.Round(v * 100) / 100f; }
+    static float Lim(float v, float a, float b) { return Math.Max(a, Math.Min(b, v)); }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        if (Zones == null) return;
+        if (drag == 0) {
+            int h; Find(e.Location, out h);
+            Cursor = h == MOVE ? Cursors.SizeAll : h == (EL | ET) || h == (ER | EB) ? Cursors.SizeNWSE : h == (ER | ET) || h == (EL | EB) ? Cursors.SizeNESW
+                : (h & (EL | ER)) != 0 ? Cursors.SizeWE : h != 0 ? Cursors.SizeNS : Cursors.Default;
+            return;
+        }
+        Zone z = Zones[Sel]; float dx = (e.X - from.X) / (float)Width, dy = (e.Y - from.Y) / (float)Height;
+        if (drag == MOVE) {
+            float w = orig.R - orig.L, h = orig.B - orig.T;
+            z.L = Snap(Lim(orig.L + dx, 0, 1 - w)); z.R = Math.Min(1, z.L + w); z.T = Snap(Lim(orig.T + dy, 0, 1 - h)); z.B = Math.Min(1, z.T + h);
+        } else {
+            if ((drag & EL) != 0) z.L = Snap(Lim(orig.L + dx, 0, orig.R - MinSize));
+            if ((drag & ER) != 0) z.R = Snap(Lim(orig.R + dx, orig.L + MinSize, 1));
+            if ((drag & ET) != 0) z.T = Snap(Lim(orig.T + dy, 0, orig.B - MinSize));
+            if ((drag & EB) != 0) z.B = Snap(Lim(orig.B + dy, orig.T + MinSize, 1));
+        }
+        if (Edited != null) Edited(this, EventArgs.Empty);
+        Invalidate();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; g.Clear(Color.FromArgb(244, 245, 247)); g.SmoothingMode = SmoothingMode.AntiAlias;
+        if (Zones == null) return;
+        for (int pass = 0; pass < 2; pass++) for (int i = Zones.Count - 1; i >= 0; i--) {
+            bool s = i == Sel; if (s != (pass == 1)) continue;
+            Zone z = Zones[i]; RectangleF r = Box(z);
+            using (Brush b = new SolidBrush(s ? Color.FromArgb(90, 0, 103, 192) : Color.FromArgb(70, 100, 116, 139))) g.FillRectangle(b, r);
+            using (Pen p = new Pen(s ? Color.FromArgb(0, 103, 192) : Color.FromArgb(130, 140, 155), s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+            StringBuilder t = new StringBuilder(z.Name);
+            foreach (KeyValuePair<string, string> a in z.Act) t.Append("\n" + a.Key.Substring(0, 1) + "\u00d7 " + a.Key.Substring(2) + "  " + KeySender.Show(a.Value));
+            using (StringFormat f = new StringFormat()) { f.Trimming = StringTrimming.EllipsisCharacter; g.DrawString(t.ToString(), Font, Brushes.Black, RectangleF.Inflate(r, -6, -6), f); }
+            if (s) foreach (PointF c in new PointF[] { new PointF(r.Left, r.Top), new PointF(r.Right, r.Top), new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Bottom) })
+                using (Brush b = new SolidBrush(Color.FromArgb(0, 103, 192))) g.FillRectangle(b, c.X - 4, c.Y - 4, 8, 8);
+        }
+        using (Pen p = new Pen(Color.FromArgb(150, 155, 165))) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        int d = Width / 24;
+        if (Pads != null) foreach (Pad p in Pads.Values) foreach (Pt t in p.Rec.Active.Values) g.FillEllipse(Brushes.OrangeRed, t.X * Width - d / 2, t.Y * Height - d / 2, d, d);
+    }
+}
+
+class KeyBox : TextBox {
+    public string Keys0 = ""; public event EventHandler Captured;
+    public KeyBox() { ReadOnly = true; BackColor = Color.White; TextAlign = HorizontalAlignment.Center; }
+    protected override bool ProcessCmdKey(ref Message m, Keys data) {
+        string s = KeySender.FromPress(data);
+        if (s != null) { Keys0 = s; Text = KeySender.Show(s); if (Captured != null) Captured(this, EventArgs.Empty); }
+        return true;
+    }
+}
+
+class ActionDialog : Form {
+    public string Result; KeyBox box = new KeyBox(); ComboBox list = new ComboBox(); bool busy;
+    public ActionDialog(string gesture, string current) {
+        SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
+        Text = gesture; ClientSize = new Size(360, 206); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        Label a = new Label(); a.Text = "Click the box, then press the key or shortcut:"; a.SetBounds(16, 14, 330, 20);
+        box.SetBounds(16, 38, 328, 26);
+        Label b = new Label(); b.Text = "Or choose a common action:"; b.SetBounds(16, 78, 330, 20);
+        list.SetBounds(16, 102, 328, 26); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
+        for (int i = 0; i < KeySender.Presets.GetLength(0); i++) list.Items.Add(KeySender.Presets[i, 0]);
+        Button ok = new Button(), rm = new Button(), no = new Button();
+        rm.Text = "Remove action"; rm.SetBounds(16, 158, 120, 32); rm.Enabled = current.Length > 0; rm.Click += delegate { Result = ""; DialogResult = DialogResult.OK; };
+        ok.Text = "OK"; ok.SetBounds(172, 158, 82, 32); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
+        no.Text = "Cancel"; no.SetBounds(262, 158, 82, 32); no.DialogResult = DialogResult.Cancel;
+        box.Keys0 = current; box.Text = KeySender.Show(current);
+        for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
+        list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); };
+        box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; };
+        Controls.AddRange(new Control[] { box, a, b, list, rm, ok, no }); ActiveControl = box;
+        ResumeLayout(false); PerformLayout();
+    }
+}
+
+class SettingsForm : Form {
+    public static readonly Font UiFont = new Font("Segoe UI", 9f);
+    static readonly string[] G = { "tap", "left", "right", "up", "down" }, GN = { "Tap", "Swipe left", "Swipe right", "Swipe up", "Swipe down" }, FN = { "One finger", "Two fingers", "Three fingers" };
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
+    Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1;
+    ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(); Button[,] act = new Button[5, 3];
+    PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); Label swipeL = new Label(), tapL = new Label(), live = new Label(); CheckBox startup = new CheckBox();
+
+    Label L(string t, int x, int y, int w, int h) { Label l = new Label(); l.Text = t; l.SetBounds(x, y, w, h); Controls.Add(l); return l; }
+    void Put(Control c, int x, int y, int w, int h) { c.SetBounds(x, y, w, h); Controls.Add(c); }
+    void Btn(Button b, string t, int x, int y, int w) { b.Text = t; Put(b, x, y, w, 28); }
+
+    public SettingsForm(Config c, string iniPath, Dictionary<IntPtr, Pad> pads, Action<Config> onSave) {
+        cfg = c.Clone(); ini = iniPath; saved = onSave;
+        SuspendLayout(); Font = UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
+        Text = "CornerTap settings"; ClientSize = new Size(1000, 690); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen;
+
+        L("Profile", 16, 17, 60, 20); profs.DropDownStyle = ComboBoxStyle.DropDownList; Put(profs, 80, 14, 310, 26);
+        Button padd = new Button(); Btn(padd, "New profile", 400, 12, 100); Btn(pdup, "Duplicate", 508, 12, 90); Btn(pdel, "Delete profile", 606, 12, 110);
+        L("Name", 16, 53, 60, 20); Put(pname, 80, 50, 310, 26);
+        L("Active", 410, 53, 50, 20); mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "In these apps" }); Put(mode, 464, 50, 150, 26);
+        Put(apps, 624, 50, 252, 26); Btn(pick, "Pick an app", 884, 48, 100);
+        L("Only when the window title contains (optional)", 410, 87, 290, 20); Put(title, 704, 84, 280, 26);
+        Label line = L("", 16, 122, 968, 2); line.BorderStyle = BorderStyle.Fixed3D;
+
+        L("Zones in this profile. Drag a zone to move it. Drag its edges or corners to resize it.", 16, 134, 560, 20);
+        view.Pads = pads; Put(view, 16, 158, 560, 328);
+        live.Text = "Touch the trackpad to see your fingers here. No actions are sent while this window is in front."; Put(live, 16, 492, 560, 20);
+        Btn(add, "Add zone", 16, 518, 100); Btn(dup, "Duplicate", 124, 518, 100); Btn(del, "Delete zone", 232, 518, 100);
+        Put(swipeL, 16, 564, 280, 20); swipe.Minimum = 5; swipe.Maximum = 25; swipe.TickFrequency = 5; Put(swipe, 10, 584, 260, 40);
+        Put(tapL, 310, 564, 270, 20); tap.Minimum = 15; tap.Maximum = 60; tap.TickFrequency = 5; Put(tap, 304, 584, 260, 40);
+        startup.Text = "Start CornerTap when I sign in to Windows"; Put(startup, 16, 644, 320, 24);
+
+        L("Zone", 600, 137, 70, 20); zones.DropDownStyle = ComboBoxStyle.DropDownList; Put(zones, 676, 134, 308, 26);
+        L("Name", 600, 171, 70, 20); Put(name, 676, 168, 308, 26);
+        for (int f = 0; f < 3; f++) L(FN[f], 684 + f * 102, 208, 98, 20);
+        for (int i = 0; i < 5; i++) {
+            L(GN[i], 600, 238 + i * 36, 80, 20);
+            for (int f = 0; f < 3; f++) {
+                Button b = new Button(); b.AutoEllipsis = true; act[i, f] = b; int gi = i, fi = f; b.Click += delegate { EditAction(gi, fi); };
+                Put(b, 682 + f * 102, 231 + i * 36, 98, 32);
+            }
+        }
+        L("If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n\n" +
+          "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.\n\n" +
+          "Three fingers: Windows has its own gestures. Set those to \"Nothing\" in Windows settings, or both will happen.", 600, 424, 384, 130);
+        LinkLabel win = new LinkLabel(); win.Text = "Open Windows touchpad settings"; Put(win, 600, 560, 300, 20);
+        win.LinkClicked += delegate { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } };
+        save.Text = "Save"; Put(save, 786, 640, 94, 34); Button close = new Button(); close.Text = "Close"; Put(close, 890, 640, 94, 34);
+
+        loading = true;
+        swipe.Value = Math.Max(5, Math.Min(25, (int)Math.Round(cfg.SwipeMin * 100))); tap.Value = Math.Max(15, Math.Min(60, cfg.TapMs / 10)); startup.Checked = StartsUp();
+        loading = false; Labels(); Show(cfg.Profiles.Count > 0 ? 0 : -1);
+
+        profs.SelectedIndexChanged += delegate { if (!loading) Show(profs.SelectedIndex); };
+        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
+        pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
+        pdel.Click += delegate {
+            if (Pr.Zones.Count > 0 && MessageBox.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
+        };
+        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; loading = true; profs.Items[pi] = Nm(Pr.Name); loading = false; Dirty(); };
+        mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; Dirty(); };
+        apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; Dirty(); };
+        title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; Dirty(); };
+        pick.Click += delegate { PickApp(); };
+
+        view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
+        zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
+        name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; Dirty(); };
+        add.Click += delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
+        dup.Click += delegate {
+            Zone z = Cur.Clone(); z.Name += " copy"; float w = z.R - z.L, h = z.B - z.T; z.L = Math.Min(1 - w, z.L + .05f); z.R = z.L + w; z.T = Math.Max(0, z.T - .1f); z.B = z.T + h;
+            Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty();
+        };
+        del.Click += delegate { int i = view.Sel; Pr.Zones.RemoveAt(i); Fill(Math.Min(i, Pr.Zones.Count - 1)); Dirty(); };
+        swipe.ValueChanged += delegate { if (loading) return; cfg.SwipeMin = swipe.Value / 100f; Labels(); Dirty(); };
+        tap.ValueChanged += delegate { if (loading) return; cfg.TapMs = tap.Value * 10; Labels(); Dirty(); };
+        startup.CheckedChanged += delegate { Dirty(); };
+        save.Click += delegate { Save(); }; close.Click += delegate { Close(); };
+        FormClosing += delegate(object s, FormClosingEventArgs e) {
+            if (!dirty || e.CloseReason != CloseReason.UserClosing) return;
+            DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
+            if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
+        };
+        save.Enabled = false; ResumeLayout(false); PerformLayout();
+    }
+    Profile Pr { get { return cfg.Profiles[pi]; } }
+    Zone Cur { get { return Pr.Zones[view.Sel]; } }
+    static string Nm(string s) { return s.Length == 0 ? "(no name)" : s; }
+    void Dirty() { dirty = true; save.Enabled = true; view.Invalidate(); }
+    void Labels() { swipeL.Text = "Shortest swipe, all profiles: " + swipe.Value + "% of the pad"; tapL.Text = "Longest tap, all profiles: " + tap.Value * 10 + " ms"; }
+    void Show(int i) {
+        loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
+        profs.Items.Clear(); foreach (Profile q in cfg.Profiles) profs.Items.Add(Nm(q.Name)); profs.SelectedIndex = i;
+        profs.Enabled = pname.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = pdel.Enabled = add.Enabled = on; apps.Enabled = pick.Enabled = on && p.InApps;
+        pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; apps.Text = p.Apps; title.Text = p.Title;
+        view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
+    }
+    void Fill(int i) {
+        loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
+        bool on = i >= 0; name.Enabled = zones.Enabled = del.Enabled = dup.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
+        for (int g = 0; g < 5; g++) for (int f = 0; f < 3; f++) {
+            string v; bool has = c.Act.TryGetValue((f + 1) + "-" + G[g], out v);
+            act[g, f].Text = has ? KeySender.Show(v).Replace("&", "&&") : "\u2013"; act[g, f].Enabled = on; act[g, f].ForeColor = has ? Color.FromArgb(0, 80, 160) : Color.Gray;
+        }
+        loading = false; view.Invalidate();
+    }
+    void EditAction(int g, int f) {
+        string id = (f + 1) + "-" + G[g], v; if (!Cur.Act.TryGetValue(id, out v)) v = "";
+        using (ActionDialog d = new ActionDialog(FN[f] + ", " + GN[g].ToLowerInvariant(), v)) {
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            if (d.Result.Length == 0) Cur.Act.Remove(id);
+            else { try { KeySender.Parse(d.Result); Cur.Act[id] = d.Result; } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; } }
+        }
+        Fill(view.Sel); Dirty();
+    }
+    void PickApp() {
+        ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> list = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) { try { if (p.MainWindowTitle.Length > 0) list[p.ProcessName] = p.MainWindowTitle; } catch (Exception) { } p.Dispose(); }
+        foreach (KeyValuePair<string, string> a in list) {
+            string app = a.Key, t = a.Value.Length > 50 ? a.Value.Substring(0, 50) + "..." : a.Value; if (app == "CornerTap") continue;
+            m.Items.Add((app + "  (" + t + ")").Replace("&", "&&"), null, delegate {
+                string old = apps.Text.Trim(' ', ';'); apps.Text = old.Length == 0 ? app : old + "; " + app;
+                if (pname.Text == Fresh) pname.Text = char.ToUpperInvariant(app[0]) + app.Substring(1);
+            });
+        }
+        m.Show(pick, new Point(0, pick.Height));
+    }
+    static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
+    bool Save() {
+        foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
+            Show(cfg.Profiles.IndexOf(p)); MessageBox.Show(this, "\"" + Nm(p.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap"); return false;
+        }
+        try {
+            cfg.Save(ini);
+            if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
+                if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
+            }
+        } catch (Exception x) { MessageBox.Show(this, "Could not save: " + x.Message, "CornerTap"); return false; }
+        saved(cfg.Clone()); dirty = false; save.Enabled = false; live.Text = "Saved. Your changes are active now."; return true;
+    }
+    public void Touch() { view.Invalidate(); }
+    public void Gesture(string g, float x, float y) {
+        if (g == null || pi < 0) return;
+        string n = FN[g[0] - '1'] + ", " + GN[Array.IndexOf(G, g.Substring(2))].ToLowerInvariant(); Profile now = Pr;
+        Zone z = cfg.Find(g, x, y, delegate(Profile p) { return p == now; });
+        live.Text = "Last gesture: " + n + (z == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(z.Act[g]));
+    }
+}
+
+class App : Form {
+    [StructLayout(LayoutKind.Sequential)] struct RID { public ushort page, usage; public uint flags; public IntPtr hwnd; }
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RID[] d, uint n, uint size);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr h, uint cmd, byte[] data, ref uint size, uint hdr);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc p, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int c, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string n);
+
+    Dictionary<IntPtr, Pad> pads = new Dictionary<IntPtr, Pad>();
+    Config cfg; string ini; NotifyIcon tray; ToolStripMenuItem on; HookProc proc; IntPtr hook; SettingsForm ui; Func<Profile, bool> active;
+    ClickGate gate = new ClickGate(); long wheelUntil;
+    static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
+
+    static Icon MakeIcon() {
+        using (Bitmap b = new Bitmap(32, 32)) {
+            using (Graphics g = Graphics.FromImage(b)) {
+                g.FillRectangle(Brushes.White, 2, 5, 28, 22); g.FillRectangle(Brushes.DodgerBlue, 2, 18, 9, 9); g.FillRectangle(Brushes.DodgerBlue, 21, 18, 9, 9);
+                using (Pen p = new Pen(Color.FromArgb(60, 70, 85), 2)) g.DrawRectangle(p, 2, 5, 28, 22);
+            }
+            return Icon.FromHandle(b.GetHicon());
+        }
+    }
+    public App(string iniPath) {
+        ini = iniPath; cfg = Config.Load(ini); active = Front.Active;
+        ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.FixedToolWindow; Text = "CornerTap"; Icon = MakeIcon();
+        on = new ToolStripMenuItem("Enabled"); on.Checked = true; on.CheckOnClick = true;
+        ContextMenuStrip m = new ContextMenuStrip(); m.Items.Add("Settings", null, delegate { ShowSettings(); }); m.Items.Add(on);
+        m.Items.Add("Exit", null, delegate { Application.Exit(); });
+        tray = new NotifyIcon(); tray.Icon = Icon; tray.Text = "CornerTap"; tray.ContextMenuStrip = m; tray.Visible = true; tray.DoubleClick += delegate { ShowSettings(); };
+        RID r = new RID(); r.page = 0x0D; r.usage = 5; r.flags = 0x100; r.hwnd = Handle;
+        if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
+        proc = Hook; hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
+        Application.ApplicationExit += delegate { UnhookWindowsHookEx(hook); tray.Visible = false; };
+    }
+    protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
+    void ShowSettings() {
+        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
+        ui.Show(); if (ui.WindowState == FormWindowState.Minimized) ui.WindowState = FormWindowState.Normal; ui.Activate();
+    }
+    // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
+    IntPtr Hook(int code, IntPtr w, IntPtr l) {
+        if (code >= 0 && on.Checked) {
+            int msg = (int)w; long t = Now;
+            if (msg == 0x200) { foreach (Pad p in pads.Values) if (p.Rec.MaybeSwipe(cfg, 1, t, active)) return (IntPtr)1; }
+            else if (msg == 0x20A || msg == 0x20E) {
+                if (t < wheelUntil) return (IntPtr)1;
+                foreach (Pad p in pads.Values) if (p.Rec.MaybeSwipe(cfg, 2, t, active)) return (IntPtr)1;
+            } else if (msg == 0x201 || msg == 0x204 || msg == 0x207) {
+                bool eat = false;
+                foreach (Pad p in pads.Values) {
+                    Recognizer q = p.Rec;
+                    if (q.Active.Count > 0 && t - q.Start <= cfg.TapMs && cfg.Find(q.MaxFingers + "-tap", q.SX, q.SY, active) != null) eat = true;
+                }
+                if (gate.Down(msg, t, eat)) return (IntPtr)1;
+            } else if ((msg == 0x202 || msg == 0x205 || msg == 0x208) && gate.Up(msg)) return (IntPtr)1;
+        }
+        return CallNextHookEx(hook, code, w, l);
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x00FF) { try { Raw(m.LParam); } catch (Exception) { } }
+        base.WndProc(ref m);
+    }
+    void Raw(IntPtr h) {
+        uint hdr = (uint)(8 + 2 * IntPtr.Size), n = 0;
+        GetRawInputData(h, 0x10000003, null, ref n, hdr); if (n == 0) return;
+        byte[] d = new byte[n]; if (GetRawInputData(h, 0x10000003, d, ref n, hdr) != n) return;
+        if (BitConverter.ToUInt32(d, 0) != 2) return;
+        IntPtr dev = IntPtr.Size == 8 ? (IntPtr)BitConverter.ToInt64(d, 8) : (IntPtr)BitConverter.ToInt32(d, 8);
+        Pad p; if (!pads.TryGetValue(dev, out p)) { p = new Pad(dev); pads[dev] = p; }
+        if (!p.Valid) return;
+        int size = BitConverter.ToInt32(d, (int)hdr), count = BitConverter.ToInt32(d, (int)hdr + 4);
+        for (int i = 0; i < count; i++) {
+            byte[] r = new byte[size]; Buffer.BlockCopy(d, (int)hdr + 8 + i * size, r, 0, size);
+            bool was = p.Rec.Active.Count > 0; long t = Now; p.Report(r, t);
+            if (!was && p.Rec.Active.Count > 0) { Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c; }
+            if (was && p.Rec.Active.Count == 0) Done(p.Rec, t);
+        }
+        if (ui != null) ui.Touch();
+    }
+    void Done(Recognizer q, long t) {
+        string g = q.Finish(t, cfg.TapMs, cfg.SwipeMin); if (g == null) return;
+        if (ui != null) ui.Gesture(g, q.SX, q.SY);
+        if (!on.Checked) return;
+        Zone z = cfg.Find(g, q.SX, q.SY, active); if (z == null) return;
+        if (g.EndsWith("tap")) gate.Arm(t);
+        else if (g[0] == '1') SetCursorPos(q.Cursor0.X, q.Cursor0.Y);
+        else if (g[0] == '2') wheelUntil = t + 700;
+        KeySender.Send(z.Act[g]);
+    }
+
+    // ---- self-checks ----
+    [StructLayout(LayoutKind.Sequential)] struct RDL { public IntPtr h; public uint type; }
+    [DllImport("user32.dll")] static extern uint GetRawInputDeviceList([Out] RDL[] l, ref uint n, uint size);
+    static Recognizer Sim(float x, float y, float x2, float y2, int ms, int fingers) {
+        Recognizer q = new Recognizer();
+        for (int i = 0; i < fingers; i++) q.Update(i, true, x + (i - (fingers - 1) / 2f) * .06f, y, i * 10);
+        for (int s = 1; s <= 5; s++) for (int i = 0; i < fingers; i++) q.Update(i, true, x + (x2 - x) * s / 5 + (i - (fingers - 1) / 2f) * .06f, y + (y2 - y) * s / 5, ms * s / 6);
+        for (int i = 0; i < fingers; i++) q.Update(i, false, 0, 0, ms);
+        return q;
+    }
+    static int fails;
+    static void Expect(StringBuilder s, string what, string got, string want) { bool ok = got == want; if (!ok) fails++; s.AppendLine((ok ? "ok    " : "FAIL  ") + what + ": " + got + (ok ? "" : " (wanted " + want + ")")); }
+    static string Run(Config c, float x, float y, float x2, float y2, int ms, int fingers) {
+        Recognizer q = Sim(x, y, x2, y2, ms, fingers); string g = q.Finish(ms, c.TapMs, c.SwipeMin); if (g == null) return "none";
+        Zone z = c.Find(g, q.SX, q.SY, delegate { return true; }); return g + (z == null ? "" : " " + z.Act[g]);
+    }
+    static void Check(string iniPath, string outPath) {
+        StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
+        uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
+        foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info); }
+        s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
+        string tmp = outPath + ".ini"; c.Save(tmp); Expect(s, "settings survive save and reload", Config.Load(tmp).Text() == c.Text() ? "same" : "different", "same"); File.Delete(tmp);
+        Config k = new Config(); Zone a = new Zone(); a.T = .7f; a.R = 1; a.B = 1; string[] g = { "tap", "left", "right", "up", "down" };
+        for (int f = 1; f <= 3; f++) foreach (string x in g) a.Act[f + "-" + x] = "x"; Profile kp = new Profile(); kp.Zones.Add(a); k.Profiles.Add(kp);
+        for (int f = 1; f <= 3; f++) {
+            Expect(s, f + " finger tap", Run(k, .5f, .85f, .5f, .85f, 120, f), f + "-tap x");
+            Expect(s, f + " finger left", Run(k, .5f, .85f, .4f, .85f, 200, f), f + "-left x");
+            Expect(s, f + " finger right", Run(k, .5f, .85f, .6f, .85f, 200, f), f + "-right x");
+            Expect(s, f + " finger up", Run(k, .5f, .85f, .5f, .6f, 200, f), f + "-up x");
+            Expect(s, f + " finger down", Run(k, .5f, .75f, .5f, .95f, 200, f), f + "-down x");
+        }
+        Expect(s, "outside every zone", Run(k, .5f, .3f, .5f, .3f, 120, 1), "1-tap"); Expect(s, "slow move", Run(k, .5f, .85f, .7f, .85f, 900, 1), "none"); Expect(s, "long touch", Run(k, .5f, .85f, .5f, .85f, 900, 1), "none");
+        Config pc = new Config(); string[,] defs = { { "", "", "everywhere" }, { "firefox.exe; chrome", "", "firefox" }, { "firefox", "Gmail", "gmail" }, { "firefox", "YouTube", "youtube" } };
+        for (int i = 0; i < 4; i++) {
+            Profile p = new Profile(); p.Apps = defs[i, 0]; p.InApps = p.Apps.Length > 0; p.Title = defs[i, 1]; Zone z = new Zone(); z.R = z.B = 1; z.Act["1-tap"] = defs[i, 2]; if (i == 0) z.Act["2-tap"] = "fallback"; p.Zones.Add(z); pc.Profiles.Add(p);
+        }
+        string[,] wins = { { "Inbox - Gmail - Mozilla Firefox", "firefox", "gmail" }, { "Cats - YouTube - Mozilla Firefox", "Firefox", "youtube" }, { "News - Mozilla Firefox", "firefox", "firefox" }, { "Cats - YouTube - Google Chrome", "chrome", "firefox" }, { "Untitled - Notepad", "notepad", "everywhere" } };
+        for (int i = 0; i < 5; i++) { string wt = wins[i, 0], wa = wins[i, 1]; Expect(s, "profile for " + wt, pc.Find("1-tap", .5f, .5f, delegate(Profile p) { return p.Matches(wt, wa); }).Act["1-tap"], wins[i, 2]); }
+        Expect(s, "undefined gesture falls back", pc.Find("2-tap", .5f, .5f, delegate(Profile p) { return p.Matches("Inbox - Gmail", "firefox"); }).Act["2-tap"], "fallback");
+        for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { try { KeySender.Parse(KeySender.Presets[i, 1]); } catch (Exception) { Expect(s, "preset " + KeySender.Presets[i, 0], "bad", "good"); } }
+        Expect(s, "captured keys", KeySender.FromPress(Keys.Shift | Keys.Oemcomma) + " " + KeySender.FromPress(Keys.J) + " " + KeySender.FromPress(Keys.Control | Keys.Right) + " " + KeySender.FromPress(Keys.Space), "< j Ctrl+Right Space");
+        ClickGate q = new ClickGate(); q.Arm(100); bool ok = q.Down(0x201, 110, false); q.Arm(300); ok &= q.Up(0x202); ok &= q.Down(0x201, 310, false); ok &= q.Up(0x202);
+        Expect(s, "double tap clicks", ok ? "blocked" : "leaked", "blocked"); Expect(s, "click a second later", q.Down(0x201, 1300, false) ? "blocked" : "allowed", "allowed");
+        s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
+    }
+    static void Shot(Form f, string path) {
+        f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
+        using (Bitmap b = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height)); b.Save(path, System.Drawing.Imaging.ImageFormat.Png); }
+        f.Dispose();
+    }
+    [STAThread] static void Main(string[] a) {
+        string dir = AppDomain.CurrentDomain.BaseDirectory, ini = Path.Combine(dir, "CornerTap.ini"), arg = a.Length > 0 ? a[0] : "";
+        if (arg == "--check") { string o = Path.Combine(dir, "check.txt"); try { Check(ini, o); } catch (Exception x) { File.WriteAllText(o, "FAILED " + x); } return; }
+        SetProcessDPIAware(); Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+        if (arg == "--shot") {
+            Shot(new SettingsForm(Config.Load(ini), ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog("One finger, tap", "<"), Path.Combine(dir, "shot2.png")); return;
+        }
+        bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
+            if (!first) { MessageBox.Show("CornerTap is already running. Look for its icon near the clock.", "CornerTap"); return; }
+            try { App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
+            catch (Exception x) { MessageBox.Show(x.Message, "CornerTap"); }
+        }
+    }
+}

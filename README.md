@@ -1,0 +1,65 @@
+# CornerTap
+
+Turn parts of your Windows trackpad into custom buttons and swipe areas, with different actions for different apps and websites.
+
+For example, on YouTube you can tap the bottom corners to change the playback speed and swipe between them to skip back or ahead.
+
+![CornerTap settings window](docs/settings.png)
+
+## What it does
+
+- **Zones:** draw areas on a picture of your trackpad, then move and resize them.
+- **Gestures:** one-, two- and three-finger taps, and swipes left, right, up and down.
+- **Actions:** any key or shortcut, or common actions such as volume, play/pause and switching tabs.
+- **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
+- **Live view:** see your fingers and the last gesture it detected in the settings window.
+
+## Requirements
+
+- 64-bit Windows 10 or 11
+- A precision touchpad. If Windows shows gesture options in its touchpad settings, you most likely have one.
+- .NET Framework 4, which is included with Windows
+
+So far it has only been used on one Windows 10 PC, with a trackpad that identifies itself as an Apple Magic Trackpad 2 and uses Microsoft's built-in driver. Reports from other hardware are welcome.
+
+## Install
+
+1. Download this repository (**Code > Download ZIP**) and unzip it somewhere you want to keep it.
+2. Double-click `build.cmd`. It creates `CornerTap.exe` using the compiler that comes with Windows.
+3. Run `CornerTap.exe`. The settings window opens the first time, with a sample YouTube profile.
+
+After that, CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
+
+To remove it, untick **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
+
+## Which profile is used
+
+If more than one profile fits the active window, the most specific one goes first:
+
+1. App and window title
+2. Window title only
+3. App only
+4. Everywhere
+
+If that profile has no action for a gesture in that spot, the next matching profile is used.
+
+## Known limits
+
+- **Three-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen.
+- **Two-finger swipes:** these may also scroll the page in some apps.
+- **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
+- **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.
+- **Websites:** these are recognised by window title only, not by address.
+- **Text boxes:** if you're typing, an action that sends a letter will type that letter.
+
+## Privacy
+
+CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. It doesn't record them, and it has no network code. Settings are stored in `CornerTap.ini` next to the app.
+
+## Self-check
+
+Run `CornerTap.exe --check` to test gesture detection, profiles and settings with simulated touches. The results are written to `check.txt`, which also includes a copy of your settings.
+
+## License
+
+[MIT](LICENSE)
