@@ -67,7 +67,7 @@ Delete `spike\` first.
 
 **Loader, save.** Accept fingers 1-4 and table names; ignore edges unless 1 finger. Write `version=4`. In `Save`, read the old version from its own `version=` line, not by `Contains`: 3 copies to `CornerTap.v3.ini`, 2 or none to `.v2.ini`.
 
-**Zone.** `HasSwipe(fingers)` counts only Swipe, Diagonal, Edge (today anything but `tap`). Add `static bool InStrip(edge, x, y)`: 5% of width at sides, 7% of height top and bottom (or values from Task 1). `Config.HasSwipe` (holds the pointer) is true for a straight or diagonal swipe, or a set edge whose strip contains the point.
+**Zone.** `HasSwipe(fingers)` counts only Swipe, Diagonal, Edge (today anything but `tap`). Add `static bool InStrip(edge, x, y)`: 5% of width at sides, 7% of height at top, 10% at bottom (tested in Task 1). `Config.HasSwipe` (holds the pointer) is true for a straight or diagonal swipe, or a set edge whose strip contains the point.
 
 **Recognizer.** Fingers 1-4; five give nothing. `Finish(now, tapMs, swipeMin)` returns `string[]` candidate ids, preferred first, or null. Tap: `{n-tap}`. Movement keeps the 500 ms limit. With `dx`, `dy = (LY-SY)/Tall`, in this order:
 1. Edge (1 finger): `SX,SY` in a strip, main direction inward, `max(|dx|,|dy|) >= swipeMin`. In corners the main direction picks.
@@ -134,7 +134,7 @@ Delete `spike\` first.
 
 **Dialog.** `ActionDialog` gets Fingers and Gesture combos above the key box and common actions; OK, Cancel (no "Remove action"). Edit opens filled in; changing fingers or gesture removes the old id. Offer edges only for one finger and only those the zone overlaps (plus the edited row's). Empty keys on OK changes nothing. Keep the `KeySender.Parse` error. Note lines:
 - another action on this id: "Already set: <action>. OK replaces it."
-- Double tap: "Single taps here will wait 0.3 s."
+- Double tap: "Single taps here will wait 0.3 s. Tap-and-drag will not work here."
 - Hold: "A finger resting here can trigger this."
 - Four fingers, known pad maximum below 4: "This trackpad reports up to 3 fingers." (still selectable)
 
@@ -142,7 +142,7 @@ Delete `spike\` first.
 
 **Pad picture.** Same order, lines like `1x double tap  Play / pause`, ending "..." when the zone is full.
 
-**README.** Update the gesture list and four-finger warning. Add limits: single taps wait where a double tap is set; a resting finger can trigger a hold; edge swipes need a zone at the rim; some trackpads can't report four fingers; an older CornerTap drops new gestures if it saves.
+**README.** Update the gesture list and four-finger warning. Add limits: single taps wait, and tap-and-drag does not work, where a double tap is set (do not try to fix this); a resting finger can trigger a hold; edge swipes need a zone at the rim; some trackpads can't report four fingers; an older CornerTap drops new gestures if it saves.
 
 **Screenshot (required: layout can't be checked otherwise).** Update `--shot` for the new dialog, with a few sample gestures set there only. Build with no `CornerTap.ini` beside the exe (never delete one without asking). Run `Start-Process -Wait .\CornerTap.exe --shot` at most twice, view `shot1.png` and `shot2.png`, copy `shot1.png` to `docs\settings.png`, delete the shots.
 

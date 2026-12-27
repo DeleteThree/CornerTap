@@ -53,7 +53,7 @@ Example: `4-tap=Win+Tab`, `1-edgeleft=BrowserBack`.
 A movement can fit up to three gestures. Try them in this order: edge, diagonal, straight. A more specific profile still comes first: try all three in it before moving to the next profile (my call).
 
 - **Diagonal:** within 22.5 degrees of a true diagonal, corrected for pad shape as now. Its length is measured along the slant (my call). If no diagonal is set there, today's straight-swipe rule applies unchanged (user).
-- **Edge:** the first reported point is in the rim strip and the main movement is inward. The strip is 5% of the pad's width at the sides and 7% of its height at top and bottom (my call, tune in test 2). The zone must contain that point. If no matching edge swipe is set, it is an ordinary swipe.
+- **Edge:** the first reported point is in the rim strip and the main movement is inward. The strip is 5% of the pad's width at the sides, 7% of its height at the top and 10% at the bottom (tuned in the test build). The zone must contain that point. If no matching edge swipe is set, it is an ordinary swipe.
 - **Corners:** the main direction decides. From the top left corner, mostly right is a left-edge swipe and mostly down is a top-edge swipe (my call).
 - Swipe length and the 0.5 s limit are as today.
 
@@ -82,7 +82,7 @@ A movement can fit up to three gestures. Try them in this order: edge, diagonal,
 - **Diagonals:** the same as straight swipes.
 - **Edges:** hold the pointer only for touches that start in the strip of an edge set in that zone. A zone with only edge swipes leaves the pointer alone elsewhere.
 - Double tap and hold must not count as swipes here. Today's code treats anything but `tap` as one.
-- Tap-and-drag and very quick press-clicks may not work in double-tap zones. Tap zones already do this.
+- Tap-and-drag does not work where a double tap is set (tested; accepted by the user as a limit). Pressing and dragging does. The Add dialog, under Double tap, and the README say so. Very quick press-clicks may not work in tap or double-tap zones.
 
 ### Four fingers and Windows
 
