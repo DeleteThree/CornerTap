@@ -494,8 +494,9 @@ class Pad {
         ushort len = BitConverter.ToUInt16(caps, 8), cnt = BitConverter.ToUInt16(caps, 60); if (len == 0 || cnt == 0) return;
         byte[] vc = new byte[72 * cnt]; if (HidP_GetValueCaps(2, vc, ref cnt, pp) != OK) return;
         uint n = 0; GetRawInputDeviceInfo(dev, 0x20000007, IntPtr.Zero, ref n); if (n == 0) return;
-        IntPtr s = Marshal.AllocHGlobal((int)n); GetRawInputDeviceInfo(dev, 0x20000007, s, ref n);
-        string path = Marshal.PtrToStringAnsi(s); Marshal.FreeHGlobal(s); // the ANSI call, like the others here
+        IntPtr s = Marshal.AllocHGlobal((int)n); uint got = GetRawInputDeviceInfo(dev, 0x20000007, s, ref n);
+        string path = got == uint.MaxValue ? null : Marshal.PtrToStringAnsi(s); Marshal.FreeHGlobal(s); // the ANSI call, like the others here
+        if (path == null) return;
         IntPtr h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (h == new IntPtr(-1)) return;
         for (int i = 0; i < cnt; i++) {
             int o = i * 72; if (BitConverter.ToUInt16(vc, o) != 0x0D || BitConverter.ToUInt16(vc, o + 56) != 0x55) continue;
@@ -747,6 +748,16 @@ static class Conflicts {
 
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
+    const int GestureWidth = 146; // the list column, at 96 DPI
+    // The gesture names too long for that column, which a label would wrap and cut.
+    public static string TooWide() {
+        List<string> r = new List<string>();
+        using (Label l = new Label()) {
+            l.UseCompatibleTextRendering = false; l.Font = UiFont;
+            foreach (GestureDef g in GestureDef.All) { l.Text = g.Label; if (l.PreferredWidth > GestureWidth) r.Add(g.Label + " " + l.PreferredWidth); }
+        }
+        return string.Join(", ", r.ToArray());
+    }
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1;
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
@@ -878,9 +889,9 @@ class SettingsForm : Form {
         foreach (string each in ids) {
             string id = each, warn = z.Warning(id);
             Cell(new Label(), id.Substring(0, 1) + "\u00d7", 0, y + 6, 20, 20, k);
-            Cell(new Label(), GestureDef.All[GestureDef.Index(id)].Label, 20, y + 6, 138, 20, k);
+            Cell(new Label(), GestureDef.All[GestureDef.Index(id)].Label, 20, y + 6, GestureWidth, 20, k);
             Label action = new Label(); action.AutoEllipsis = true; action.ForeColor = Color.FromArgb(0, 80, 160);
-            Cell(action, KeySender.Show(z.Act[id]), 160, y + 6, 96, 20, k);
+            Cell(action, KeySender.Show(z.Act[id]), 168, y + 6, 88, 20, k);
             Button edit = new Button(), remove = new Button();
             // Later, because either one disposes the button that was clicked.
             edit.Click += delegate { BeginInvoke(new MethodInvoker(delegate { EditGesture(id); })); };
@@ -1400,6 +1411,7 @@ class App : Form {
         Expect(s, "no note on the edited gesture", ActionDialog.Notes(z, "2-tap", "2-tap", 3), "");
         Expect(s, "note on four-finger hold", ActionDialog.Notes(z, null, "4-hold", 3), "A finger resting here can trigger this.\nThis trackpad reports up to 3 fingers.");
         Expect(s, "no finger note when unknown or enough", ActionDialog.Notes(z, null, "4-tap", 0) + ActionDialog.Notes(z, null, "4-tap", 5), "");
+        Expect(s, "gesture names fit the list", SettingsForm.TooWide(), "");
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
