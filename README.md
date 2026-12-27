@@ -10,9 +10,10 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 
 - **Zones:** draw areas on a picture of your trackpad, then move and resize them.
 - **Gestures:** one-, two- and three-finger taps, and swipes left, right, up and down.
-- **Actions:** any key or shortcut, or common actions such as volume, play/pause and switching tabs.
+- **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause and switching tabs.
 - **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
 - **Live view:** see your fingers and the last gesture it detected in the settings window.
+- **Gesture warning:** Settings warns you when a gesture you use clashes with one of Windows' own.
 
 ## Requirements
 
@@ -52,7 +53,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 
 ## Known limits
 
-- **Three-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen.
+- **Three-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.

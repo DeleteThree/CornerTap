@@ -148,7 +148,9 @@ static class KeySender {
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ToUnicode(uint vk, uint scan, byte[] state, StringBuilder buf, int n, uint flags);
 
+    public static readonly IntPtr Tag = new IntPtr(0x43544150); // marks our own input so our mouse hook lets it through
     public static readonly string[,] Presets = {
+        { "Left click", "LButton" }, { "Right click", "RButton" }, { "Middle click", "MButton" },
         { "Play / pause", "MediaPlayPause" }, { "Next track", "MediaNextTrack" }, { "Previous track", "MediaPreviousTrack" },
         { "Volume up", "VolumeUp" }, { "Volume down", "VolumeDown" }, { "Mute", "VolumeMute" },
         { "Back", "BrowserBack" }, { "Forward", "BrowserForward" }, { "Next tab", "Ctrl+Tab" }, { "Previous tab", "Ctrl+Shift+Tab" },
@@ -178,14 +180,29 @@ static class KeySender {
     }
     static void Add(List<ushort> r, ushort v) { if (!r.Contains(v)) r.Add(v); }
     static INPUT Make(ushort vk, bool up) {
-        INPUT i = new INPUT(); i.type = 1; i.u.ki.vk = vk; i.u.ki.scan = (ushort)MapVirtualKey(vk, 0);
+        INPUT i = new INPUT();
+        if (vk == 1 || vk == 2 || vk == 4) { // LButton, RButton, MButton are mouse input, not keys
+            uint down = vk == 1 ? 0x02u : vk == 2 ? 0x08u : 0x20u;
+            i.u.mi.flags = up ? down << 1 : down; i.u.mi.extra = Tag; return i;
+        }
+        i.type = 1; i.u.ki.vk = vk; i.u.ki.scan = (ushort)MapVirtualKey(vk, 0);
         bool ext = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x5B || (vk >= 0xA6 && vk <= 0xB7);
         i.u.ki.flags = (up ? 2u : 0u) | (ext ? 1u : 0u); return i;
     }
-    public static void Send(string keys) {
+    static List<INPUT> Build(string keys) {
         List<ushort> k = Parse(keys); List<INPUT> a = new List<INPUT>();
         for (int i = 0; i < k.Count; i++) a.Add(Make(k[i], false));
         for (int i = k.Count - 1; i >= 0; i--) a.Add(Make(k[i], true));
+        return a;
+    }
+    // For the self-check: m = mouse flags, k = key code.
+    public static string Describe(string keys) {
+        List<string> r = new List<string>();
+        foreach (INPUT i in Build(keys)) r.Add(i.type == 0 ? "m" + i.u.mi.flags : "k" + i.u.ki.vk);
+        return string.Join(" ", r.ToArray());
+    }
+    public static void Send(string keys) {
+        List<INPUT> a = Build(keys);
         SendInput((uint)a.Count, a.ToArray(), Marshal.SizeOf(typeof(INPUT)));
     }
     // Turns a key press into the text stored in the settings, or null for a modifier on its own.
@@ -431,6 +448,58 @@ class ActionDialog : Form {
     }
 }
 
+// Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
+static class Conflicts {
+    class Rule {
+        public int Fingers; public bool Swipe, Warn; public string Value;
+        public Rule(int fingers, bool swipe, string value, bool warn) { Fingers = fingers; Swipe = swipe; Value = value; Warn = warn; }
+    }
+    static readonly Rule[] Rules = {
+        new Rule(3, false, "ThreeFingerTapEnabled", true),
+        new Rule(3, true, "ThreeFingerSlideEnabled", true),
+        new Rule(2, true, "PanEnabled", false) // only a note: scrolling should stay on
+    };
+    public const string Unknown = "Can't tell if Windows also uses this. Check its touchpad settings.";
+    public const string Scroll = "Two-finger swipes may still scroll in some apps.";
+
+    public static object Read(string name) {
+        try {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad")) return k == null ? null : k.GetValue(name);
+        } catch (Exception) { return null; }
+    }
+
+    static bool Uses(Zone z, Rule r) { return r.Swipe ? z.HasSwipe(r.Fingers) : z.Act.ContainsKey(r.Fingers + "-tap"); }
+    static string Short(string s) { s = SettingsForm.Nm(s); return s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
+
+    // Empty text means there is nothing to say. warn is false when there is at most the mild note.
+    public static string Evaluate(Config c, Func<string, object> read, out bool warn) {
+        bool taps = false, swipes = false, unknown = false, note = false; int more = 0;
+        List<string> where = new List<string>();        foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
+            bool clash = false;
+            foreach (Rule r in Rules) {
+                if (!Uses(z, r)) continue;
+                object v = read(r.Value); bool known = v is int, on = known && (int)v != 0;
+                if (!r.Warn) { if (on || !known) note = true; }
+                else if (!known) unknown = true;
+                else if (on) { clash = true; if (r.Swipe) swipes = true; else taps = true; }
+            }
+            if (!clash) continue;
+            if (where.Count < 2) where.Add(Short(p.Name) + " > " + Short(z.Name)); else more++;
+        }
+        List<string> lines = new List<string>();
+        if (taps || swipes) {
+            string what = "three-finger " + (taps && swipes ? "taps and swipes" : taps ? "taps" : "swipes");
+            lines.Add("Windows also uses " + what + ".");
+            lines.Add("Both will happen in: " + string.Join(", ", where.ToArray()) + (more > 0 ? ", and " + more + " more" : ""));
+            lines.Add("In Windows, set " + what + " to \"Nothing\"." + (swipes ? " This affects all directions." : ""));
+        }
+        if (unknown) lines.Add(Unknown);
+        if (note) lines.Add(Scroll);
+        warn = taps || swipes || unknown;
+        return string.Join("\n", lines.ToArray());
+    }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     static readonly string[] G = { "tap", "left", "right", "up", "down" }, GN = { "Tap", "Swipe left", "Swipe right", "Swipe up", "Swipe down" }, FN = { "One finger", "Two fingers", "Three fingers" };
@@ -439,6 +508,7 @@ class SettingsForm : Form {
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(); Button[,] act = new Button[5, 3];
     PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); Label swipeL = new Label(), tapL = new Label(), live = new Label(); CheckBox startup = new CheckBox();
+    Panel banner = new Panel(); Label warning = new Label();
 
     Label L(string t, int x, int y, int w, int h) { Label l = new Label(); l.Text = t; l.SetBounds(x, y, w, h); Controls.Add(l); return l; }
     void Put(Control c, int x, int y, int w, int h) { c.SetBounds(x, y, w, h); Controls.Add(c); }
@@ -476,10 +546,12 @@ class SettingsForm : Form {
             }
         }
         L("If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n\n" +
-          "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.\n\n" +
-          "Three fingers: Windows has its own gestures. Set those to \"Nothing\" in Windows settings, or both will happen.", 600, 424, 384, 130);
-        LinkLabel win = new LinkLabel(); win.Text = "Open Windows touchpad settings"; Put(win, 600, 560, 300, 20);
-        win.LinkClicked += delegate { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } };
+          "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.", 600, 416, 384, 72);
+        Put(banner, 600, 488, 384, 150); warning.UseMnemonic = false; warning.AutoEllipsis = true; warning.SetBounds(8, 2, 368, 120); banner.Controls.Add(warning);
+        Button open = new Button(); open.Text = "Open touchpad settings"; open.UseVisualStyleBackColor = true; open.SetBounds(8, 122, 180, 26); banner.Controls.Add(open);
+        open.Click += delegate { OpenTouchpad(); };
+        LinkLabel win = new LinkLabel(); win.Text = "Open Windows touchpad settings"; Put(win, 600, 646, 180, 20);
+        win.LinkClicked += delegate { OpenTouchpad(); };
         save.Text = "Save"; Put(save, 786, 640, 94, 34); Button close = new Button(); close.Text = "Close"; Put(close, 890, 640, 94, 34);
 
         loading = true;
@@ -517,12 +589,19 @@ class SettingsForm : Form {
             DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
             if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
         };
-        save.Enabled = false; ResumeLayout(false); PerformLayout();
+        save.Enabled = false; Warn(); ResumeLayout(false); PerformLayout();
+    }
+    static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
+    // Runs again on activation, so a change made in Windows settings shows on the way back.
+    protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
+    void Warn() {
+        bool amber; string text = Conflicts.Evaluate(cfg, Conflicts.Read, out amber);
+        warning.Text = text; banner.BackColor = amber ? Color.FromArgb(255, 228, 150) : SystemColors.ControlLight; banner.Visible = text.Length > 0;
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
     Zone Cur { get { return Pr.Zones[view.Sel]; } }
-    static string Nm(string s) { return s.Length == 0 ? "(no name)" : s; }
-    void Dirty() { dirty = true; save.Enabled = true; view.Invalidate(); }
+    public static string Nm(string s) { return s.Length == 0 ? "(no name)" : s; }
+    void Dirty() { dirty = true; save.Enabled = true; view.Invalidate(); Warn(); }
     void Labels() { swipeL.Text = "Shortest swipe, all profiles: " + swipe.Value + "% of the pad"; tapL.Text = "Longest tap, all profiles: " + tap.Value * 10 + " ms"; }
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
@@ -629,7 +708,8 @@ class App : Form {
     }
     // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
     IntPtr Hook(int code, IntPtr w, IntPtr l) {
-        if (code >= 0 && on.Checked) {
+        // MSLLHOOKSTRUCT.dwExtraInfo follows a point and three 32-bit fields.
+        if (code >= 0 && on.Checked && Marshal.ReadIntPtr(l, IntPtr.Size == 8 ? 24 : 20) != KeySender.Tag) {
             int msg = (int)w; long t = Now;
             if (msg == 0x200) { foreach (Pad p in pads.Values) if (p.Rec.MaybeSwipe(cfg, 1, t, active)) return (IntPtr)1; }
             else if (msg == 0x20A || msg == 0x20E) {
@@ -694,6 +774,31 @@ class App : Form {
         Recognizer q = Sim(x, y, x2, y2, ms, fingers); string g = q.Finish(ms, c.TapMs, c.SwipeMin); if (g == null) return "none";
         Zone z = c.Find(g, q.SX, q.SY, delegate { return true; }); return g + (z == null ? "" : " " + z.Act[g]);
     }
+    static string Banner(Config c, object value) {
+        bool warn; string t = Conflicts.Evaluate(c, delegate(string n) { return value; }, out warn);
+        return t.Length == 0 ? "nothing" : (warn ? "warning: " : "note: ") + t.Replace("\n", " / ");
+    }
+    static Config Acting(params string[] ids) {
+        Config c = new Config(); Profile p = new Profile(); p.Name = "P"; c.Profiles.Add(p);
+        foreach (string id in ids) { Zone z = new Zone(); z.Name = "Z" + (p.Zones.Count + 1); z.Act[id] = "x"; p.Zones.Add(z); }
+        return c;
+    }
+    static void CheckConflicts(StringBuilder s) {
+        string tap = "warning: Windows also uses three-finger taps. / Both will happen in: P > Z1 / In Windows, set three-finger taps to \"Nothing\".";
+        string swipe = "warning: Windows also uses three-finger swipes. / Both will happen in: P > Z1 / In Windows, set three-finger swipes to \"Nothing\". This affects all directions.";
+        string unknown = "warning: " + Conflicts.Unknown, scroll = "note: " + Conflicts.Scroll;
+        object[] values = { 0, -1, 4, null };
+        string[] ids = { "3-tap", "3-left", "2-left" };
+        string[][] want = { new string[] { "nothing", tap, tap, unknown }, new string[] { "nothing", swipe, swipe, unknown }, new string[] { "nothing", scroll, scroll, scroll } };
+        for (int i = 0; i < 3; i++) for (int v = 0; v < 4; v++) {
+            string what = "conflict " + ids[i] + " value " + (values[v] ?? "missing");
+            Expect(s, what, Banner(Acting(ids[i]), values[v]), want[i][v]);
+            Expect(s, what + ", not configured", Banner(Acting("1-tap", "2-tap"), values[v]), "nothing");
+        }
+        Expect(s, "conflict value of wrong type", Banner(Acting("3-tap"), "1"), unknown);
+        Expect(s, "conflict three zones", Banner(Acting("3-tap", "3-up", "3-tap"), -1),
+            "warning: Windows also uses three-finger taps and swipes. / Both will happen in: P > Z1, P > Z2, and 1 more / In Windows, set three-finger taps and swipes to \"Nothing\". This affects all directions.");
+    }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
         uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
@@ -719,8 +824,11 @@ class App : Form {
         Expect(s, "undefined gesture falls back", pc.Find("2-tap", .5f, .5f, delegate(Profile p) { return p.Matches("Inbox - Gmail", "firefox"); }).Act["2-tap"], "fallback");
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { try { KeySender.Parse(KeySender.Presets[i, 1]); } catch (Exception) { Expect(s, "preset " + KeySender.Presets[i, 0], "bad", "good"); } }
         Expect(s, "captured keys", KeySender.FromPress(Keys.Shift | Keys.Oemcomma) + " " + KeySender.FromPress(Keys.J) + " " + KeySender.FromPress(Keys.Control | Keys.Right) + " " + KeySender.FromPress(Keys.Space), "< j Ctrl+Right Space");
+        Expect(s, "click actions use the mouse", KeySender.Describe("LButton") + " " + KeySender.Describe("RButton") + " " + KeySender.Describe("MButton"), "m2 m4 m8 m16 m32 m64");
+        Expect(s, "modified click", KeySender.Describe("Ctrl+LButton"), "k17 m2 m4 k17");
         ClickGate q = new ClickGate(); q.Arm(100); bool ok = q.Down(0x201, 110, false); q.Arm(300); ok &= q.Up(0x202); ok &= q.Down(0x201, 310, false); ok &= q.Up(0x202);
         Expect(s, "double tap clicks", ok ? "blocked" : "leaked", "blocked"); Expect(s, "click a second later", q.Down(0x201, 1300, false) ? "blocked" : "allowed", "allowed");
+        CheckConflicts(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     static void Shot(Form f, string path) {
