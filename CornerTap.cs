@@ -12,16 +12,57 @@ using Microsoft.Win32;
 
 class Pt { public float X, Y; }
 
+enum GKind { Tap, Double, Hold, Swipe, Diagonal, Edge } // Swipe and later move the finger
+
+// The gesture table. Gesture ids are "fingers-name": 1-tap, 2-left, 4-upright and so on.
+class GestureDef {
+    public string Name, Label; public GKind Kind;
+    GestureDef(string name, string label, GKind kind) { Name = name; Label = label; Kind = kind; }
+    public static readonly string[] FN = { "One finger", "Two fingers", "Three fingers", "Four fingers" };
+    public static readonly GestureDef[] All = {
+        new GestureDef("tap", "Tap", GKind.Tap), new GestureDef("double", "Double tap", GKind.Double), new GestureDef("hold", "Hold", GKind.Hold),
+        new GestureDef("left", "Swipe left", GKind.Swipe), new GestureDef("right", "Swipe right", GKind.Swipe),
+        new GestureDef("up", "Swipe up", GKind.Swipe), new GestureDef("down", "Swipe down", GKind.Swipe),
+        new GestureDef("upleft", "Swipe up-left", GKind.Diagonal), new GestureDef("upright", "Swipe up-right", GKind.Diagonal),
+        new GestureDef("downleft", "Swipe down-left", GKind.Diagonal), new GestureDef("downright", "Swipe down-right", GKind.Diagonal),
+        new GestureDef("edgeleft", "Swipe from left edge", GKind.Edge), new GestureDef("edgeright", "Swipe from right edge", GKind.Edge),
+        new GestureDef("edgetop", "Swipe from top edge", GKind.Edge), new GestureDef("edgebottom", "Swipe from bottom edge", GKind.Edge) };
+    // Where an id's gesture is in the table, or -1.
+    public static int Index(string id) {
+        for (int i = 0; i < All.Length; i++) if (string.CompareOrdinal(id, 2, All[i].Name, 0, int.MaxValue) == 0) return i;
+        return -1;
+    }
+    // Fingers 1-4 and a name from the table; edge swipes are for one finger only.
+    public static bool Valid(string id) {
+        if (id.Length < 3 || id[0] < '1' || id[0] > '4' || id[1] != '-') return false;
+        int i = Index(id); return i >= 0 && (All[i].Kind != GKind.Edge || id[0] == '1');
+    }
+    public static GKind KindOf(string id) { return All[Index(id)].Kind; }
+    public static string Full(string id) { return FN[id[0] - '1'] + ", " + All[Index(id)].Label.ToLowerInvariant(); }
+}
+
 // A rectangle on the pad (0..1) and what each gesture in it does.
-// Gesture ids are "fingers-gesture": 1-tap, 2-left, 3-up and so on.
 class Zone {
     public string Name = "Zone", When = ""; // When is only used while reading version 2 settings
     public float L, T, R, B;
     public SortedDictionary<string, string> Act = new SortedDictionary<string, string>();
     public bool Contains(float x, float y) { return x >= L && x <= R && y >= T && y <= B; }
     public bool HasSwipe(int fingers) {
-        foreach (string k in Act.Keys) if (k[0] == (char)('0' + fingers) && !k.EndsWith("tap")) return true;
+        foreach (string k in Act.Keys) if (k[0] == (char)('0' + fingers) && GestureDef.KindOf(k) >= GKind.Swipe) return true;
         return false;
+    }
+    // True if a touch starting here could be one of this zone's swipes, so the pointer has to be held.
+    public bool HoldsPointer(int fingers, float x, float y) {
+        foreach (string k in Act.Keys) {
+            if (k[0] != (char)('0' + fingers)) continue;
+            GKind kind = GestureDef.KindOf(k);
+            if (kind == GKind.Swipe || kind == GKind.Diagonal || (kind == GKind.Edge && InStrip(k.Substring(2), x, y))) return true;
+        }
+        return false;
+    }
+    // The strip along the rim where an edge swipe has to start.
+    public static bool InStrip(string edge, float x, float y) {
+        return edge == "edgeleft" ? x <= .05f : edge == "edgeright" ? x >= .95f : edge == "edgetop" ? y <= .07f : edge == "edgebottom" && y >= .90f;
     }
     public Zone Clone() { Zone z = (Zone)MemberwiseClone(); z.Act = new SortedDictionary<string, string>(Act); return z; }
 }
@@ -54,7 +95,6 @@ class Profile {
 class Config {
     public int TapMs = 350; public float SwipeMin = 0.07f;
     public List<Profile> Profiles = new List<Profile>();
-    static readonly string[] G = { "tap", "left", "right", "up", "down" };
 
     public Config Clone() {
         Config c = new Config(); c.TapMs = TapMs; c.SwipeMin = SwipeMin;
@@ -72,7 +112,21 @@ class Config {
         return First(delegate(Zone z) { return z.Act.ContainsKey(g) && z.Contains(x, y); }, ok);
     }
     public bool HasSwipe(int fingers, float x, float y, Func<Profile, bool> ok) {
-        return First(delegate(Zone z) { return z.HasSwipe(fingers) && z.Contains(x, y); }, ok) != null;
+        return First(delegate(Zone z) { return z.HoldsPointer(fingers, x, y) && z.Contains(x, y); }, ok) != null;
+    }
+    // The zone holding the start point for the first of these ids it can find. A profile is asked
+    // for all of them before the next one, most specific first.
+    public Zone Resolve(string[] ids, float x, float y, Func<Profile, bool> ok, out string id) {
+        for (int score = 3; score >= 0; score--) foreach (Profile p in Profiles) {
+            if (p.Score != score) continue;
+            foreach (string g in ids) {
+                Zone z = p.Zones.Find(delegate(Zone q) { return q.Act.ContainsKey(g) && q.Contains(x, y); });
+                if (z == null) continue;
+                if (ok(p)) { id = g; return z; }
+                break;
+            }
+        }
+        id = null; return null;
     }
     static float F(string s) { return Math.Max(0, Math.Min(1, float.Parse(s.Trim(), CultureInfo.InvariantCulture) / 100f)); }
     static string P(float f) { return (f * 100).ToString("0.#", CultureInfo.InvariantCulture); }
@@ -99,7 +153,7 @@ class Config {
             try {
                 if (cur != null) {
                     if (k == "name") cur.Name = v; else if (k == "rect") SetRect(cur, v.Split(','), 0); else if (k == "when") cur.When = v;
-                    else if (k.Length > 2 && k[0] >= '1' && k[0] <= '3' && k[1] == '-' && Array.IndexOf(G, k.Substring(2)) >= 0) SetAct(cur, k, v);
+                    else if (GestureDef.Valid(k)) SetAct(cur, k, v);
                 } else if (prof != null) {
                     if (k == "name") prof.Name = v; else if (k == "title") prof.Title = v;
                     else if (k == "apps") { prof.Apps = v; prof.InApps = !Profile.Blank(v); }
@@ -121,7 +175,7 @@ class Config {
         return c;
     }
     public string Text() {
-        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=3\r\n");
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=4\r\n");
         s.Append("tapms=" + TapMs + "\r\nswipemin=" + P(SwipeMin) + "\r\n");
         foreach (Profile p in Profiles) {
             s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n");
@@ -133,7 +187,12 @@ class Config {
         return s.ToString();
     }
     public void Save(string path) {
-        if (File.Exists(path) && !File.ReadAllText(path).Contains("version=3")) File.Copy(path, Path.ChangeExtension(path, ".v2.ini"), true);
+        // Keep a copy of a file from an older version before writing over it.
+        if (File.Exists(path)) {
+            string v = "";
+            foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
+            if (v != "4") File.Copy(path, Path.ChangeExtension(path, v == "3" ? ".v3.ini" : ".v2.ini"), true);
+        }
         string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); File.Copy(tmp, path, true); File.Delete(tmp);
     }
 }
@@ -272,14 +331,22 @@ class Recognizer {
     public bool MaybeSwipe(Config c, int fingers, long now, Func<Profile, bool> ok) {
         return Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
     }
-    public string Finish(long now, int tapMs, float swipeMin) {
-        if (MaxFingers < 1 || MaxFingers > 3) return null;
+    // The gesture ids this touch can count as, preferred first, or null.
+    public string[] Finish(long now, int tapMs, float swipeMin) {
+        if (MaxFingers < 1 || MaxFingers > 4) return null;
         long d = now - Start; string n = MaxFingers + "-";
-        if (!moved) return d <= tapMs ? n + "tap" : null;
-        float dx = LX - SX, dy = (LY - SY) / Tall;
-        if (d > SwipeMs || Math.Max(Math.Abs(dx), Math.Abs(dy)) < swipeMin) return null;
-        if (Math.Abs(dx) > Math.Abs(dy)) return n + (dx > 0 ? "right" : "left");
-        return n + (dy > 0 ? "down" : "up");
+        if (!moved) return d <= tapMs ? new string[] { n + "tap" } : null;
+        if (d > SwipeMs) return null;
+        float dx = LX - SX, dy = (LY - SY) / Tall, ax = Math.Abs(dx), ay = Math.Abs(dy), big = Math.Max(ax, ay);
+        List<string> r = new List<string>();
+        if (MaxFingers == 1 && big >= swipeMin) { // from an edge, moving inward
+            string edge = ax > ay ? (dx > 0 ? "edgeleft" : "edgeright") : (dy > 0 ? "edgetop" : "edgebottom");
+            if (Zone.InStrip(edge, SX, SY)) r.Add(n + edge);
+        }
+        if (Math.Min(ax, ay) >= big * 0.41421356f && Math.Sqrt(dx * dx + dy * dy) >= swipeMin) // within 22.5 degrees of 45
+            r.Add(n + (dy > 0 ? "down" : "up") + (dx > 0 ? "right" : "left"));
+        if (big >= swipeMin) r.Add(n + (ax > ay ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up")));
+        return r.Count > 0 ? r.ToArray() : null;
     }
 }
 
@@ -457,6 +524,8 @@ static class Conflicts {
     static readonly Rule[] Rules = {
         new Rule(3, false, "ThreeFingerTapEnabled", true),
         new Rule(3, true, "ThreeFingerSlideEnabled", true),
+        new Rule(4, false, "FourFingerTapEnabled", true),
+        new Rule(4, true, "FourFingerSlideEnabled", true),
         new Rule(2, true, "PanEnabled", false) // only a note: scrolling should stay on
     };
     public const string Unknown = "Can't tell if Windows also uses this. Check its touchpad settings.";
@@ -468,12 +537,13 @@ static class Conflicts {
         } catch (Exception) { return null; }
     }
 
-    static bool Uses(Zone z, Rule r) { return r.Swipe ? z.HasSwipe(r.Fingers) : z.Act.ContainsKey(r.Fingers + "-tap"); }
+    static bool Uses(Zone z, Rule r) { return r.Swipe ? z.HasSwipe(r.Fingers) : z.Act.ContainsKey(r.Fingers + "-tap") || z.Act.ContainsKey(r.Fingers + "-double"); }
+    static string Kinds(bool taps, bool swipes) { return taps && swipes ? "taps and swipes" : taps ? "taps" : swipes ? "swipes" : ""; }
     static string Short(string s) { s = SettingsForm.Nm(s); return s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
 
     // Empty text means there is nothing to say. warn is false when there is at most the mild note.
     public static string Evaluate(Config c, Func<string, object> read, out bool warn) {
-        bool taps = false, swipes = false, unknown = false, note = false; int more = 0;
+        bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false, note = false; int more = 0;
         List<string> where = new List<string>();        foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
             bool clash = false;
             foreach (Rule r in Rules) {
@@ -481,28 +551,35 @@ static class Conflicts {
                 object v = read(r.Value); bool known = v is int, on = known && (int)v != 0;
                 if (!r.Warn) { if (on || !known) note = true; }
                 else if (!known) unknown = true;
-                else if (on) { clash = true; if (r.Swipe) swipes = true; else taps = true; }
+                else if (on) {
+                    clash = true;
+                    if (r.Fingers == 3) { if (r.Swipe) swipes3 = true; else taps3 = true; }
+                    else { if (r.Swipe) swipes4 = true; else taps4 = true; }
+                }
             }
             if (!clash) continue;
             if (where.Count < 2) where.Add(Short(p.Name) + " > " + Short(z.Name)); else more++;
         }
         List<string> lines = new List<string>();
-        if (taps || swipes) {
-            string what = "three-finger " + (taps && swipes ? "taps and swipes" : taps ? "taps" : "swipes");
+        string three = Kinds(taps3, swipes3), four = Kinds(taps4, swipes4);
+        bool clashes = three.Length > 0 || four.Length > 0;
+        if (clashes) {
+            string what = four.Length == 0 ? "three-finger " + three : three.Length == 0 ? "four-finger " + four
+                : three == four ? "three- and four-finger " + three : "three-finger " + three + ", and four-finger " + four;
             lines.Add("Windows also uses " + what + ".");
             lines.Add("Both will happen in: " + string.Join(", ", where.ToArray()) + (more > 0 ? ", and " + more + " more" : ""));
-            lines.Add("In Windows, set " + what + " to \"Nothing\"." + (swipes ? " This affects all directions." : ""));
+            lines.Add("In Windows, set " + what + " to \"Nothing\"." + (swipes3 || swipes4 ? " This affects all directions." : ""));
         }
         if (unknown) lines.Add(Unknown);
         if (note) lines.Add(Scroll);
-        warn = taps || swipes || unknown;
+        warn = clashes || unknown;
         return string.Join("\n", lines.ToArray());
     }
 }
 
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
-    static readonly string[] G = { "tap", "left", "right", "up", "down" }, GN = { "Tap", "Swipe left", "Swipe right", "Swipe up", "Swipe down" }, FN = { "One finger", "Two fingers", "Three fingers" };
+    static readonly int[] Grid = { 0, 3, 4, 5, 6 }; // table rows the button grid shows
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1;
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
@@ -537,9 +614,9 @@ class SettingsForm : Form {
 
         L("Zone", 600, 137, 70, 20); zones.DropDownStyle = ComboBoxStyle.DropDownList; Put(zones, 676, 134, 308, 26);
         L("Name", 600, 171, 70, 20); Put(name, 676, 168, 308, 26);
-        for (int f = 0; f < 3; f++) L(FN[f], 684 + f * 102, 208, 98, 20);
+        for (int f = 0; f < 3; f++) L(GestureDef.FN[f], 684 + f * 102, 208, 98, 20);
         for (int i = 0; i < 5; i++) {
-            L(GN[i], 600, 238 + i * 36, 80, 20);
+            L(GestureDef.All[Grid[i]].Label, 600, 238 + i * 36, 80, 20);
             for (int f = 0; f < 3; f++) {
                 Button b = new Button(); b.AutoEllipsis = true; act[i, f] = b; int gi = i, fi = f; b.Click += delegate { EditAction(gi, fi); };
                 Put(b, 682 + f * 102, 231 + i * 36, 98, 32);
@@ -614,14 +691,14 @@ class SettingsForm : Form {
         loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
         bool on = i >= 0; name.Enabled = zones.Enabled = del.Enabled = dup.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
         for (int g = 0; g < 5; g++) for (int f = 0; f < 3; f++) {
-            string v; bool has = c.Act.TryGetValue((f + 1) + "-" + G[g], out v);
+            string v; bool has = c.Act.TryGetValue((f + 1) + "-" + GestureDef.All[Grid[g]].Name, out v);
             act[g, f].Text = has ? KeySender.Show(v).Replace("&", "&&") : "\u2013"; act[g, f].Enabled = on; act[g, f].ForeColor = has ? Color.FromArgb(0, 80, 160) : Color.Gray;
         }
         loading = false; view.Invalidate();
     }
     void EditAction(int g, int f) {
-        string id = (f + 1) + "-" + G[g], v; if (!Cur.Act.TryGetValue(id, out v)) v = "";
-        using (ActionDialog d = new ActionDialog(FN[f] + ", " + GN[g].ToLowerInvariant(), v)) {
+        string id = (f + 1) + "-" + GestureDef.All[Grid[g]].Name, v; if (!Cur.Act.TryGetValue(id, out v)) v = "";
+        using (ActionDialog d = new ActionDialog(GestureDef.Full(id), v)) {
             if (d.ShowDialog(this) != DialogResult.OK) return;
             if (d.Result.Length == 0) Cur.Act.Remove(id);
             else { try { KeySender.Parse(d.Result); Cur.Act[id] = d.Result; } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; } }
@@ -654,11 +731,12 @@ class SettingsForm : Form {
         saved(cfg.Clone()); dirty = false; save.Enabled = false; live.Text = "Saved. Your changes are active now."; return true;
     }
     public void Touch() { view.Invalidate(); }
-    public void Gesture(string g, float x, float y) {
+    public void Gesture(string[] g, float x, float y) {
         if (g == null || pi < 0) return;
-        string n = FN[g[0] - '1'] + ", " + GN[Array.IndexOf(G, g.Substring(2))].ToLowerInvariant(); Profile now = Pr;
-        Zone z = cfg.Find(g, x, y, delegate(Profile p) { return p == now; });
-        live.Text = "Last gesture: " + n + (z == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(z.Act[g]));
+        string n = GestureDef.Full(g[0]), id; Profile now = Pr;
+        Zone z = cfg.Resolve(g, x, y, delegate(Profile p) { return p == now; }, out id);
+        if (z != null && id != g[0]) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
+        live.Text = "Last gesture: " + n + (z == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(z.Act[id]));
     }
 }
 
@@ -748,14 +826,15 @@ class App : Form {
         if (ui != null) ui.Touch();
     }
     void Done(Recognizer q, long t) {
-        string g = q.Finish(t, cfg.TapMs, cfg.SwipeMin); if (g == null) return;
+        string[] g = q.Finish(t, cfg.TapMs, cfg.SwipeMin); if (g == null) return;
         if (ui != null) ui.Gesture(g, q.SX, q.SY);
         if (!on.Checked) return;
-        Zone z = cfg.Find(g, q.SX, q.SY, active); if (z == null) return;
-        if (g.EndsWith("tap")) gate.Arm(t);
-        else if (g[0] == '1') SetCursorPos(q.Cursor0.X, q.Cursor0.Y);
-        else if (g[0] == '2') wheelUntil = t + 700;
-        KeySender.Send(z.Act[g]);
+        string id; Zone z = cfg.Resolve(g, q.SX, q.SY, active, out id); if (z == null) return;
+        GKind kind = GestureDef.KindOf(id);
+        if (kind == GKind.Tap || kind == GKind.Double) gate.Arm(t);
+        else if (id[0] == '1') SetCursorPos(q.Cursor0.X, q.Cursor0.Y);
+        else if (id[0] == '2') wheelUntil = t + 700;
+        KeySender.Send(z.Act[id]);
     }
 
     // ---- self-checks ----
@@ -771,8 +850,96 @@ class App : Form {
     static int fails;
     static void Expect(StringBuilder s, string what, string got, string want) { bool ok = got == want; if (!ok) fails++; s.AppendLine((ok ? "ok    " : "FAIL  ") + what + ": " + got + (ok ? "" : " (wanted " + want + ")")); }
     static string Run(Config c, float x, float y, float x2, float y2, int ms, int fingers) {
-        Recognizer q = Sim(x, y, x2, y2, ms, fingers); string g = q.Finish(ms, c.TapMs, c.SwipeMin); if (g == null) return "none";
-        Zone z = c.Find(g, q.SX, q.SY, delegate { return true; }); return g + (z == null ? "" : " " + z.Act[g]);
+        Recognizer q = Sim(x, y, x2, y2, ms, fingers); string[] g = q.Finish(ms, c.TapMs, c.SwipeMin); if (g == null) return "none";
+        string id; Zone z = c.Resolve(g, q.SX, q.SY, delegate { return true; }, out id); return z == null ? g[0] : id + " " + z.Act[id];
+    }
+    // One zone over l..1 of the pad width with these actions, each written "id" or "id=keys".
+    static Profile Full(float l, params string[] acts) {
+        Profile p = new Profile(); Zone z = new Zone(); z.L = l; z.R = z.B = 1; p.Zones.Add(z);
+        foreach (string a in acts) { string[] v = a.Split('='); z.Act[v[0]] = v.Length > 1 ? v[1] : "x"; }
+        return p;
+    }
+    static Config Of(params Profile[] p) { Config c = new Config(); c.Profiles.AddRange(p); return c; }
+    static void CheckGestures(StringBuilder s) {
+        List<string> ids = new List<string>();
+        for (int f = 1; f <= 4; f++) foreach (GestureDef d in GestureDef.All) if (GestureDef.Valid(f + "-" + d.Name)) ids.Add(f + "-" + d.Name);
+        Expect(s, "gesture ids", ids.Count.ToString(), "48");
+        Expect(s, "full label", GestureDef.Full("4-up") + " / " + GestureDef.Full("1-edgeleft") + " / " + GestureDef.Full("2-downright"),
+            "Four fingers, swipe up / One finger, swipe from left edge / Two fingers, swipe down-right");
+        Config k = Of(Full(0, ids.ToArray()));
+        for (int f = 1; f <= 4; f++) {
+            Expect(s, f + " finger up-left", Run(k, .5f, .6f, .4f, .46f, 200, f), f + "-upleft x");
+            Expect(s, f + " finger up-right", Run(k, .5f, .6f, .6f, .46f, 200, f), f + "-upright x");
+            Expect(s, f + " finger down-left", Run(k, .5f, .5f, .4f, .64f, 200, f), f + "-downleft x");
+            Expect(s, f + " finger down-right", Run(k, .5f, .5f, .6f, .64f, 200, f), f + "-downright x");
+        }
+        Expect(s, "4 finger tap", Run(k, .5f, .5f, .5f, .5f, 120, 4), "4-tap x");
+        Expect(s, "4 finger left", Run(k, .5f, .5f, .4f, .5f, 200, 4), "4-left x");
+        Expect(s, "4 finger right", Run(k, .5f, .5f, .6f, .5f, 200, 4), "4-right x");
+        Expect(s, "4 finger up", Run(k, .5f, .6f, .5f, .4f, 200, 4), "4-up x");
+        Expect(s, "4 finger down", Run(k, .5f, .4f, .5f, .6f, 200, 4), "4-down x");
+        Expect(s, "5 finger tap", Run(k, .5f, .5f, .5f, .5f, 120, 5), "none");
+        Expect(s, "5 finger swipe", Run(k, .5f, .5f, .7f, .5f, 200, 5), "none");
+
+        // Angles are measured with the pad's height divided by 1.4.
+        Expect(s, "24 degrees is diagonal", Run(k, .4f, .6f, .6f, .6f - .1247f, 200, 1), "1-upright x");
+        Expect(s, "21 degrees is straight", Run(k, .4f, .6f, .6f, .6f - .1075f, 200, 1), "1-right x");
+        Expect(s, "66 degrees is diagonal", Run(k, .4f, .7f, .5f, .7f - .3144f, 200, 1), "1-upright x");
+        Expect(s, "69 degrees is straight", Run(k, .4f, .7f, .5f, .7f - .3647f, 200, 1), "1-up x");
+        Config st = Of(Full(0, "1-right", "1-up"));
+        Expect(s, "unset diagonal falls back to right", Run(st, .4f, .6f, .6f, .4f, 200, 1), "1-right x");
+        Expect(s, "unset diagonal falls back to up", Run(st, .4f, .6f, .5f, .36f, 200, 1), "1-up x");
+        Expect(s, "diagonal long enough on length only", Run(k, .4f, .6f, .455f, .523f, 200, 1), "1-upright x");
+        Expect(s, "too short for a straight fallback", Run(st, .4f, .6f, .455f, .523f, 200, 1), "1-upright"); // no zone takes it
+
+        Expect(s, "left edge", Run(k, .03f, .5f, .25f, .5f, 200, 1), "1-edgeleft x");
+        Expect(s, "inside the left strip", Run(k, .07f, .5f, .29f, .5f, 200, 1), "1-right x");
+        Expect(s, "right edge", Run(k, .97f, .5f, .75f, .5f, 200, 1), "1-edgeright x");
+        Expect(s, "inside the right strip", Run(k, .93f, .5f, .71f, .5f, 200, 1), "1-left x");
+        Expect(s, "top edge", Run(k, .5f, .05f, .5f, .3f, 200, 1), "1-edgetop x");
+        Expect(s, "below the top strip", Run(k, .5f, .09f, .5f, .34f, 200, 1), "1-down x");
+        Expect(s, "bottom edge", Run(k, .5f, .92f, .5f, .67f, 200, 1), "1-edgebottom x");
+        Expect(s, "above the bottom strip", Run(k, .5f, .88f, .5f, .63f, 200, 1), "1-up x");
+        Expect(s, "outward from an edge", Run(k, .04f, .5f, -.2f, .5f, 200, 1), "1-left x");
+        Expect(s, "top left corner", Run(k, .02f, .03f, .25f, .03f, 200, 1) + ", " + Run(k, .02f, .03f, .02f, .3f, 200, 1), "1-edgeleft x, 1-edgetop x");
+        Expect(s, "top right corner", Run(k, .98f, .03f, .75f, .03f, 200, 1) + ", " + Run(k, .98f, .03f, .98f, .3f, 200, 1), "1-edgeright x, 1-edgetop x");
+        Expect(s, "bottom left corner", Run(k, .02f, .97f, .25f, .97f, 200, 1) + ", " + Run(k, .02f, .97f, .02f, .7f, 200, 1), "1-edgeleft x, 1-edgebottom x");
+        Expect(s, "bottom right corner", Run(k, .98f, .97f, .75f, .97f, 200, 1) + ", " + Run(k, .98f, .97f, .98f, .7f, 200, 1), "1-edgeright x, 1-edgebottom x");
+        Expect(s, "two fingers have no edges", Run(k, .03f, .5f, .25f, .5f, 200, 2), "2-right x");
+        Config off = Of(Full(.1f, "1-edgeleft", "1-right"));
+        Expect(s, "edge zone away from the rim", Run(off, .03f, .5f, .3f, .5f, 200, 1), "1-edgeleft");
+        Expect(s, "straight swipe in that zone", Run(off, .15f, .5f, .4f, .5f, 200, 1), "1-right x");
+        Expect(s, "unset edge falls back", Run(st, .03f, .5f, .25f, .5f, 200, 1), "1-right x");
+        Config eo = Of(Full(0, "1-edgeleft"));
+        Func<Profile, bool> any = delegate { return true; };
+        Expect(s, "edge zone holds the pointer only in its strip", eo.HasSwipe(1, .03f, .5f, any) + " " + eo.HasSwipe(1, .5f, .5f, any) + " " + eo.HasSwipe(1, .97f, .5f, any) + " " + eo.HasSwipe(2, .03f, .5f, any), "True False False False");
+        Expect(s, "diagonal zone holds the pointer", Of(Full(0, "1-upleft")).HasSwipe(1, .5f, .5f, any).ToString(), "True");
+
+        Profile wide = Full(0, "1-upright=d"), narrow = Full(0, "1-right=s"); narrow.Title = "t";
+        Expect(s, "specific straight beats general diagonal", Run(Of(wide, narrow), .4f, .6f, .6f, .42f, 200, 1), "1-right s");
+        wide = Full(0, "1-right=s"); narrow = Full(0, "1-upright=d"); narrow.Title = "t";
+        Expect(s, "specific diagonal beats general straight", Run(Of(wide, narrow), .4f, .6f, .6f, .42f, 200, 1), "1-upright d");
+        string id; Of(wide, narrow).Resolve(new string[] { "1-upright", "1-right" }, .5f, .5f, delegate(Profile p) { return p != narrow; }, out id);
+        Expect(s, "inactive profile is skipped", id, "1-right");
+
+        Config dh = Of(Full(0, "1-double", "1-hold"));
+        Expect(s, "double and hold are not swipes", dh.Profiles[0].Zones[0].HasSwipe(1) + " " + dh.HasSwipe(1, .5f, .5f, any), "False False");
+    }
+    static void CheckFiles(StringBuilder s, string outPath) {
+        string tmp = outPath + ".old.ini", v2 = Path.ChangeExtension(tmp, ".v2.ini"), v3 = Path.ChangeExtension(tmp, ".v3.ini");
+        File.Delete(v2); File.Delete(v3);
+        string old = "# x\r\nversion=3\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=version=2\r\napps=firefox\r\ntitle=\r\n\r\n[zone]\r\nname=Z\r\nrect=0,70,25,100\r\n1-tap=<\r\n3-down=Win+d\r\n";
+        File.WriteAllText(tmp, old); Config c = Config.Load(tmp); c.Save(tmp);
+        Expect(s, "version 3 file is copied", File.Exists(v3) && File.ReadAllText(v3) == old && !File.Exists(v2) ? "v3" : "wrong", "v3");
+        Expect(s, "saved as version 4", Array.IndexOf(File.ReadAllLines(tmp), "version=4") >= 0 ? "4" : "other", "4");
+        Expect(s, "version 3 settings reload the same", Config.Load(tmp).Text() == c.Text() && c.Text().Contains("1-tap=<\r\n3-down=Win+d\r\n") ? "same" : "different", "same");
+        File.Delete(v3); c.Save(tmp);
+        Expect(s, "version 4 file is not copied", File.Exists(v2) || File.Exists(v3) ? "copied" : "not copied", "not copied");
+        File.WriteAllText(tmp, "[zone]\r\nname=version=3\r\nrect=0,0,100,100\r\n1-tap=x\r\n"); c.Save(tmp);
+        Expect(s, "file without a version is copied as version 2", File.Exists(v2) && !File.Exists(v3) ? "v2" : "wrong", "v2");
+        File.WriteAllText(tmp, "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n4-upleft=a\r\n1-edgetop=b\r\n2-edgetop=c\r\n5-tap=d\r\n1-nope=e\r\n2-hold=f\r\n1-double=g\r\n");
+        Expect(s, "gestures loaded", string.Join(" ", new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Act.Keys).ToArray()), "1-double 1-edgetop 2-hold 4-upleft");
+        File.Delete(tmp); File.Delete(v2); File.Delete(v3);
     }
     static string Banner(Config c, object value) {
         bool warn; string t = Conflicts.Evaluate(c, delegate(string n) { return value; }, out warn);
@@ -798,6 +965,15 @@ class App : Form {
         Expect(s, "conflict value of wrong type", Banner(Acting("3-tap"), "1"), unknown);
         Expect(s, "conflict three zones", Banner(Acting("3-tap", "3-up", "3-tap"), -1),
             "warning: Windows also uses three-finger taps and swipes. / Both will happen in: P > Z1, P > Z2, and 1 more / In Windows, set three-finger taps and swipes to \"Nothing\". This affects all directions.");
+        string all = " This affects all directions.";
+        Expect(s, "conflict four taps", Banner(Acting("4-tap"), -1), "warning: Windows also uses four-finger taps. / Both will happen in: P > Z1 / In Windows, set four-finger taps to \"Nothing\".");
+        Expect(s, "conflict four swipes", Banner(Acting("4-upleft"), -1), "warning: Windows also uses four-finger swipes. / Both will happen in: P > Z1 / In Windows, set four-finger swipes to \"Nothing\"." + all);
+        Expect(s, "conflict three and four taps", Banner(Acting("3-tap", "4-double"), -1), "warning: Windows also uses three- and four-finger taps. / Both will happen in: P > Z1, P > Z2 / In Windows, set three- and four-finger taps to \"Nothing\".");
+        Expect(s, "conflict three taps, four swipes", Banner(Acting("3-double", "4-left"), -1), "warning: Windows also uses three-finger taps, and four-finger swipes. / Both will happen in: P > Z1, P > Z2 / In Windows, set three-finger taps, and four-finger swipes to \"Nothing\"." + all);
+        Expect(s, "conflict holds", Banner(Acting("3-hold", "4-hold", "2-hold"), -1), "nothing");
+        List<string> read = new List<string>(); bool warn;
+        Conflicts.Evaluate(Acting("4-tap", "4-up"), delegate(string n) { read.Add(n); return 0; }, out warn);
+        Expect(s, "four-finger settings read", string.Join(" ", read.ToArray()), "FourFingerTapEnabled FourFingerSlideEnabled");
     }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
@@ -829,6 +1005,8 @@ class App : Form {
         ClickGate q = new ClickGate(); q.Arm(100); bool ok = q.Down(0x201, 110, false); q.Arm(300); ok &= q.Up(0x202); ok &= q.Down(0x201, 310, false); ok &= q.Up(0x202);
         Expect(s, "double tap clicks", ok ? "blocked" : "leaked", "blocked"); Expect(s, "click a second later", q.Down(0x201, 1300, false) ? "blocked" : "allowed", "allowed");
         CheckConflicts(s);
+        CheckGestures(s);
+        CheckFiles(s, outPath);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     static void Shot(Form f, string path) {
