@@ -354,7 +354,7 @@ class Recognizer {
     Dictionary<int, Pt> gone; bool goneHeld;
     public void Update(int id, bool down, float x, float y, long now, bool isPalm = false) {
         seen = now;
-        if (!down) { if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) gone = null; } return; }
+        if (!down) { if (gone != null) gone.Remove(id); if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) gone = null; } return; }
         Pt old; bool back = gone != null && gone.TryGetValue(id, out old) && Math.Abs(x - old.X) <= 0.04f && Math.Abs(y - old.Y) <= 0.05f;
         if (back) { gone.Remove(id); if (Active.Count == 0) Held = goneHeld; }
         else if (Active.Count == 0) { MaxFingers = 0; Start = now; gone = null; lifted = palm = canceled = fired = Held = false; }
@@ -1271,6 +1271,8 @@ class App : Form {
         q = Down(2); q.HoldDue(600); q.Expire(3000); q.Update(0, true, .4f, .5f, 3000); q.Update(1, true, .46f, .5f, 3000);
         Expect(s, "two resting fingers carry on", q.Start + " " + q.MaxFingers + " " + q.Held + " " + q.HoldDue(3600), "0 2 True False");
         q = Down(1); q.Expire(3000); q.Update(1, true, .4f, .5f, 3000); Expect(s, "another contact is a new touch", q.Start.ToString(), "3000");
+        q = Down(1); q.HoldDue(500); q.Expire(3000); q.Update(0, false, 0, 0, 3000); q.Update(0, true, .4f, .5f, 9000);
+        Expect(s, "touch after a silence that ended in a lift is new", q.Start + " " + q.Held, "9000 False");
     }
     static void CheckDrag(StringBuilder s) {
         Config only = Of(Full(0, "1-double=b")); IntPtr w = IntPtr.Zero; ClickGate gate = null; Sequencer q = null; Recognizer r = null;
