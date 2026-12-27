@@ -57,7 +57,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
-- **Clicks near a double tap:** where a double tap is set, a click (or click-drag) made during a touch or while a tap waits is delivered as a single click afterwards, and Ctrl or Shift clicks may lose the modifier.
+- **Clicks near a double tap:** where a double tap is set, a click made during a touch or while a tap waits is held for a moment and delivered afterwards. Press-and-drag still works: the press goes through once the finger moves or stays down. Ctrl or Shift clicks may lose the modifier.
 - **Holds:** a finger resting on the trackpad can trigger one.
 - **Edge swipes:** the zone has to reach that edge of the trackpad.
 - **Four fingers:** some trackpads cannot report four.
