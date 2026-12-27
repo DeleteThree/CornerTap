@@ -24,11 +24,18 @@ So far it has only been used on one Windows 10 PC, with a trackpad that identifi
 
 ## Install
 
-1. Download this repository (**Code > Download ZIP**) and unzip it somewhere you want to keep it.
-2. Double-click `build.cmd`. It creates `CornerTap.exe` using the compiler that comes with Windows.
-3. Run `CornerTap.exe`. The settings window opens the first time, with a sample YouTube profile.
+1. Download [CornerTap.exe](https://github.com/DeleteThree/CornerTap/releases/latest/download/CornerTap.exe) and put it in a folder you want to keep. It saves its settings next to itself.
+2. Run it. The settings window opens the first time, with a sample YouTube profile.
 
-After that, CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
+Windows may warn that the app is from an unknown publisher, because it isn't signed.
+
+### Build it yourself
+
+If you'd rather not run a downloaded app, choose **Code > Download ZIP**, unzip it and double-click `build.cmd`. It creates `CornerTap.exe` using the compiler that comes with Windows.
+
+### Using it
+
+CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
 
 To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
 
