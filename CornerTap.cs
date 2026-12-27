@@ -299,6 +299,7 @@ static class Front {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     static IntPtr lastH; static uint lastPid; static string lastName = "";
     static readonly uint Me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+    public static IntPtr Window { get { return GetForegroundWindow(); } }
     public static bool Active(Profile p) {
         IntPtr h = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(h, out pid);
         if (pid == Me) return false; // never act while our own settings window is in front
@@ -313,13 +314,17 @@ static class Front {
 
 // Turns finger positions (0..1) into gestures. No Windows calls, so it can be self-tested.
 class Recognizer {
-    public const int SwipeMs = 500; const float Tall = 1.4f; // the pad is wider than tall
+    public const int SwipeMs = 500, HoldMs = 500; const float Tall = 1.4f; // the pad is wider than tall
     public Dictionary<int, Pt> Active = new Dictionary<int, Pt>();
     public Point Cursor0; public int MaxFingers; public long Start; public float SX, SY, LX, LY; bool moved;
-    public void Update(int id, bool down, float x, float y, long now) {
-        if (!down) { Active.Remove(id); return; }
-        if (Active.Count == 0) { MaxFingers = 0; Start = now; }
-        Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; }
+    long landed; bool lifted, palm, canceled, fired;
+    public bool Held { get; private set; }
+    public bool Holding { get { return Held && Active.Count > 0; } }
+    public void Update(int id, bool down, float x, float y, long now, bool isPalm = false) {
+        if (!down) { if (Active.Remove(id)) lifted = true; return; }
+        if (Active.Count == 0) { MaxFingers = 0; Start = now; lifted = palm = canceled = fired = Held = false; }
+        if (isPalm) palm = true;
+        Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; landed = now; }
         p.X = x; p.Y = y;
         if (Active.Count < MaxFingers) return;
         float cx = 0, cy = 0; foreach (Pt q in Active.Values) { cx += q.X; cy += q.Y; }
@@ -331,11 +336,19 @@ class Recognizer {
     public bool MaybeSwipe(Config c, int fingers, long now, Func<Profile, bool> ok) {
         return Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
     }
-    // The gesture ids this touch can count as, preferred first, or null.
-    public string[] Finish(long now, int tapMs, float swipeMin) {
-        if (MaxFingers < 1 || MaxFingers > 4) return null;
+    // True once, when all fingers have rested still long enough to be a hold.
+    public bool HoldDue(long now) {
+        if (fired || canceled || lifted || palm || moved || Active.Count == 0 || MaxFingers > 4 || now - landed < HoldMs) return false;
+        return fired = Held = true;
+    }
+    public void CancelHold() { canceled = true; }
+    public void Unhold() { Held = false; } // the hold does nothing here, so the touch counts as usual
+    // The gesture ids this touch can count as, preferred first, or null. holdSet: a hold is set
+    // where it started, so a touch that lasted that long is no tap.
+    public string[] Finish(long now, int tapMs, float swipeMin, bool holdSet = false) {
+        if (Held || MaxFingers < 1 || MaxFingers > 4) return null;
         long d = now - Start; string n = MaxFingers + "-";
-        if (!moved) return d <= tapMs ? new string[] { n + "tap" } : null;
+        if (!moved) return d <= tapMs && !(holdSet && now - landed >= HoldMs) ? new string[] { n + "tap" } : null;
         if (d > SwipeMs) return null;
         float dx = LX - SX, dy = (LY - SY) / Tall, ax = Math.Abs(dx), ay = Math.Abs(dy), big = Math.Max(ax, ay);
         List<string> r = new List<string>();
@@ -362,6 +375,66 @@ class ClickGate {
         return false;
     }
     public bool Up(int msg) { if (pendingUp == 0 || msg != pendingUp) return false; pendingUp = 0; return true; }
+    // Blocks a click that may have to be sent later. Its up is blocked however late it comes.
+    public Click Keep(int msg, Point at) {
+        pendingUp = msg + 1; Click c = new Click(); c.At = at; c.Keys = msg == 0x201 ? "LButton" : msg == 0x204 ? "RButton" : "MButton";
+        return c;
+    }
+}
+
+class Click { public string Keys; public Point At; }
+// A gesture that happened: g as made, id as used, z null if nothing is set for it there.
+delegate void Ran(string g, string id, Zone z, Point cursor);
+
+// Decides when a gesture runs: a tap where a double tap is set waits to see if a second one follows.
+// No Windows calls, so it can be self-tested.
+class Sequencer {
+    public const int WaitMs = 300;
+    public Config Cfg; public Func<Profile, bool> Ok; public Ran Run; public Action<Click> Send;
+    bool waiting, second; long since; IntPtr win; string tap, id; Zone zone, twice; Point cur;
+    Click kept, touch; // clicks held back for the waiting tap and for the touch going on
+    public bool Waiting { get { return waiting; } }
+    // True if the next click belongs to a waiting tap that has no action of its own.
+    public bool KeepsNext { get { return waiting && !second && zone == null && kept == null; } }
+    public void Keep(Click c, bool touching) { if (touching) touch = c; else kept = c; }
+    public void Start(long now, IntPtr window) { Tick(now, window); second = waiting; touch = null; }
+    public void Tick(long now, IntPtr window) {
+        if (!waiting) return;
+        if (window != win) Drop(); else if (!second && now - since > WaitMs) Flush();
+    }
+    // A touch ended; g is what it can count as, or null.
+    public void Result(string[] g, float x, float y, Point cursor, long now, IntPtr window) {
+        if (waiting) {
+            if (window != win) Drop();
+            else if (second && g != null && g[0] == tap && twice.Contains(x, y)) {
+                string d = tap.Substring(0, 2) + "double"; Zone z = twice; Drop(); touch = null; Run(d, d, z, cursor); return;
+            } else Flush();
+        }
+        if (g == null) { Release(); return; }
+        string got; Zone hit = Cfg.Resolve(g, x, y, Ok, out got);
+        if (g[0].EndsWith("-tap")) {
+            string u; Zone two = Cfg.Resolve(new string[] { g[0].Substring(0, 2) + "double" }, x, y, Ok, out u);
+            if (two != null) {
+                waiting = true; second = false; since = now; win = window; tap = g[0]; id = got; zone = hit; twice = two; cur = cursor; kept = touch; touch = null; return;
+            }
+        }
+        Release(); Run(g[0], got, hit, cursor);
+    }
+    public void Hold(string g, float x, float y, Point cursor, IntPtr window) {
+        string got; Zone hit = Cfg.Resolve(new string[] { g }, x, y, Ok, out got);
+        if (hit != null) {
+            if (waiting) { if (window != win) Drop(); else Flush(); }
+            Release();
+        }
+        Run(g, got, hit, cursor);
+    }
+    public void Cancel() {
+        Click a = kept; Drop(); if (a != null) Send(a);
+        Release();
+    }
+    void Flush() { Click c = kept; Drop(); if (c != null) Send(c); Run(tap, id, zone, cur); }
+    void Drop() { waiting = second = false; kept = null; }
+    void Release() { Click c = touch; touch = null; if (c != null) Send(c); }
 }
 
 class Pad {
@@ -372,7 +445,7 @@ class Pad {
     [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, [Out] ushort[] list, ref uint len, IntPtr pp, byte[] rep, uint rlen);
     const int OK = 0x00110000;
     class Finger { public ushort Link; public bool HasX, HasY, HasId; public int X0, X1, Y0, Y1; }
-    IntPtr pp; List<Finger> fingers = new List<Finger>(); int remaining;
+    IntPtr pp; List<Finger> fingers = new List<Finger>(); int remaining; bool confidence; // the pad reports it
     public Recognizer Rec = new Recognizer(); public string Info = "";
     public bool Valid { get { return fingers.Count > 0; } }
     public Pad(IntPtr dev) {
@@ -403,9 +476,10 @@ class Pad {
             if (HidP_GetUsageValue(0, 0x0D, f.Link, 0x51, out id, pp, r, len) != OK) continue;
             if (HidP_GetUsageValue(0, 1, f.Link, 0x30, out x, pp, r, len) != OK) continue;
             if (HidP_GetUsageValue(0, 1, f.Link, 0x31, out y, pp, r, len) != OK) continue;
-            ushort[] us = new ushort[16]; uint n = 16; bool tip = false;
-            if (HidP_GetUsages(0, 0x0D, f.Link, us, ref n, pp, r, len) == OK) for (int k = 0; k < n; k++) if (us[k] == 0x42) tip = true;
-            Rec.Update((int)id, tip, ((int)x - f.X0) / (float)(f.X1 - f.X0), ((int)y - f.Y0) / (float)(f.Y1 - f.Y0), now);
+            ushort[] us = new ushort[16]; uint n = 16; bool tip = false, sure = false;
+            if (HidP_GetUsages(0, 0x0D, f.Link, us, ref n, pp, r, len) == OK) for (int k = 0; k < n; k++) { if (us[k] == 0x42) tip = true; if (us[k] == 0x47) sure = true; }
+            if (sure) confidence = true;
+            Rec.Update((int)id, tip, ((int)x - f.X0) / (float)(f.X1 - f.X0), ((int)y - f.Y0) / (float)(f.Y1 - f.Y0), now, confidence && !sure);
         }
         remaining -= use;
     }
@@ -586,6 +660,7 @@ class SettingsForm : Form {
     Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(); Button[,] act = new Button[5, 3];
     PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); Label swipeL = new Label(), tapL = new Label(), live = new Label(); CheckBox startup = new CheckBox();
     Panel banner = new Panel(); Label warning = new Label();
+    Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
 
     Label L(string t, int x, int y, int w, int h) { Label l = new Label(); l.Text = t; l.SetBounds(x, y, w, h); Controls.Add(l); return l; }
     void Put(Control c, int x, int y, int w, int h) { c.SetBounds(x, y, w, h); Controls.Add(c); }
@@ -666,7 +741,7 @@ class SettingsForm : Form {
             DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
             if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
         };
-        save.Enabled = false; Warn(); ResumeLayout(false); PerformLayout();
+        save.Enabled = false; Listen(); Warn(); ResumeLayout(false); PerformLayout();
     }
     static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
@@ -731,12 +806,25 @@ class SettingsForm : Form {
         saved(cfg.Clone()); dirty = false; save.Enabled = false; live.Text = "Saved. Your changes are active now."; return true;
     }
     public void Touch() { view.Invalidate(); }
-    public void Gesture(string[] g, float x, float y) {
-        if (g == null || pi < 0) return;
-        string n = GestureDef.Full(g[0]), id; Profile now = Pr;
-        Zone z = cfg.Resolve(g, x, y, delegate(Profile p) { return p == now; }, out id);
-        if (z != null && id != g[0]) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
-        live.Text = "Last gesture: " + n + (z == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(z.Act[id]));
+    // The live line has its own sequencer for the profile being edited, so it waits as the app does.
+    bool Edited(Profile p) { return pi >= 0 && p == Pr; }
+    void Listen() {
+        seq.Cfg = cfg; seq.Ok = Edited; seq.Run = Gesture; seq.Send = delegate { };
+        wait.Interval = 15; wait.Tick += delegate { seq.Tick(App.Now, IntPtr.Zero); wait.Enabled = seq.Waiting; };
+        FormClosed += delegate { wait.Dispose(); };
+    }
+    public void TouchStart(long now) { seq.Start(now, IntPtr.Zero); }
+    public void Held(Recognizer q) { seq.Hold(q.MaxFingers + "-hold", q.SX, q.SY, q.Cursor0, IntPtr.Zero); }
+    public void TouchEnd(Recognizer q, long now) {
+        bool hold = cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, Edited) != null;
+        seq.Result(q.Finish(now, cfg.TapMs, cfg.SwipeMin, hold), q.SX, q.SY, q.Cursor0, now, IntPtr.Zero);
+        wait.Enabled = seq.Waiting;
+    }
+    void Gesture(string g, string id, Zone z, Point cursor) {
+        if (pi < 0) return;
+        string n = GestureDef.Full(g), keys = null; if (z != null) z.Act.TryGetValue(id, out keys); // may have been edited while waiting
+        if (keys != null && id != g) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
+        live.Text = "Last gesture: " + n + (keys == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(keys));
     }
 }
 
@@ -756,7 +844,8 @@ class App : Form {
     Dictionary<IntPtr, Pad> pads = new Dictionary<IntPtr, Pad>();
     Config cfg; string ini; NotifyIcon tray; ToolStripMenuItem on; HookProc proc; IntPtr hook; SettingsForm ui; Func<Profile, bool> active;
     ClickGate gate = new ClickGate(); long wheelUntil;
-    static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
+    Sequencer seq = new Sequencer(); System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    public static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
 
     static Icon MakeIcon() {
         using (Bitmap b = new Bitmap(32, 32)) {
@@ -778,10 +867,13 @@ class App : Form {
         if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
         proc = Hook; hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
         Application.ApplicationExit += delegate { UnhookWindowsHookEx(hook); tray.Visible = false; };
+        seq.Cfg = cfg; seq.Ok = active; seq.Run = Act; seq.Send = SendClick;
+        on.CheckedChanged += delegate { if (!on.Checked) seq.Cancel(); };
+        timer.Interval = 15; timer.Tick += delegate { Waits(); };
     }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
-        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
+        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
         ui.Show(); if (ui.WindowState == FormWindowState.Minimized) ui.WindowState = FormWindowState.Normal; ui.Activate();
     }
     // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
@@ -789,17 +881,27 @@ class App : Form {
         // MSLLHOOKSTRUCT.dwExtraInfo follows a point and three 32-bit fields.
         if (code >= 0 && on.Checked && Marshal.ReadIntPtr(l, IntPtr.Size == 8 ? 24 : 20) != KeySender.Tag) {
             int msg = (int)w; long t = Now;
-            if (msg == 0x200) { foreach (Pad p in pads.Values) if (p.Rec.MaybeSwipe(cfg, 1, t, active)) return (IntPtr)1; }
+            if (msg == 0x200) { foreach (Pad p in pads.Values) if (p.Rec.Holding || p.Rec.MaybeSwipe(cfg, 1, t, active)) return (IntPtr)1; }
             else if (msg == 0x20A || msg == 0x20E) {
                 if (t < wheelUntil) return (IntPtr)1;
-                foreach (Pad p in pads.Values) if (p.Rec.MaybeSwipe(cfg, 2, t, active)) return (IntPtr)1;
+                foreach (Pad p in pads.Values) if (p.Rec.Holding || p.Rec.MaybeSwipe(cfg, 2, t, active)) return (IntPtr)1;
             } else if (msg == 0x201 || msg == 0x204 || msg == 0x207) {
-                bool eat = false;
+                bool eat = false, keep = false;
                 foreach (Pad p in pads.Values) {
                     Recognizer q = p.Rec;
-                    if (q.Active.Count > 0 && t - q.Start <= cfg.TapMs && cfg.Find(q.MaxFingers + "-tap", q.SX, q.SY, active) != null) eat = true;
+                    if (q.Holding) eat = true;
+                    if (q.Active.Count == 0 || t - q.Start > cfg.TapMs) continue;
+                    if (cfg.Find(q.MaxFingers + "-tap", q.SX, q.SY, active) != null) eat = true;
+                    else if (cfg.Find(q.MaxFingers + "-double", q.SX, q.SY, active) != null) keep = true;
+                }
+                // Where only a double tap is set, the click is kept in case no second tap follows.
+                if (!eat && (keep || seq.KeepsNext)) {
+                    Point at; GetCursorPos(out at); seq.Keep(gate.Keep(msg, at), keep);
+                    foreach (Pad p in pads.Values) p.Rec.CancelHold();
+                    return (IntPtr)1;
                 }
                 if (gate.Down(msg, t, eat)) return (IntPtr)1;
+                foreach (Pad p in pads.Values) p.Rec.CancelHold();
             } else if ((msg == 0x202 || msg == 0x205 || msg == 0x208) && gate.Up(msg)) return (IntPtr)1;
         }
         return CallNextHookEx(hook, code, w, l);
@@ -820,21 +922,47 @@ class App : Form {
         for (int i = 0; i < count; i++) {
             byte[] r = new byte[size]; Buffer.BlockCopy(d, (int)hdr + 8 + i * size, r, 0, size);
             bool was = p.Rec.Active.Count > 0; long t = Now; p.Report(r, t);
-            if (!was && p.Rec.Active.Count > 0) { Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c; }
+            if (!was && p.Rec.Active.Count > 0) {
+                Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c;
+                seq.Start(t, Front.Window); if (ui != null) ui.TouchStart(t); timer.Start();
+            }
             if (was && p.Rec.Active.Count == 0) Done(p.Rec, t);
         }
         if (ui != null) ui.Touch();
     }
     void Done(Recognizer q, long t) {
-        string[] g = q.Finish(t, cfg.TapMs, cfg.SwipeMin); if (g == null) return;
-        if (ui != null) ui.Gesture(g, q.SX, q.SY);
+        if (ui != null) ui.TouchEnd(q, t);
         if (!on.Checked) return;
-        string id; Zone z = cfg.Resolve(g, q.SX, q.SY, active, out id); if (z == null) return;
+        if (q.Held) gate.Arm(t);
+        string[] g = q.Finish(t, cfg.TapMs, cfg.SwipeMin, cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, active) != null);
+        string id; if (g != null && g[0].EndsWith("-tap") && cfg.Resolve(g, q.SX, q.SY, active, out id) != null) gate.Arm(t);
+        seq.Result(g, q.SX, q.SY, q.Cursor0, t, Front.Window);
+    }
+    // While a finger is down or a tap waits.
+    void Waits() {
+        long t = Now; bool down = false;
+        foreach (Pad p in new List<Pad>(pads.Values)) {
+            Recognizer q = p.Rec; if (q.Active.Count > 0) down = true;
+            if (!q.HoldDue(t)) continue;
+            if (ui != null) ui.Held(q);
+            string g = q.MaxFingers + "-hold";
+            if (on.Checked && cfg.Find(g, q.SX, q.SY, active) != null) seq.Hold(g, q.SX, q.SY, q.Cursor0, Front.Window); else q.Unhold();
+        }
+        seq.Tick(t, Front.Window);
+        if (!down && !seq.Waiting) timer.Stop();
+    }
+    void Act(string g, string id, Zone z, Point cursor) {
+        if (z == null) return;
         GKind kind = GestureDef.KindOf(id);
-        if (kind == GKind.Tap || kind == GKind.Double) gate.Arm(t);
-        else if (id[0] == '1') SetCursorPos(q.Cursor0.X, q.Cursor0.Y);
-        else if (id[0] == '2') wheelUntil = t + 700;
+        if (kind == GKind.Double) gate.Arm(Now); // single taps arm it at their lift, in Done
+        else if (kind == GKind.Hold) { if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); }
+        else if (kind >= GKind.Swipe) {
+            if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); else if (id[0] == '2') wheelUntil = Now + 700;
+        }
         KeySender.Send(z.Act[id]);
+    }
+    void SendClick(Click c) {
+        Point back; GetCursorPos(out back); SetCursorPos(c.At.X, c.At.Y); KeySender.Send(c.Keys); SetCursorPos(back.X, back.Y);
     }
 
     // ---- self-checks ----
@@ -925,6 +1053,74 @@ class App : Form {
         Config dh = Of(Full(0, "1-double", "1-hold"));
         Expect(s, "double and hold are not swipes", dh.Profiles[0].Zones[0].HasSwipe(1) + " " + dh.HasSwipe(1, .5f, .5f, any), "False False");
     }
+    static Recognizer Down(int fingers) {
+        Recognizer q = new Recognizer(); for (int i = 0; i < fingers; i++) q.Update(i, true, .4f + i * .06f, .5f, i * 100);
+        return q;
+    }
+    static void CheckHolds(StringBuilder s) {
+        Recognizer q = Down(1); string got = q.HoldDue(499) + " " + q.HoldDue(500) + " " + q.HoldDue(600) + " " + q.Held;
+        q.Update(0, false, 0, 0, 520); Expect(s, "hold fires once", got + " " + (q.Finish(520, 600, .07f) == null ? "no tap" : "tap"), "False True False True no tap");
+        q = Down(2); Expect(s, "hold counts from the last landing", q.HoldDue(599) + " " + q.HoldDue(600), "False True");
+        q = Down(1); q.Update(0, true, .5f, .5f, 100); Expect(s, "movement cancels the hold", q.HoldDue(600).ToString(), "False");
+        q = Down(2); q.Update(1, false, 0, 0, 200); Expect(s, "early lift cancels the hold", q.HoldDue(700).ToString(), "False");
+        q = Down(1); q.CancelHold(); Expect(s, "click cancels the hold", q.HoldDue(500).ToString(), "False");
+        q = new Recognizer(); q.Update(0, true, .4f, .5f, 0, true); got = q.HoldDue(500).ToString(); q.Update(0, false, 0, 0, 100);
+        Expect(s, "palm blocks hold, not tap", got + " " + string.Join(" ", q.Finish(100, 350, .07f)), "False 1-tap");
+        q = Down(1); q.Update(0, false, 0, 0, 550);
+        Expect(s, "550 ms tap without a hold set", q.Finish(550, 600, .07f) == null ? "none" : "tap", "tap");
+        Expect(s, "550 ms touch with a hold set", q.Finish(550, 600, .07f, true) == null ? "none" : "tap", "none");
+    }
+    static StringBuilder log;
+    static Sequencer Seq(Config c) {
+        log = new StringBuilder(); Sequencer q = new Sequencer(); q.Cfg = c; q.Ok = delegate { return true; };
+        q.Run = delegate(string g, string id, Zone z, Point p) { log.Append(z == null ? g + " -;" : id + " " + z.Act[id] + ";"); };
+        q.Send = delegate(Click k) { log.Append("click " + k.Keys + ";"); };
+        return q;
+    }
+    // One 80 ms touch starting at this time.
+    static void Touched(Sequencer q, string g, float x, long at) {
+        q.Start(at, IntPtr.Zero); q.Result(new string[] { g }, x, .5f, Point.Empty, at + 80, IntPtr.Zero);
+    }
+    // The same, with a left click held back during it.
+    static void Clicked(Sequencer q, string g, long at) {
+        q.Start(at, IntPtr.Zero); q.Keep(new ClickGate().Keep(0x201, Point.Empty), true); q.Result(new string[] { g }, .7f, .5f, Point.Empty, at + 80, IntPtr.Zero);
+    }
+    static void CheckSequencer(StringBuilder s) {
+        Config c = Of(Full(0, "1-tap=a", "1-double=b", "1-left=c", "2-tap=d", "1-hold=h")); IntPtr w = IntPtr.Zero, other = new IntPtr(2);
+        Sequencer q = Seq(c); Touched(q, "1-tap", .7f, 0); q.Tick(380, w); string got = log.ToString(); q.Tick(381, w);
+        Expect(s, "single tap waits for a double", got + "|" + log, "|1-tap a;");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); q.Start(380, w); q.Tick(500, w); q.Result(new string[] { "1-tap" }, .7f, .5f, Point.Empty, 520, w); q.Tick(2000, w);
+        Expect(s, "double tap in time", log.ToString(), "1-double b;");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); Touched(q, "1-tap", .7f, 500); q.Tick(2000, w);
+        Expect(s, "second tap too late", log.ToString(), "1-tap a;1-tap a;");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); Touched(q, "2-tap", .7f, 200); q.Tick(2000, w);
+        Expect(s, "second tap with another finger count", log.ToString(), "1-tap a;2-tap d;");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); Touched(q, "1-left", .7f, 200);
+        Expect(s, "tap then swipe", log.ToString(), "1-tap a;1-left c;");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); q.Start(200, w); q.Hold("1-hold", .7f, .5f, Point.Empty, w);
+        Expect(s, "tap then hold", log.ToString(), "1-tap a;1-hold h;");
+        q = Seq(Of(Full(.5f, "1-tap=a", "1-double=b"))); Touched(q, "1-tap", .7f, 0); Touched(q, "1-tap", .2f, 200);
+        Expect(s, "second tap outside the zone", log.ToString(), "1-tap a;1-tap -;");
+        q = Seq(Of(Full(0, "1-tap=a"))); Touched(q, "1-tap", .7f, 0);
+        Expect(s, "no wait without a double tap", log.ToString(), "1-tap a;");
+
+        Config only = Of(Full(0, "1-double=b"));
+        q = Seq(only); Clicked(q, "1-tap", 0); got = log.ToString(); q.Tick(381, w);
+        Expect(s, "click held, then sent", got + "|" + log, "|click LButton;1-tap -;");
+        q = Seq(only); Touched(q, "1-tap", .7f, 0); got = q.KeepsNext.ToString(); q.Keep(new ClickGate().Keep(0x204, Point.Empty), false); got += " " + q.KeepsNext; q.Tick(381, w);
+        Expect(s, "click after the lift is held", got + " " + log, "True False click RButton;1-tap -;");
+        q = Seq(only); Clicked(q, "1-tap", 0); Clicked(q, "1-tap", 200); q.Tick(2000, w);
+        Expect(s, "double drops the click", log.ToString(), "1-double b;");
+        q = Seq(only); Clicked(q, "1-tap", 0); q.Tick(200, other); q.Tick(2000, other);
+        Expect(s, "window change drops the tap and click", log.ToString(), "");
+        q = Seq(only); Clicked(q, "1-tap", 0); q.Cancel(); q.Tick(2000, w);
+        Expect(s, "cancel sends the click", log.ToString(), "click LButton;");
+        q = Seq(only); Clicked(q, "1-left", 0);
+        Expect(s, "not a tap releases the click", log.ToString(), "click LButton;1-left -;");
+
+        ClickGate gate = new ClickGate(); string keys = gate.Keep(0x201, Point.Empty).Keys;
+        Expect(s, "late up of a kept click", keys + " " + gate.Up(0x202) + " " + gate.Up(0x202), "LButton True False");
+    }
     static void CheckFiles(StringBuilder s, string outPath) {
         string tmp = outPath + ".old.ini", v2 = Path.ChangeExtension(tmp, ".v2.ini"), v3 = Path.ChangeExtension(tmp, ".v3.ini");
         File.Delete(v2); File.Delete(v3);
@@ -1006,6 +1202,8 @@ class App : Form {
         Expect(s, "double tap clicks", ok ? "blocked" : "leaked", "blocked"); Expect(s, "click a second later", q.Down(0x201, 1300, false) ? "blocked" : "allowed", "allowed");
         CheckConflicts(s);
         CheckGestures(s);
+        CheckHolds(s);
+        CheckSequencer(s);
         CheckFiles(s, outPath);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
