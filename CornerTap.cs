@@ -64,6 +64,24 @@ class Zone {
     public static bool InStrip(string edge, float x, float y) {
         return edge == "edgeleft" ? x <= .05f : edge == "edgeright" ? x >= .95f : edge == "edgetop" ? y <= .07f : edge == "edgebottom" && y >= .90f;
     }
+    // What to say about an edge swipe in a zone that doesn't reach its strip, or null.
+    public string Warning(string id) {
+        if (GestureDef.KindOf(id) != GKind.Edge) return null;
+        string e = id.Substring(2);
+        return InStrip(e, e == "edgeright" ? R : L, e == "edgebottom" ? B : T) ? null : "Zone must touch the " + e.Substring(4) + " edge";
+    }
+    // The ids set here, by fingers and then in table order.
+    public List<string> Ids() {
+        List<string> r = new List<string>(Act.Keys);
+        r.Sort(delegate(string a, string b) { return a[0] != b[0] ? a[0] - b[0] : GestureDef.Index(a) - GestureDef.Index(b); });
+        return r;
+    }
+    // The gestures to offer for this many fingers. old, the id being edited, is always among them.
+    public List<GestureDef> Offers(int fingers, string old) {
+        return new List<GestureDef>(GestureDef.All).FindAll(delegate(GestureDef g) {
+            string id = fingers + "-" + g.Name; return g.Kind != GKind.Edge || (fingers == 1 && (id == old || Warning(id) == null));
+        });
+    }
     public Zone Clone() { Zone z = (Zone)MemberwiseClone(); z.Act = new SortedDictionary<string, string>(Act); return z; }
 }
 
@@ -467,6 +485,25 @@ class Pad {
     class Finger { public ushort Link; public bool HasX, HasY, HasId; public int X0, X1, Y0, Y1; }
     IntPtr pp; List<Finger> fingers = new List<Finger>(); int remaining; bool confidence; // the pad reports it
     public Recognizer Rec = new Recognizer(); public string Info = "";
+    public static int MaxContacts; // the most fingers any pad says it can report, 0 if none has said
+    [DllImport("hid.dll")] [return: MarshalAs(UnmanagedType.U1)] static extern bool HidD_GetFeature(IntPtr h, byte[] rep, int len);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    // Feature value 0x0D/0x55, contact count maximum. Silent if the pad won't tell.
+    void ReadMax(IntPtr dev, byte[] caps) {
+        ushort len = BitConverter.ToUInt16(caps, 8), cnt = BitConverter.ToUInt16(caps, 60); if (len == 0 || cnt == 0) return;
+        byte[] vc = new byte[72 * cnt]; if (HidP_GetValueCaps(2, vc, ref cnt, pp) != OK) return;
+        uint n = 0; GetRawInputDeviceInfo(dev, 0x20000007, IntPtr.Zero, ref n); if (n == 0) return;
+        IntPtr s = Marshal.AllocHGlobal((int)n); GetRawInputDeviceInfo(dev, 0x20000007, s, ref n);
+        string path = Marshal.PtrToStringAnsi(s); Marshal.FreeHGlobal(s); // the ANSI call, like the others here
+        IntPtr h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (h == new IntPtr(-1)) return;
+        for (int i = 0; i < cnt; i++) {
+            int o = i * 72; if (BitConverter.ToUInt16(vc, o) != 0x0D || BitConverter.ToUInt16(vc, o + 56) != 0x55) continue;
+            byte[] rep = new byte[len]; rep[0] = vc[o + 2]; uint v;
+            if (HidD_GetFeature(h, rep, len) && HidP_GetUsageValue(2, 0x0D, 0, 0x55, out v, pp, rep, len) == OK) MaxContacts = Math.Max(MaxContacts, (int)v);
+        }
+        CloseHandle(h);
+    }
     public bool Valid { get { return fingers.Count > 0; } }
     public Pad(IntPtr dev) {
         uint n = 0; GetRawInputDeviceInfo(dev, 0x20000005, IntPtr.Zero, ref n); if (n == 0) return;
@@ -484,6 +521,7 @@ class Pad {
             else if (page == 0x0D && us == 0x51) f.HasId = true;
         }
         foreach (Finger f in map.Values) if (f.HasX && f.HasY && f.HasId && f.X1 > f.X0 && f.Y1 > f.Y0) fingers.Add(f);
+        if (Valid) ReadMax(dev, caps);
         if (Valid) Info = fingers.Count + " finger slots per report, X " + fingers[0].X0 + ".." + fingers[0].X1 + ", Y " + fingers[0].Y0 + ".." + fingers[0].Y1;
     }
     public void Report(byte[] r, long now) {
@@ -564,9 +602,14 @@ class PadView : Control {
             Zone z = Zones[i]; RectangleF r = Box(z);
             using (Brush b = new SolidBrush(s ? Color.FromArgb(90, 0, 103, 192) : Color.FromArgb(70, 100, 116, 139))) g.FillRectangle(b, r);
             using (Pen p = new Pen(s ? Color.FromArgb(0, 103, 192) : Color.FromArgb(130, 140, 155), s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
-            StringBuilder t = new StringBuilder(z.Name);
-            foreach (KeyValuePair<string, string> a in z.Act) t.Append("\n" + a.Key.Substring(0, 1) + "\u00d7 " + a.Key.Substring(2) + "  " + KeySender.Show(a.Value));
-            using (StringFormat f = new StringFormat()) { f.Trimming = StringTrimming.EllipsisCharacter; g.DrawString(t.ToString(), Font, Brushes.Black, RectangleF.Inflate(r, -6, -6), f); }
+            List<string> t = new List<string>(); t.Add(z.Name);
+            foreach (string id in z.Ids()) t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + KeySender.Show(z.Act[id]));
+            RectangleF q = RectangleF.Inflate(r, -6, -6); float line = Font.GetHeight(g); int fit = Math.Max(1, (int)(q.Height / line));
+            using (StringFormat f = new StringFormat(StringFormatFlags.NoWrap)) {
+                f.Trimming = StringTrimming.EllipsisCharacter;
+                for (int n = 0; n < Math.Min(t.Count, fit); n++)
+                    g.DrawString(n > 0 && n == fit - 1 && t.Count > fit ? "..." : t[n], Font, Brushes.Black, new RectangleF(q.X, q.Y + n * line, q.Width, line + 1), f);
+            }
             if (s) foreach (PointF c in new PointF[] { new PointF(r.Left, r.Top), new PointF(r.Right, r.Top), new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Bottom) })
                 using (Brush b = new SolidBrush(Color.FromArgb(0, 103, 192))) g.FillRectangle(b, c.X - 4, c.Y - 4, 8, 8);
         }
@@ -587,26 +630,57 @@ class KeyBox : TextBox {
 }
 
 class ActionDialog : Form {
-    public string Result; KeyBox box = new KeyBox(); ComboBox list = new ComboBox(); bool busy;
-    public ActionDialog(string gesture, string current) {
+    public string Result = "", Id; KeyBox box = new KeyBox(); ComboBox list = new ComboBox(), count = new ComboBox(), kind = new ComboBox();
+    Label note = new Label(); Zone zone; string old; List<GestureDef> offered; bool busy;
+
+    // The lines under the common actions. old is the id being edited, or null when adding.
+    public static string Notes(Zone z, string old, string id, int maxContacts) {
+        List<string> r = new List<string>(); string keys;
+        if (id != old && z.Act.TryGetValue(id, out keys)) r.Add("Already set: " + KeySender.Show(keys) + ". OK replaces it.");
+        GKind k = GestureDef.KindOf(id);
+        if (k == GKind.Double) r.Add("Single taps here will wait 0.3 s. Tap-and-drag will not work here.");
+        if (k == GKind.Hold) r.Add("A finger resting here can trigger this.");
+        if (id[0] == '4' && maxContacts > 0 && maxContacts < 4) r.Add("This trackpad reports up to " + maxContacts + " fingers.");
+        return string.Join("\n", r.ToArray());
+    }
+    // id is the gesture being edited, or null to add one.
+    public ActionDialog(Zone z, string id) {
+        zone = z; old = id;
+        string start = id;
+        if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name); }); start = "1-" + (free == null ? "tap" : free.Name); }
+        string current = id == null ? "" : z.Act[id];
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = gesture; ClientSize = new Size(360, 206); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
-        Label a = new Label(); a.Text = "Click the box, then press the key or shortcut:"; a.SetBounds(16, 14, 330, 20);
-        box.SetBounds(16, 38, 328, 26);
-        Label b = new Label(); b.Text = "Or choose a common action:"; b.SetBounds(16, 78, 330, 20);
-        list.SetBounds(16, 102, 328, 26); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
+        Text = id == null ? "Add gesture" : "Edit gesture"; ClientSize = new Size(360, 312); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        Label c = new Label(); c.Text = "Fingers"; c.SetBounds(16, 17, 60, 20);
+        count.SetBounds(80, 14, 264, 26); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
+        Label d = new Label(); d.Text = "Gesture"; d.SetBounds(16, 51, 60, 20);
+        kind.SetBounds(80, 48, 264, 26); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
+        Label a = new Label(); a.Text = "Click the box, then press the key or shortcut:"; a.SetBounds(16, 86, 330, 20);
+        box.SetBounds(16, 108, 328, 26);
+        Label b = new Label(); b.Text = "Or choose a common action:"; b.SetBounds(16, 144, 330, 20);
+        list.SetBounds(16, 166, 328, 26); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) list.Items.Add(KeySender.Presets[i, 0]);
-        Button ok = new Button(), rm = new Button(), no = new Button();
-        rm.Text = "Remove action"; rm.SetBounds(16, 158, 120, 32); rm.Enabled = current.Length > 0; rm.Click += delegate { Result = ""; DialogResult = DialogResult.OK; };
-        ok.Text = "OK"; ok.SetBounds(172, 158, 82, 32); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
-        no.Text = "Cancel"; no.SetBounds(262, 158, 82, 32); no.DialogResult = DialogResult.Cancel;
+        note.SetBounds(16, 200, 328, 62); note.UseMnemonic = false;
+        Button ok = new Button(), no = new Button();
+        ok.Text = "OK"; ok.SetBounds(172, 268, 82, 32); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
+        no.Text = "Cancel"; no.SetBounds(262, 268, 82, 32); no.DialogResult = DialogResult.Cancel;
         box.Keys0 = current; box.Text = KeySender.Show(current);
         for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
         list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); };
         box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; };
-        Controls.AddRange(new Control[] { box, a, b, list, rm, ok, no }); ActiveControl = box;
+        count.SelectedIndex = start[0] - '1'; Offer(start.Substring(2));
+        count.SelectedIndexChanged += delegate { Offer(Id.Substring(2)); };
+        kind.SelectedIndexChanged += delegate { if (!busy) Pick(); };
+        Controls.AddRange(new Control[] { count, kind, box, list, ok, no, c, d, a, b, note }); ActiveControl = box;
         ResumeLayout(false); PerformLayout();
     }
+    void Offer(string name) {
+        busy = true; offered = zone.Offers(count.SelectedIndex + 1, old); kind.Items.Clear();
+        foreach (GestureDef g in offered) kind.Items.Add(g.Label);
+        kind.SelectedIndex = Math.Max(0, offered.FindIndex(delegate(GestureDef g) { return g.Name == name; }));
+        busy = false; Pick();
+    }
+    void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); }
 }
 
 // Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
@@ -673,11 +747,11 @@ static class Conflicts {
 
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
-    static readonly int[] Grid = { 0, 3, 4, 5, 6 }; // table rows the button grid shows
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1;
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(); Button[,] act = new Button[5, 3];
+    Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), gadd = new Button();
+    Panel rows = new Panel(); Label help; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
     PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); Label swipeL = new Label(), tapL = new Label(), live = new Label(); CheckBox startup = new CheckBox();
     Panel banner = new Panel(); Label warning = new Label();
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
@@ -709,20 +783,14 @@ class SettingsForm : Form {
 
         L("Zone", 600, 137, 70, 20); zones.DropDownStyle = ComboBoxStyle.DropDownList; Put(zones, 676, 134, 308, 26);
         L("Name", 600, 171, 70, 20); Put(name, 676, 168, 308, 26);
-        for (int f = 0; f < 3; f++) L(GestureDef.FN[f], 684 + f * 102, 208, 98, 20);
-        for (int i = 0; i < 5; i++) {
-            L(GestureDef.All[Grid[i]].Label, 600, 238 + i * 36, 80, 20);
-            for (int f = 0; f < 3; f++) {
-                Button b = new Button(); b.AutoEllipsis = true; act[i, f] = b; int gi = i, fi = f; b.Click += delegate { EditAction(gi, fi); };
-                Put(b, 682 + f * 102, 231 + i * 36, 98, 32);
-            }
-        }
-        L("If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n\n" +
+        L("Gestures in this zone", 600, 210, 200, 20); Btn(gadd, "Add gesture", 874, 204, 110);
+        rows.AutoScroll = true; Put(rows, 600, 236, 384, 174);
+        help = L("If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
           "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.", 600, 416, 384, 72);
         Put(banner, 600, 488, 384, 150); warning.UseMnemonic = false; warning.AutoEllipsis = true; warning.SetBounds(8, 2, 368, 120); banner.Controls.Add(warning);
-        Button open = new Button(); open.Text = "Open touchpad settings"; open.UseVisualStyleBackColor = true; open.SetBounds(8, 122, 180, 26); banner.Controls.Add(open);
+        open.Text = "Open touchpad settings"; open.UseVisualStyleBackColor = true; open.SetBounds(8, 122, 180, 26); banner.Controls.Add(open);
         open.Click += delegate { OpenTouchpad(); };
-        LinkLabel win = new LinkLabel(); win.Text = "Open Windows touchpad settings"; Put(win, 600, 646, 180, 20);
+        win.Text = "Open Windows touchpad settings"; Put(win, 600, 646, 186, 20);
         win.LinkClicked += delegate { OpenTouchpad(); };
         save.Text = "Save"; Put(save, 786, 640, 94, 34); Button close = new Button(); close.Text = "Close"; Put(close, 890, 640, 94, 34);
 
@@ -743,7 +811,8 @@ class SettingsForm : Form {
         title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; Dirty(); };
         pick.Click += delegate { PickApp(); };
 
-        view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
+        view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); Rows(); };
+        gadd.Click += delegate { EditGesture(null); };
         zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
         name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; Dirty(); };
         add.Click += delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
@@ -761,7 +830,8 @@ class SettingsForm : Form {
             DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
             if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
         };
-        save.Enabled = false; Listen(); Warn(); ResumeLayout(false); PerformLayout();
+        save.Enabled = false; Listen(); ResumeLayout(false); PerformLayout();
+        ready = true; Rows(); Warn();
     }
     static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
@@ -769,6 +839,12 @@ class SettingsForm : Form {
     void Warn() {
         bool amber; string text = Conflicts.Evaluate(cfg, Conflicts.Read, out amber);
         warning.Text = text; banner.BackColor = amber ? Color.FromArgb(255, 228, 150) : SystemColors.ControlLight; banner.Visible = text.Length > 0;
+        if (!ready) return;
+        // A long message makes the banner grow upward, over the help text.
+        float k = banner.Width / 384f; int bottom = (int)(638 * k), need = TextRenderer.MeasureText(text, warning.Font, new Size(warning.Width, 0), TextFormatFlags.WordBreak).Height + (int)(36 * k);
+        int top = Math.Max((int)(412 * k), Math.Min((int)(488 * k), bottom - need));
+        banner.SetBounds(banner.Left, top, banner.Width, bottom - top); warning.Height = banner.Height - (int)(32 * k); open.Top = banner.Height - (int)(28 * k);
+        help.Visible = text.Length == 0 || top >= help.Bottom;
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
     Zone Cur { get { return Pr.Zones[view.Sel]; } }
@@ -785,18 +861,47 @@ class SettingsForm : Form {
     void Fill(int i) {
         loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
         bool on = i >= 0; name.Enabled = zones.Enabled = del.Enabled = dup.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
-        for (int g = 0; g < 5; g++) for (int f = 0; f < 3; f++) {
-            string v; bool has = c.Act.TryGetValue((f + 1) + "-" + GestureDef.All[Grid[g]].Name, out v);
-            act[g, f].Text = has ? KeySender.Show(v).Replace("&", "&&") : "\u2013"; act[g, f].Enabled = on; act[g, f].ForeColor = has ? Color.FromArgb(0, 80, 160) : Color.Gray;
-        }
-        loading = false; view.Invalidate();
+        loading = false; view.Invalidate(); Rows();
     }
-    void EditAction(int g, int f) {
-        string id = (f + 1) + "-" + GestureDef.All[Grid[g]].Name, v; if (!Cur.Act.TryGetValue(id, out v)) v = "";
-        using (ActionDialog d = new ActionDialog(GestureDef.Full(id), v)) {
-            if (d.ShowDialog(this) != DialogResult.OK) return;
-            if (d.Result.Length == 0) Cur.Act.Remove(id);
-            else { try { KeySender.Parse(d.Result); Cur.Act[id] = d.Result; } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; } }
+    // The list of gestures in the selected zone. Made again only when what it shows has changed.
+    void Rows() {
+        if (!ready) return;
+        Zone z = view.Sel >= 0 ? Cur : null; gadd.Enabled = rows.Enabled = z != null;
+        List<string> ids = z == null ? new List<string>() : z.Ids();
+        StringBuilder now = new StringBuilder(z == null ? "-" : "+"); foreach (string id in ids) now.Append(id + "=" + z.Act[id] + "|" + z.Warning(id) + "\n");
+        if (now.ToString() == shown) return;
+        shown = now.ToString();
+        int scroll = -rows.AutoScrollPosition.Y, y = 0; float k = rows.Width / 384f;
+        while (rows.Controls.Count > 0) rows.Controls[0].Dispose();
+        rows.AutoScrollPosition = Point.Empty;
+        if (z != null && ids.Count == 0) Cell(new Label(), "No gestures yet.", 0, 6, 200, 20, k);
+        foreach (string each in ids) {
+            string id = each, warn = z.Warning(id);
+            Cell(new Label(), id.Substring(0, 1) + "\u00d7", 0, y + 6, 20, 20, k);
+            Cell(new Label(), GestureDef.All[GestureDef.Index(id)].Label, 20, y + 6, 138, 20, k);
+            Label action = new Label(); action.AutoEllipsis = true; action.ForeColor = Color.FromArgb(0, 80, 160);
+            Cell(action, KeySender.Show(z.Act[id]), 160, y + 6, 96, 20, k);
+            Button edit = new Button(), remove = new Button();
+            // Later, because either one disposes the button that was clicked.
+            edit.Click += delegate { BeginInvoke(new MethodInvoker(delegate { EditGesture(id); })); };
+            remove.Click += delegate { BeginInvoke(new MethodInvoker(delegate { if (Cur.Act.Remove(id)) { Rows(); Dirty(); } })); };
+            Cell(edit, "Edit", 258, y + 2, 44, 28, k); Cell(remove, "Remove", 304, y + 2, 62, 28, k);
+            if (warn != null) { Label w = new Label(); w.ForeColor = Color.FromArgb(170, 80, 0); Cell(w, warn, 20, y + 30, 340, 18, k); }
+            y += warn == null ? 32 : 50;
+        }
+        rows.AutoScrollPosition = new Point(0, scroll);
+    }
+    void Cell(Control c, string text, int x, int y, int w, int h, float k) {
+        Label l = c as Label; if (l != null) l.UseMnemonic = false;
+        c.Text = text; c.SetBounds((int)(x * k), (int)(y * k), (int)(w * k), (int)(h * k)); rows.Controls.Add(c);
+    }
+    void EditGesture(string old) {
+        Zone z = Cur;
+        using (ActionDialog d = new ActionDialog(z, old)) {
+            if (d.ShowDialog(this) != DialogResult.OK || d.Result.Length == 0) return;
+            try { KeySender.Parse(d.Result); } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; }
+            if (old != null) z.Act.Remove(old);
+            z.Act[d.Id] = d.Result;
         }
         Fill(view.Sel); Dirty();
     }
@@ -1246,7 +1351,7 @@ class App : Form {
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
         uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
-        foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info); }
+        foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info + ", up to " + Pad.MaxContacts + " fingers (0 = not told)"); }
         s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
         string tmp = outPath + ".ini"; c.Save(tmp); Expect(s, "settings survive save and reload", Config.Load(tmp).Text() == c.Text() ? "same" : "different", "same"); File.Delete(tmp);
         Config k = new Config(); Zone a = new Zone(); a.T = .7f; a.R = 1; a.B = 1; string[] g = { "tap", "left", "right", "up", "down" };
@@ -1278,8 +1383,23 @@ class App : Form {
         CheckSequencer(s);
         CheckQuiet(s);
         CheckWatch(s);
+        CheckList(s);
         CheckFiles(s, outPath);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
+    }
+    static void CheckList(StringBuilder s) {
+        Zone z = new Zone(); z.L = .3f; z.R = .7f; z.T = .3f; z.B = 1;
+        foreach (string id in new string[] { "2-tap", "1-edgebottom", "1-left", "1-double" }) z.Act[id] = "x";
+        Expect(s, "list order", string.Join(" ", z.Ids().ToArray()), "1-double 1-left 1-edgebottom 2-tap");
+        Expect(s, "edge out of reach", z.Warning("1-edgeleft"), "Zone must touch the left edge");
+        Expect(s, "edges in reach", (z.Warning("1-edgebottom") ?? "ok") + " " + (z.Warning("1-tap") ?? "ok"), "ok ok");
+        Converter<GestureDef, string> name = delegate(GestureDef g) { return g.Name; };
+        Func<int, string, string> edges = delegate(int f, string old) { return string.Join(" ", z.Offers(f, old).FindAll(delegate(GestureDef g) { return g.Kind == GKind.Edge; }).ConvertAll(name).ToArray()); };
+        Expect(s, "edges offered", edges(1, null) + " / " + edges(1, "1-edgetop") + " / " + edges(2, "1-edgetop"), "edgebottom / edgetop edgebottom / ");
+        Expect(s, "note on a used gesture", ActionDialog.Notes(z, "1-left", "2-tap", 0), "Already set: x. OK replaces it.");
+        Expect(s, "no note on the edited gesture", ActionDialog.Notes(z, "2-tap", "2-tap", 3), "");
+        Expect(s, "note on four-finger hold", ActionDialog.Notes(z, null, "4-hold", 3), "A finger resting here can trigger this.\nThis trackpad reports up to 3 fingers.");
+        Expect(s, "no finger note when unknown or enough", ActionDialog.Notes(z, null, "4-tap", 0) + ActionDialog.Notes(z, null, "4-tap", 5), "");
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
@@ -1291,7 +1411,14 @@ class App : Form {
         if (arg == "--check") { string o = Path.Combine(dir, "check.txt"); try { Check(ini, o); } catch (Exception x) { File.WriteAllText(o, "FAILED " + x); } return; }
         SetProcessDPIAware(); Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
         if (arg == "--shot") {
-            Shot(new SettingsForm(Config.Load(ini), ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog("One finger, tap", "<"), Path.Combine(dir, "shot2.png")); return;
+            Config c = Config.Load(ini);
+            if (c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 2) { // a few more gestures, for the picture only
+                List<Zone> z = c.Profiles[0].Zones;
+                z[0].Act["1-double"] = "MediaPlayPause"; z[0].Act["1-edgeleft"] = "BrowserBack"; z[0].Act["2-hold"] = "VolumeMute";
+                z[2].Act["1-up"] = "VolumeUp"; z[2].Act["1-down"] = "VolumeDown";
+            }
+            Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();
+            Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png")); return;
         }
         bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
             if (!first) { MessageBox.Show("CornerTap is already running. Look for its icon near the clock.", "CornerTap"); return; }

@@ -9,7 +9,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 ## What it does
 
 - **Zones:** draw areas on a picture of your trackpad, then move and resize them.
-- **Gestures:** one-, two- and three-finger taps, and swipes left, right, up and down.
+- **Gestures:** with one to four fingers: tap, double tap, hold, and swipes left, right, up, down and diagonally. With one finger, also swipes in from the left, right, top or bottom edge.
 - **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause and switching tabs.
 - **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
 - **Live view:** see your fingers and the last gesture it detected in the settings window.
@@ -53,9 +53,15 @@ If that profile has no action for a gesture in that spot, the next matching prof
 
 ## Known limits
 
-- **Three-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
+- **Three- and four-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
+- **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
+- **Clicks near a double tap:** where a double tap is set, a click (or click-drag) made during a touch or while a tap waits is delivered as a single click afterwards, and Ctrl or Shift clicks may lose the modifier.
+- **Holds:** a finger resting on the trackpad can trigger one.
+- **Edge swipes:** the zone has to reach that edge of the trackpad.
+- **Four fingers:** some trackpads cannot report four.
+- **Older versions:** an older CornerTap drops the newer gestures if it saves the settings.
 - **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.
 - **Websites:** these are recognized by window title only, not by address.
 - **Text boxes:** if you're typing, an action that sends a letter will type that letter.
