@@ -30,7 +30,7 @@ So far it has only been used on one Windows 10 PC, with a trackpad that identifi
 
 After that, CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
 
-To remove it, untick **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
+To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
 
 ## Which profile is used
 
@@ -49,7 +49,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.
-- **Websites:** these are recognised by window title only, not by address.
+- **Websites:** these are recognized by window title only, not by address.
 - **Text boxes:** if you're typing, an action that sends a letter will type that letter.
 
 ## Privacy

@@ -82,7 +82,7 @@ class Config {
     }
     static Config Starter() {
         Config c = new Config(); Profile p = new Profile(); p.Name = p.Title = "YouTube"; c.Profiles.Add(p);
-        Zone a = new Zone(), b = new Zone(), m = new Zone(); a.Name = "Bottom left"; b.Name = "Bottom right"; m.Name = "Bottom centre";
+        Zone a = new Zone(), b = new Zone(), m = new Zone(); a.Name = "Bottom left"; b.Name = "Bottom right"; m.Name = "Bottom center";
         a.R = .25f; a.T = b.T = m.T = .75f; a.B = b.B = m.B = 1; b.L = .75f; b.R = 1; m.L = .25f; m.R = .75f;
         a.Act["1-tap"] = "<"; b.Act["1-tap"] = ">"; m.Act["1-left"] = "j"; m.Act["1-right"] = "l";
         p.Zones.AddRange(new Zone[] { a, b, m }); return c;
