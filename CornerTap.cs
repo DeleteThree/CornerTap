@@ -1119,7 +1119,7 @@ class ActionDialog : Form {
         }
         if (t == DeedType.Text) {
             TableLayoutPanel p = SettingsForm.Grid("textpanel", 100);
-            SettingsForm.Wide(typed, "typed"); typed.Multiline = typed.AcceptsReturn = true; typed.ScrollBars = ScrollBars.Vertical; typed.Height = 90;
+            SettingsForm.Wide(typed, "typed"); typed.Multiline = typed.AcceptsReturn = true; typed.ScrollBars = ScrollBars.Vertical; typed.Height = 90; typed.MaxLength = int.MaxValue;
             typed.Text = mine ? d.Value.Replace("\n", "\r\n") : "";
             typed.TextChanged += delegate {
                 if (typed.Text.IndexOf('\t') >= 0) { int at = typed.SelectionStart; typed.Text = Untab(typed.Text); typed.SelectionStart = at; typed.ScrollToCaret(); } // pasted
@@ -1824,16 +1824,17 @@ class App : Form {
                 }
                 if (gate.Down(msg, t, eat)) return (IntPtr)1;
                 foreach (Pad p in pads.Values) p.Rec.CancelHold();
-                ClickedAt(l);
+                ClickedAt();
             } else if ((msg == 0x202 || msg == 0x205 || msg == 0x208) && gate.Up(msg)) return (IntPtr)1;
-            else if (msg == 0x20B) ClickedAt(l); // the side buttons
+            else if (msg == 0x20B) ClickedAt(); // the side buttons
         }
         return CallNextHookEx(hook, code, w, l);
     }
     // A button went down and is not blocked. Outside the popup it closes it, and goes on to its target.
-    void ClickedAt(IntPtr l) {
-        ActionPopup open = popup;
-        if (open != null && open.Outside(new Point(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4))))
+    void ClickedAt() {
+        ActionPopup open = popup; if (open == null) return;
+        Point at; // not the hook's point: that is per monitor, the popup's bounds are not
+        if (GetCursorPos(out at) && open.Outside(at))
             BeginInvoke((MethodInvoker)delegate { if (open == popup) ClosePopup(); }); // never delay the hook
     }
     ActionPopup popup;
@@ -1846,7 +1847,9 @@ class App : Form {
         });
         p.FormClosed += delegate { if (popup == p) popup = null; };
         foreach (Pad pad in pads.Values) pad.Rec.UseUp();
-        popup = p; p.ShowAt(at);
+        popup = p;
+        try { p.ShowAt(at); }
+        catch { popup = null; p.Dispose(); throw; } // or zones would stay paused until a restart
     }
     // A click goes where the gesture was made, not on the popup's row, so the pointer is moved back first.
     static void Picked(Deed choice, IntPtr under, Point at, Action<Point> move, Action<Deed, IntPtr, Point> start) {
