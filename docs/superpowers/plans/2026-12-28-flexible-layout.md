@@ -19,7 +19,7 @@
 
 **Build and test** (PowerShell, repo root):
 ```
-cmd /c build.cmd nopause
+cmd /c .\build.cmd nopause
 Start-Process .\CornerTap.exe -ArgumentList --check -Wait
 Select-String -Path check.txt -Pattern '^FAIL|ALL PASSED|FAILED$'
 ```
