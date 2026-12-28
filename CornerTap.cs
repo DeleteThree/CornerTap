@@ -41,11 +41,64 @@ class GestureDef {
     public static string Full(string id) { return FN[id[0] - '1'] + ", " + All[Index(id)].Label.ToLowerInvariant(); }
 }
 
+enum DeedType { Key, Open, Text, Steps, Toggle, Popup, Pause }
+enum Place { Gesture, Choice, Step } // Choice is a toggle side or a popup choice
+
+// What a gesture does. Value holds the keys, the Open target or the text; Kids the steps, sides or choices.
+class Deed {
+    public DeedType Type; public string Value = "", Args = "", Name = ""; public bool Enter; public int Wait;
+    public List<Deed> Kids = new List<Deed>();
+    public const int MaxSteps = 20, MaxChoices = 12, MinWait = 50, MaxWait = 60000;
+    public static Deed Key(string keys) { Deed d = new Deed(); d.Value = keys; return d; }
+    public static bool Allowed(Place place, DeedType t) {
+        if (t == DeedType.Pause) return place == Place.Step;
+        return place == Place.Gesture || t == DeedType.Key || t == DeedType.Open || t == DeedType.Text || (place == Place.Choice && t == DeedType.Steps);
+    }
+    public Deed Clone() {
+        Deed d = (Deed)MemberwiseClone(); d.Kids = new List<Deed>(); foreach (Deed k in Kids) d.Kids.Add(k.Clone()); return d;
+    }
+    static string Count(int n, string what) { return n + " " + what + (n == 1 ? "" : "s"); }
+    // At most n characters and "...", never splitting an emoji.
+    public static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, char.IsHighSurrogate(s[n - 1]) ? n - 1 : n) + "..."; }
+    // The short name.
+    public string Label() {
+        switch (Type) {
+            case DeedType.Open: return "Open: " + Short(Value);
+            case DeedType.Text: return "Type: " + Value.Replace("\r", "").Replace('\n', ' ');
+            case DeedType.Steps: return Count(Kids.Count, "step");
+            case DeedType.Toggle: return "Toggle: " + string.Join(" / ", Kids.ConvertAll<string>(delegate(Deed k) { return k.Label(); }).ToArray());
+            case DeedType.Popup: return "Popup: " + Count(Kids.Count, "choice");
+            case DeedType.Pause: return "Pause " + (Wait / 1000.0).ToString("0.###", CultureInfo.InvariantCulture) + " s";
+            default: return KeySender.Show(Value);
+        }
+    }
+    // A file or folder by its name without the extension; an address (two or more letters and a colon) as it is.
+    // Done by hand: the Path functions throw on some of what can be typed here.
+    static string Short(string target) {
+        if (target.IndexOf(':') > 1 || target.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) return target;
+        string s = target.TrimEnd('\\', '/'); s = s.Substring(s.LastIndexOfAny(new char[] { '\\', '/' }) + 1);
+        int dot = s.LastIndexOf('.'); if (dot > 0) s = s.Substring(0, dot);
+        return s.Length == 0 ? target : s;
+    }
+    // Everything it does, a line for each part.
+    public string Details() { StringBuilder b = new StringBuilder(); Tell(b, ""); return b.ToString(); }
+    void Tell(StringBuilder b, string pad) {
+        string inner = pad + "  ";
+        if (Type == DeedType.Open) { b.Append("Open: " + Value); if (Args.Length > 0) b.Append("\n" + inner + "Arguments: " + Args); }
+        else if (Type == DeedType.Text) { b.Append("Type: " + Value.Replace("\n", "\n" + inner)); if (Enter) b.Append("\n" + inner + "Then press Enter"); }
+        else b.Append(Type == DeedType.Toggle ? "Toggle" : Label());
+        for (int i = 0; i < Kids.Count; i++) {
+            string head = Type == DeedType.Toggle ? (i == 0 ? "First" : "Then") : Type == DeedType.Popup && Kids[i].Name.Length > 0 ? Kids[i].Name : null;
+            b.Append("\n" + inner + (head == null ? (i + 1) + ". " : head + ": ")); Kids[i].Tell(b, inner);
+        }
+    }
+}
+
 // A rectangle on the pad (0..1) and what each gesture in it does.
 class Zone {
     public string Name = "Zone", When = ""; // When is only used while reading version 2 settings
     public float L, T, R, B;
-    public SortedDictionary<string, string> Act = new SortedDictionary<string, string>();
+    public SortedDictionary<string, Deed> Act = new SortedDictionary<string, Deed>();
     public bool Contains(float x, float y) { return x >= L && x <= R && y >= T && y <= B; }
     public bool HasSwipe(int fingers) {
         foreach (string k in Act.Keys) if (k[0] == (char)('0' + fingers) && GestureDef.KindOf(k) >= GKind.Swipe) return true;
@@ -82,7 +135,11 @@ class Zone {
             string id = fingers + "-" + g.Name; return g.Kind != GKind.Edge || (fingers == 1 && (id == old || Warning(id) == null));
         });
     }
-    public Zone Clone() { Zone z = (Zone)MemberwiseClone(); z.Act = new SortedDictionary<string, string>(Act); return z; }
+    public Zone Clone() {
+        Zone z = (Zone)MemberwiseClone(); z.Act = new SortedDictionary<string, Deed>();
+        foreach (KeyValuePair<string, Deed> a in Act) z.Act[a.Key] = a.Value.Clone();
+        return z;
+    }
 }
 
 // A set of zones and the windows it applies to: everywhere or certain apps, optionally narrowed by window title.
@@ -149,19 +206,95 @@ class Config {
     static float F(string s) { return Math.Max(0, Math.Min(1, float.Parse(s.Trim(), CultureInfo.InvariantCulture) / 100f)); }
     static string P(float f) { return (f * 100).ToString("0.#", CultureInfo.InvariantCulture); }
     static void SetRect(Zone z, string[] p, int i) { z.L = F(p[i]); z.T = F(p[i + 1]); z.R = F(p[i + 2]); z.B = F(p[i + 3]); }
-    static void SetAct(Zone z, string g, string keys) {
-        try { if (KeySender.Parse(keys).Count > 0) z.Act[g] = keys; } catch (Exception) { }
+    // One zone's action lines. A path is a gesture id, then up to two child numbers: 4-tap, 4-tap.1, 4-tap.1.2.
+    class Lines {
+        public Dictionary<string, string> Value = new Dictionary<string, string>(); // by path, or path.args, .name, .enter
+        public Dictionary<string, SortedDictionary<int, string>> Under = new Dictionary<string, SortedDictionary<int, string>>(); // a path's children, by number
+        public void Add(string k, string v) {
+            Value[k] = v;
+            int dot = k.LastIndexOf('.'), n;
+            if (dot < 0 || !int.TryParse(k.Substring(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out n)) return;
+            string parent = k.Substring(0, dot); SortedDictionary<int, string> kids;
+            if (!Under.TryGetValue(parent, out kids)) Under[parent] = kids = new SortedDictionary<int, string>();
+            kids[n] = k;
+        }
+    }
+    static bool ActLine(string k) { int dot = k.IndexOf('.'); return GestureDef.Valid(dot < 0 ? k : k.Substring(0, dot)); }
+    static bool Prefix(string v, string p) { return v.StartsWith(p, StringComparison.OrdinalIgnoreCase); }
+    static bool Word(string v, string w) { return string.Equals(v, w, StringComparison.OrdinalIgnoreCase); }
+    // The action at this path, or null when it is broken or may not be in this place.
+    static Deed Read(Lines lines, string path, Place place) {
+        string v = lines.Value[path], extra; Deed d = new Deed();
+        if (Prefix(v, "open:")) {
+            d.Type = DeedType.Open; d.Value = v.Substring(5).Trim(); if (d.Value.Length == 0) return null;
+            if (lines.Value.TryGetValue(path + ".args", out extra)) d.Args = extra;
+        } else if (Prefix(v, "text:")) {
+            d.Type = DeedType.Text; d.Value = Unescape(v.Substring(5)); if (d.Value.Length == 0) return null;
+            d.Enter = lines.Value.TryGetValue(path + ".enter", out extra) && extra == "1";
+        } else if (Prefix(v, "wait:")) {
+            d.Type = DeedType.Pause;
+            if (!int.TryParse(v.Substring(5).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out d.Wait) || d.Wait < Deed.MinWait || d.Wait > Deed.MaxWait) return null;
+        } else if (Word(v, "steps")) d.Type = DeedType.Steps;
+        else if (Word(v, "toggle")) d.Type = DeedType.Toggle;
+        else if (Word(v, "popup")) d.Type = DeedType.Popup;
+        else {
+            try { if (KeySender.Parse(v).Count == 0) return null; } catch (Exception) { return null; }
+            d.Value = v;
+        }
+        if (!Deed.Allowed(place, d.Type)) return null;
+        if (lines.Value.TryGetValue(path + ".name", out extra)) d.Name = Unescape(extra);
+        if (d.Type != DeedType.Steps && d.Type != DeedType.Toggle && d.Type != DeedType.Popup) return d;
+        int max = d.Type == DeedType.Steps ? Deed.MaxSteps : d.Type == DeedType.Popup ? Deed.MaxChoices : 2;
+        SortedDictionary<int, string> kids;
+        if (lines.Under.TryGetValue(path, out kids)) foreach (string k in kids.Values) {
+            Deed kid = d.Kids.Count < max ? Read(lines, k, d.Type == DeedType.Steps ? Place.Step : Place.Choice) : null;
+            if (kid != null) d.Kids.Add(kid);
+        }
+        return d.Kids.Count < (d.Type == DeedType.Toggle ? 2 : 1) ? null : d;
+    }
+    // For text and names: one line, and no spaces at the ends for reading to trim away.
+    static string Escape(string s) {
+        s = s.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\\", "\\\\").Replace("\n", "\\n");
+        int a = 0, b = s.Length;
+        while (a < b && s[a] == ' ') a++;
+        while (b > a && s[b - 1] == ' ') b--;
+        StringBuilder r = new StringBuilder();
+        for (int i = 0; i < a; i++) r.Append("\\s");
+        r.Append(s, a, b - a);
+        for (int i = b; i < s.Length; i++) r.Append("\\s");
+        return r.ToString();
+    }
+    static string Unescape(string s) {
+        StringBuilder r = new StringBuilder();
+        for (int i = 0; i < s.Length; i++) {
+            char c = s[i], next = i + 1 < s.Length ? s[i + 1] : '\0';
+            if (c == '\\' && (next == 'n' || next == 's' || next == '\\')) { r.Append(next == 'n' ? '\n' : next == 's' ? ' ' : '\\'); i++; }
+            else r.Append(c);
+        }
+        return r.ToString();
+    }
+    // Open targets and arguments are stored as they are, but a line break would end the line.
+    static string OneLine(string s) { return s.Replace('\r', ' ').Replace('\n', ' '); }
+    static void Write(StringBuilder s, string path, Deed d) {
+        string v = d.Type == DeedType.Open ? "open:" + OneLine(d.Value) : d.Type == DeedType.Text ? "text:" + Escape(d.Value)
+            : d.Type == DeedType.Pause ? "wait:" + d.Wait : d.Type == DeedType.Key ? d.Value : d.Type.ToString().ToLowerInvariant();
+        s.Append(path + "=" + v + "\r\n");
+        if (d.Type == DeedType.Open && d.Args.Length > 0) s.Append(path + ".args=" + OneLine(d.Args) + "\r\n");
+        if (d.Name.Length > 0) s.Append(path + ".name=" + Escape(d.Name) + "\r\n");
+        if (d.Type == DeedType.Text && d.Enter) s.Append(path + ".enter=1\r\n");
+        for (int i = 0; i < d.Kids.Count; i++) Write(s, path + "." + (i + 1), d.Kids[i]);
     }
     static Config Starter() {
         Config c = new Config(); Profile p = new Profile(); p.Name = p.Title = "YouTube"; c.Profiles.Add(p);
         Zone a = new Zone(), b = new Zone(), m = new Zone(); a.Name = "Bottom left"; b.Name = "Bottom right"; m.Name = "Bottom center";
         a.R = .25f; a.T = b.T = m.T = .75f; a.B = b.B = m.B = 1; b.L = .75f; b.R = 1; m.L = .25f; m.R = .75f;
-        a.Act["1-tap"] = "<"; b.Act["1-tap"] = ">"; m.Act["1-left"] = "j"; m.Act["1-right"] = "l";
+        a.Act["1-tap"] = Deed.Key("<"); b.Act["1-tap"] = Deed.Key(">"); m.Act["1-left"] = Deed.Key("j"); m.Act["1-right"] = Deed.Key("l");
         p.Zones.AddRange(new Zone[] { a, b, m }); return c;
     }
     public static Config Load(string path) {
         if (!File.Exists(path)) return Starter();
         Config c = new Config(); Profile prof = null; Zone cur = null; List<Zone> loose = new List<Zone>();
+        Dictionary<Zone, Lines> acts = new Dictionary<Zone, Lines>(); // read once all lines are in, as their order is free
         foreach (string raw in File.ReadAllLines(path)) {
             string s = raw.Trim(); if (s.Length == 0 || s[0] == '#') continue;
             if (s == "[profile]") { prof = new Profile(); c.Profiles.Add(prof); cur = null; continue; }
@@ -171,13 +304,20 @@ class Config {
             try {
                 if (cur != null) {
                     if (k == "name") cur.Name = v; else if (k == "rect") SetRect(cur, v.Split(','), 0); else if (k == "when") cur.When = v;
-                    else if (GestureDef.Valid(k)) SetAct(cur, k, v);
+                    else if (ActLine(k)) {
+                        Lines lines; if (!acts.TryGetValue(cur, out lines)) acts[cur] = lines = new Lines();
+                        lines.Add(k, v);
+                    }
                 } else if (prof != null) {
                     if (k == "name") prof.Name = v; else if (k == "title") prof.Title = v;
                     else if (k == "apps") { prof.Apps = v; prof.InApps = !Profile.Blank(v); }
                 } else if (k == "tapms") c.TapMs = Math.Max(150, Math.Min(600, int.Parse(v)));
                 else if (k == "swipemin") c.SwipeMin = Math.Max(.05f, Math.Min(.25f, F(v)));
             } catch (Exception) { }
+        }
+        foreach (KeyValuePair<Zone, Lines> a in acts) foreach (string id in a.Value.Value.Keys) {
+            if (!GestureDef.Valid(id)) continue;
+            Deed d = Read(a.Value, id, Place.Gesture); if (d != null) a.Key.Act[id] = d;
         }
         // Version 2 kept the app or title on each zone: group those into profiles.
         Dictionary<string, Profile> by = new Dictionary<string, Profile>();
@@ -193,13 +333,13 @@ class Config {
         return c;
     }
     public string Text() {
-        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=4\r\n");
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=5\r\n");
         s.Append("tapms=" + TapMs + "\r\nswipemin=" + P(SwipeMin) + "\r\n");
         foreach (Profile p in Profiles) {
             s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n");
             foreach (Zone z in p.Zones) {
                 s.Append("\r\n[zone]\r\nname=" + z.Name + "\r\nrect=" + P(z.L) + "," + P(z.T) + "," + P(z.R) + "," + P(z.B) + "\r\n");
-                foreach (KeyValuePair<string, string> a in z.Act) s.Append(a.Key + "=" + a.Value + "\r\n");
+                foreach (KeyValuePair<string, Deed> a in z.Act) Write(s, a.Key, a.Value);
             }
         }
         return s.ToString();
@@ -209,7 +349,7 @@ class Config {
         if (File.Exists(path)) {
             string v = "";
             foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
-            if (v != "4") File.Copy(path, Path.ChangeExtension(path, v == "3" ? ".v3.ini" : ".v2.ini"), true);
+            if (v != "5") File.Copy(path, Path.ChangeExtension(path, v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
         }
         string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); File.Copy(tmp, path, true); File.Delete(tmp);
     }
@@ -631,7 +771,10 @@ class PadView : Control {
     // What a zone says in the picture: its name, then a line for each gesture.
     static List<string> Lines(Zone z) {
         List<string> t = new List<string>(); t.Add(z.Name);
-        foreach (string id in z.Ids()) t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + KeySender.Show(z.Act[id]));
+        foreach (string id in z.Ids()) {
+            Deed d = z.Act[id]; string does = d.Type == DeedType.Key ? d.Label() : Deed.Cut(d.Label(), 120); // a long text has no end
+            t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + does);
+        }
         return t;
     }
     internal void Hint(Zone z) {
@@ -695,8 +838,8 @@ class ActionDialog : Form {
 
     // The lines under the common actions. old is the id being edited, or null when adding.
     public static string Notes(Zone z, string old, string id, int maxContacts) {
-        List<string> r = new List<string>(); string keys;
-        if (id != old && z.Act.TryGetValue(id, out keys)) r.Add("Already set: " + KeySender.Show(keys) + ". OK replaces it.");
+        List<string> r = new List<string>(); Deed had;
+        if (id != old && z.Act.TryGetValue(id, out had)) r.Add("Already set: " + Deed.Cut(had.Label(), 120) + ". OK replaces it.");
         GKind k = GestureDef.KindOf(id);
         if (k == GKind.Double) r.Add("Single taps here will wait 0.3 s. Tap-and-drag will not work here.");
         if (k == GKind.Hold) r.Add("A finger resting here can trigger this.");
@@ -708,7 +851,7 @@ class ActionDialog : Form {
         zone = z; old = id;
         string start = id;
         if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name); }); start = "1-" + (free == null ? "tap" : free.Name); }
-        string current = id == null ? "" : z.Act[id];
+        string current = id != null && z.Act[id].Type == DeedType.Key ? z.Act[id].Value : "";
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         Text = id == null ? "Add gesture" : "Edit gesture"; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
         SettingsForm.Wide(count, "fingers"); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
@@ -1114,7 +1257,7 @@ class SettingsForm : Form {
         if (!ready) return;
         Zone z = view.Sel >= 0 ? Cur : null; gadd.Enabled = z != null;
         List<string> ids = z == null ? new List<string>() : z.Ids();
-        StringBuilder now = new StringBuilder(z == null ? "-" : "+"); foreach (string id in ids) now.Append(id + "=" + z.Act[id] + "|" + z.Warning(id) + "\n");
+        StringBuilder now = new StringBuilder(z == null ? "-" : "+"); foreach (string id in ids) now.Append(id + "=" + z.Act[id].Details() + "|" + z.Warning(id) + "\n");
         if (now.ToString() == shown) return;
         shown = now.ToString();
         int scroll = -rows.AutoScrollPosition.Y;
@@ -1127,7 +1270,7 @@ class SettingsForm : Form {
         }
         if (z != null && ids.Count == 0) list.Controls.Add(Wrap("nogestures", "No gestures yet."));
         foreach (string each in ids) {
-            string id = each, warn = z.Warning(id), full = KeySender.Show(z.Act[id]);
+            string id = each, warn = z.Warning(id), full = z.Act[id].Label();
             TableLayoutPanel item = Grid("gesture-" + id, 0, 100, 0, 0); item.Margin = new Padding(0, 0, 0, (int)(8 * k));
             Button edit = new Button(), remove = new Button();
             // Later, because either one disposes the button that was clicked.
@@ -1135,7 +1278,8 @@ class SettingsForm : Form {
             remove.Click += delegate { BeginInvoke(new MethodInvoker(delegate { if (Cur.Act.Remove(id)) { Rows(); Dirty(); } })); };
             Line(item, 0, Caption("count-" + id, id.Substring(0, 1) + "\u00d7"), Wrap("gesturename-" + id, GestureDef.All[GestureDef.Index(id)].Label), Btn(edit, "edit-" + id, "Edit"), Btn(remove, "remove-" + id, "Remove"));
             WrapLabel action = Wrap("action-" + id, full); action.ForeColor = Color.FromArgb(0, 80, 160);
-            if (full.Length > 120) { action.Text = full.Substring(0, 120) + "..."; action.Tag = "ellipsis"; tip.SetToolTip(action, full); }
+            if (full.Length > 120) { action.Text = Deed.Cut(full, 120); action.Tag = "ellipsis"; }
+            if (full.Length > 120 || z.Act[id].Type != DeedType.Key) tip.SetToolTip(action, z.Act[id].Details());
             Across(item, 1, action);
             if (warn != null) { WrapLabel w = Wrap("edge-" + id, warn); w.ForeColor = Color.FromArgb(170, 80, 0); Across(item, 2, w); }
             list.Controls.Add(item);
@@ -1148,11 +1292,12 @@ class SettingsForm : Form {
     }
     void EditGesture(string old) {
         Zone z = Cur;
+        if (old != null && z.Act[old].Type != DeedType.Key) return; // no editor for these yet
         using (ActionDialog d = new ActionDialog(z, old)) {
             if (d.ShowDialog(this) != DialogResult.OK || d.Result.Length == 0) return;
             try { KeySender.Parse(d.Result); } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; }
             if (old != null) z.Act.Remove(old);
-            z.Act[d.Id] = d.Result;
+            z.Act[d.Id] = Deed.Key(d.Result);
         }
         Fill(view.Sel); Dirty();
     }
@@ -1199,9 +1344,9 @@ class SettingsForm : Form {
     }
     void Gesture(string g, string id, Zone z, Point cursor) {
         if (pi < 0) return;
-        string n = GestureDef.Full(g), keys = null; if (z != null) z.Act.TryGetValue(id, out keys); // may have been edited while waiting
-        if (keys != null && id != g) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
-        Live("Last gesture: " + n + (keys == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(keys)));
+        string n = GestureDef.Full(g); Deed d = null; if (z != null) z.Act.TryGetValue(id, out d); // may have been edited while waiting
+        if (d != null && id != g) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
+        Live("Last gesture: " + n + (d == null ? " (no action here in this profile)" : "  \u2192  " + (d.Type == DeedType.Key ? d.Label() : Deed.Cut(d.Label(), 120))));
     }
 }
 
@@ -1349,8 +1494,9 @@ class App : Form {
         else if (kind >= GKind.Swipe) {
             if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); else if (id[0] == '2') wheelUntil = Now + 700;
         }
+        Deed d = z.Act[id]; if (d.Type != DeedType.Key) return; // the other types don't run yet
         // A click that had to wait goes where the tap was made.
-        if (kind == GKind.Tap && seq.Late && KeySender.Clicks(z.Act[id])) SendAt(cursor, z.Act[id]); else KeySender.Send(z.Act[id]);
+        if (kind == GKind.Tap && seq.Late && KeySender.Clicks(d.Value)) SendAt(cursor, d.Value); else KeySender.Send(d.Value);
     }
     void SendClick(Click c) {
         if (!gate.Pass(c)) SendAt(c.At, c.Keys);
@@ -1374,12 +1520,12 @@ class App : Form {
     static void Expect(StringBuilder s, string what, string got, string want) { bool ok = got == want; if (!ok) fails++; s.AppendLine((ok ? "ok    " : "FAIL  ") + what + ": " + got + (ok ? "" : " (wanted " + want + ")")); }
     static string Run(Config c, float x, float y, float x2, float y2, int ms, int fingers) {
         Recognizer q = Sim(x, y, x2, y2, ms, fingers); string[] g = q.Finish(ms, c.TapMs, c.SwipeMin); if (g == null) return "none";
-        string id; Zone z = c.Resolve(g, q.SX, q.SY, delegate { return true; }, out id); return z == null ? g[0] : id + " " + z.Act[id];
+        string id; Zone z = c.Resolve(g, q.SX, q.SY, delegate { return true; }, out id); return z == null ? g[0] : id + " " + z.Act[id].Value;
     }
     // One zone over l..1 of the pad width with these actions, each written "id" or "id=keys".
     static Profile Full(float l, params string[] acts) {
         Profile p = new Profile(); Zone z = new Zone(); z.L = l; z.R = z.B = 1; p.Zones.Add(z);
-        foreach (string a in acts) { string[] v = a.Split('='); z.Act[v[0]] = v.Length > 1 ? v[1] : "x"; }
+        foreach (string a in acts) { string[] v = a.Split('='); z.Act[v[0]] = Deed.Key(v.Length > 1 ? v[1] : "x"); }
         return p;
     }
     static Config Of(params Profile[] p) { Config c = new Config(); c.Profiles.AddRange(p); return c; }
@@ -1547,7 +1693,7 @@ class App : Form {
     static StringBuilder log;
     static Sequencer Seq(Config c) {
         log = new StringBuilder(); Sequencer q = new Sequencer(); q.Cfg = c; q.Ok = delegate { return true; };
-        q.Run = delegate(string g, string id, Zone z, Point p) { log.Append(z == null ? g + " -;" : id + " " + z.Act[id] + ";"); };
+        q.Run = delegate(string g, string id, Zone z, Point p) { log.Append(z == null ? g + " -;" : id + " " + z.Act[id].Value + ";"); };
         q.Send = delegate(Click k) { log.Append("click " + k.Keys + ";"); };
         return q;
     }
@@ -1595,21 +1741,92 @@ class App : Form {
         ClickGate gate = new ClickGate(); string keys = gate.Keep(0x201, Point.Empty).Keys;
         Expect(s, "late up of a kept click", keys + " " + gate.Up(0x202) + " " + gate.Up(0x202), "LButton True False");
     }
+    static Deed Made(DeedType t, string value, params Deed[] kids) { Deed d = new Deed(); d.Type = t; d.Value = value; d.Kids.AddRange(kids); return d; }
+    static Deed Waits(int ms) { Deed d = Made(DeedType.Pause, ""); d.Wait = ms; return d; }
+    static string Flat(Deed d) { return d.Details().Replace("\n", "|"); }
+    static string Sent(Zone z) {
+        List<string> r = new List<string>(); foreach (KeyValuePair<string, Deed> a in z.Act) r.Add(a.Key + ": " + KeySender.Describe(a.Value.Value));
+        return string.Join(", ", r.ToArray());
+    }
+    static void CheckDeeds(StringBuilder s, string outPath) {
+        string tmp = outPath + ".deeds.ini", v4 = Path.ChangeExtension(tmp, ".v4.ini"); File.Delete(v4);
+        const string head = "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n";
+        string old = head + "1-tap=<\r\n2-tap=Ctrl+Shift+Tab\r\n1-hold=MediaPlayPause\r\n3-down=LButton\r\n";
+        string want = "1-hold: " + KeySender.Describe("MediaPlayPause") + ", 1-tap: " + KeySender.Describe("<") + ", 2-tap: " + KeySender.Describe("Ctrl+Shift+Tab") + ", 3-down: " + KeySender.Describe("LButton");
+        File.WriteAllText(tmp, old); Config c = Config.Load(tmp);
+        Expect(s, "version 4 keys", Sent(c.Profiles[0].Zones[0]), want);
+        c.Save(tmp);
+        Expect(s, "version 4 keys after saving", Sent(Config.Load(tmp).Profiles[0].Zones[0]), want);
+        Expect(s, "version 4 file is copied first", File.Exists(v4) && File.ReadAllText(v4) == old ? "v4" : "wrong", "v4");
+        File.Delete(v4); c.Save(tmp);
+        Expect(s, "version 5 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
+
+        // Nested actions out and back in.
+        Deed open = Made(DeedType.Open, @"C:\Tools\notepad.exe"); open.Args = "--new \"My file\" \\n";
+        Deed thanks = Made(DeedType.Text, "Thanks!\nPat"); thanks.Name = "Thanks"; thanks.Enter = true;
+        Deed hard = Made(DeedType.Text, "  a\\b \\n \\s \uD83D\uDE00\n version=4 \n\n  "); hard.Name = " edge \\ name\nversion=4 ";
+        Deed three = Made(DeedType.Steps, "", Deed.Key(">"), Waits(500), Deed.Key(">"));
+        Deed popup = Made(DeedType.Popup, "", thanks, hard, open, three, Made(DeedType.Text, "version=4"), Made(DeedType.Text, " "), Deed.Key("a"), Deed.Key("b"), Deed.Key("c"), Deed.Key("d"), Deed.Key("="));
+        Zone z = c.Profiles[0].Zones[0]; z.Act.Clear();
+        z.Act["4-tap"] = Made(DeedType.Toggle, "", three, Deed.Key("<")); z.Act["1-hold"] = popup; z.Act["1-double"] = open;
+        c.Save(tmp); string file = File.ReadAllText(tmp); Config back = Config.Load(tmp); Zone b = back.Profiles[0].Zones[0];
+        Expect(s, "nested settings reload the same", back.Text() == c.Text() ? "same" : "different", "same");
+        foreach (string id in z.Ids()) Expect(s, "reloaded " + id, b.Act.ContainsKey(id) ? Flat(b.Act[id]) : "missing", Flat(z.Act[id]));
+        Deed got = b.Act["1-hold"];
+        Expect(s, "11 choices in order", got.Kids.Count + " " + got.Kids[9].Value + got.Kids[10].Value, "11 d=");
+        Expect(s, "awkward text and name", got.Kids[1].Value + "|" + got.Kids[1].Name + "|" + got.Kids[5].Value + "|", hard.Value + "|" + hard.Name + "| |");
+        Expect(s, "enter and arguments", got.Kids[0].Enter + " " + got.Kids[1].Enter + " " + got.Kids[2].Args, "True False " + open.Args);
+        foreach (string line in new string[] { "4-tap=toggle", "4-tap.1=steps", "4-tap.1.2=wait:500", "1-hold=popup", "1-hold.1=text:Thanks!\\nPat", "1-hold.1.name=Thanks", "1-hold.1.enter=1", "1-double=open:C:\\Tools\\notepad.exe", "1-double.args=" + open.Args })
+            Expect(s, "file has " + line, file.Contains("\r\n" + line + "\r\n") ? "yes" : "no", "yes");
+
+        // A clone shares nothing.
+        Zone copy = z.Clone(); copy.Act["4-tap"].Kids[0].Kids[0].Value = "q"; copy.Act["1-hold"].Kids.RemoveAt(0);
+        Expect(s, "a clone is deep", z.Act["4-tap"].Kids[0].Kids[0].Value + " " + z.Act["1-hold"].Kids.Count, "> 11");
+
+        // Broken lines are dropped, the rest loads.
+        StringBuilder bad = new StringBuilder(head.Replace("version=4", "version=5"));
+        foreach (string line in new string[] {
+            "1-tap=toggle", "1-tap.1=a",
+            "2-tap.4=c", "2-tap.3=b", "2-tap=toggle", "2-tap.1=popup", "2-tap.1.1=z", "2-tap.2=a",
+            "1-double=wait:100", "2-double=text:", "3-double=open:", "4-double=Nope+Key", "3-hold=steps", "2-hold=popup",
+            "1-hold=steps", "1-hold.1=wait:49", "1-hold.2=wait:60001", "1-hold.3=wait:x", "1-hold.4=text:", "1-hold.5=open:", "1-hold.6=popup", "1-hold.6.1=a", "1-hold.7=steps", "1-hold.7.1=a", "1-hold.10=wait:60000", "1-hold.8=wait:50", "1-hold.9=b",
+            "1-left=popup", "1-left.1=popup", "1-left.1.1=a", "1-left.2=wait:100", "1-left.3=toggle", "1-left.3.1=a", "1-left.3.2=b", "1-left.4=c", "1-left.4.1=d",
+            "1-right=k", "1-down.1=a", "9-tap=a" }) bad.Append(line + "\r\n");
+        bad.Append("1-upleft=steps\r\n"); for (int i = 1; i <= 22; i++) bad.Append("1-upleft." + i + "=a\r\n");
+        bad.Append("1-up=popup\r\n"); for (int i = 1; i <= 14; i++) bad.Append("1-up." + i + "=a\r\n");
+        File.WriteAllText(tmp, bad.ToString()); c = Config.Load(tmp); b = c.Profiles[0].Zones[0];
+        Expect(s, "broken actions are dropped", string.Join(" ", b.Ids().ToArray()), "1-hold 1-left 1-right 1-up 1-upleft 2-tap");
+        Expect(s, "toggle takes the first two valid sides", Flat(b.Act["2-tap"]), "Toggle|  First: a|  Then: b");
+        Expect(s, "broken steps are dropped", Flat(b.Act["1-hold"]), "3 steps|  1. Pause 0.05 s|  2. b|  3. Pause 60 s");
+        Expect(s, "misplaced choices are dropped", Flat(b.Act["1-left"]), "Popup: 1 choice|  1. c");
+        Expect(s, "children past the limits", b.Act["1-upleft"].Kids.Count + " " + b.Act["1-up"].Kids.Count, "20 12");
+        Expect(s, "gaps close on save", c.Text().Contains("\r\n1-hold=steps\r\n1-hold.1=wait:50\r\n1-hold.2=b\r\n1-hold.3=wait:60000\r\n") ? "closed" : "open", "closed");
+
+        Deed[] five = { Deed.Key("a"), Deed.Key("b"), Deed.Key("c"), Deed.Key("d"), Deed.Key("e") };
+        Expect(s, "key label", Deed.Key("MediaPlayPause").Label(), "Play / pause");
+        Expect(s, "open labels", string.Join(" / ", Array.ConvertAll(new string[] { @"C:\Windows\notepad.exe", @"C:\My Files\", "notepad", "https://example.com/a.html", "www.example.com", "mailto:a@b.com" },
+            delegate(string t) { return Made(DeedType.Open, t).Label(); })), "Open: notepad / Open: My Files / Open: notepad / Open: https://example.com/a.html / Open: www.example.com / Open: mailto:a@b.com");
+        Expect(s, "text label", Made(DeedType.Text, "Thanks!\nPat").Label(), "Type: Thanks! Pat");
+        Expect(s, "steps, toggle and popup labels", three.Label() + " / " + Made(DeedType.Toggle, "", three, Deed.Key("<")).Label() + " / " + Made(DeedType.Popup, "", five).Label(), "3 steps / Toggle: 3 steps / < / Popup: 5 choices");
+        Expect(s, "details of open", Flat(open), "Open: C:\\Tools\\notepad.exe|  Arguments: " + open.Args);
+        Expect(s, "details of a popup", Flat(Made(DeedType.Popup, "", thanks, three)), "Popup: 2 choices|  Thanks: Type: Thanks!|    Pat|    Then press Enter|  2. 3 steps|    1. >|    2. Pause 0.5 s|    3. >");
+        File.Delete(tmp); File.Delete(v4); File.Delete(Path.ChangeExtension(tmp, ".v2.ini"));
+    }
     static void CheckFiles(StringBuilder s, string outPath) {
-        string tmp = outPath + ".old.ini", v2 = Path.ChangeExtension(tmp, ".v2.ini"), v3 = Path.ChangeExtension(tmp, ".v3.ini");
-        File.Delete(v2); File.Delete(v3);
+        string tmp = outPath + ".old.ini", v2 = Path.ChangeExtension(tmp, ".v2.ini"), v3 = Path.ChangeExtension(tmp, ".v3.ini"), v4 = Path.ChangeExtension(tmp, ".v4.ini");
+        File.Delete(v2); File.Delete(v3); File.Delete(v4);
         string old = "# x\r\nversion=3\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=version=2\r\napps=firefox\r\ntitle=\r\n\r\n[zone]\r\nname=Z\r\nrect=0,70,25,100\r\n1-tap=<\r\n3-down=Win+d\r\n";
         File.WriteAllText(tmp, old); Config c = Config.Load(tmp); c.Save(tmp);
         Expect(s, "version 3 file is copied", File.Exists(v3) && File.ReadAllText(v3) == old && !File.Exists(v2) ? "v3" : "wrong", "v3");
-        Expect(s, "saved as version 4", Array.IndexOf(File.ReadAllLines(tmp), "version=4") >= 0 ? "4" : "other", "4");
+        Expect(s, "saved as version 5", Array.IndexOf(File.ReadAllLines(tmp), "version=5") >= 0 ? "5" : "other", "5");
         Expect(s, "version 3 settings reload the same", Config.Load(tmp).Text() == c.Text() && c.Text().Contains("1-tap=<\r\n3-down=Win+d\r\n") ? "same" : "different", "same");
         File.Delete(v3); c.Save(tmp);
-        Expect(s, "version 4 file is not copied", File.Exists(v2) || File.Exists(v3) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 5 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
         File.WriteAllText(tmp, "[zone]\r\nname=version=3\r\nrect=0,0,100,100\r\n1-tap=x\r\n"); c.Save(tmp);
         Expect(s, "file without a version is copied as version 2", File.Exists(v2) && !File.Exists(v3) ? "v2" : "wrong", "v2");
         File.WriteAllText(tmp, "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n4-upleft=a\r\n1-edgetop=b\r\n2-edgetop=c\r\n5-tap=d\r\n1-nope=e\r\n2-hold=f\r\n1-double=g\r\n");
         Expect(s, "gestures loaded", string.Join(" ", new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Act.Keys).ToArray()), "1-double 1-edgetop 2-hold 4-upleft");
-        File.Delete(tmp); File.Delete(v2); File.Delete(v3);
+        File.Delete(tmp); File.Delete(v2); File.Delete(v3); File.Delete(v4);
     }
     static string Banner(Config c, object value) {
         bool warn; string t = Conflicts.Evaluate(c, delegate(string n) { return value; }, out warn);
@@ -1617,7 +1834,7 @@ class App : Form {
     }
     static Config Acting(params string[] ids) {
         Config c = new Config(); Profile p = new Profile(); p.Name = "P"; c.Profiles.Add(p);
-        foreach (string id in ids) { Zone z = new Zone(); z.Name = "Z" + (p.Zones.Count + 1); z.Act[id] = "x"; p.Zones.Add(z); }
+        foreach (string id in ids) { Zone z = new Zone(); z.Name = "Z" + (p.Zones.Count + 1); z.Act[id] = Deed.Key("x"); p.Zones.Add(z); }
         return c;
     }
     static void CheckConflicts(StringBuilder s) {
@@ -1652,7 +1869,7 @@ class App : Form {
         s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
         string tmp = outPath + ".ini"; c.Save(tmp); Expect(s, "settings survive save and reload", Config.Load(tmp).Text() == c.Text() ? "same" : "different", "same"); File.Delete(tmp);
         Config k = new Config(); Zone a = new Zone(); a.T = .7f; a.R = 1; a.B = 1; string[] g = { "tap", "left", "right", "up", "down" };
-        for (int f = 1; f <= 3; f++) foreach (string x in g) a.Act[f + "-" + x] = "x"; Profile kp = new Profile(); kp.Zones.Add(a); k.Profiles.Add(kp);
+        for (int f = 1; f <= 3; f++) foreach (string x in g) a.Act[f + "-" + x] = Deed.Key("x"); Profile kp = new Profile(); kp.Zones.Add(a); k.Profiles.Add(kp);
         for (int f = 1; f <= 3; f++) {
             Expect(s, f + " finger tap", Run(k, .5f, .85f, .5f, .85f, 120, f), f + "-tap x");
             Expect(s, f + " finger left", Run(k, .5f, .85f, .4f, .85f, 200, f), f + "-left x");
@@ -1663,11 +1880,11 @@ class App : Form {
         Expect(s, "outside every zone", Run(k, .5f, .3f, .5f, .3f, 120, 1), "1-tap"); Expect(s, "slow move", Run(k, .5f, .85f, .7f, .85f, 900, 1), "none"); Expect(s, "long touch", Run(k, .5f, .85f, .5f, .85f, 900, 1), "none");
         Config pc = new Config(); string[,] defs = { { "", "", "everywhere" }, { "firefox.exe; chrome", "", "firefox" }, { "firefox", "Gmail", "gmail" }, { "firefox", "YouTube", "youtube" } };
         for (int i = 0; i < 4; i++) {
-            Profile p = new Profile(); p.Apps = defs[i, 0]; p.InApps = p.Apps.Length > 0; p.Title = defs[i, 1]; Zone z = new Zone(); z.R = z.B = 1; z.Act["1-tap"] = defs[i, 2]; if (i == 0) z.Act["2-tap"] = "fallback"; p.Zones.Add(z); pc.Profiles.Add(p);
+            Profile p = new Profile(); p.Apps = defs[i, 0]; p.InApps = p.Apps.Length > 0; p.Title = defs[i, 1]; Zone z = new Zone(); z.R = z.B = 1; z.Act["1-tap"] = Deed.Key(defs[i, 2]); if (i == 0) z.Act["2-tap"] = Deed.Key("fallback"); p.Zones.Add(z); pc.Profiles.Add(p);
         }
         string[,] wins = { { "Inbox - Gmail - Mozilla Firefox", "firefox", "gmail" }, { "Cats - YouTube - Mozilla Firefox", "Firefox", "youtube" }, { "News - Mozilla Firefox", "firefox", "firefox" }, { "Cats - YouTube - Google Chrome", "chrome", "firefox" }, { "Untitled - Notepad", "notepad", "everywhere" } };
-        for (int i = 0; i < 5; i++) { string wt = wins[i, 0], wa = wins[i, 1]; Expect(s, "profile for " + wt, pc.Find("1-tap", .5f, .5f, delegate(Profile p) { return p.Matches(wt, wa); }).Act["1-tap"], wins[i, 2]); }
-        Expect(s, "undefined gesture falls back", pc.Find("2-tap", .5f, .5f, delegate(Profile p) { return p.Matches("Inbox - Gmail", "firefox"); }).Act["2-tap"], "fallback");
+        for (int i = 0; i < 5; i++) { string wt = wins[i, 0], wa = wins[i, 1]; Expect(s, "profile for " + wt, pc.Find("1-tap", .5f, .5f, delegate(Profile p) { return p.Matches(wt, wa); }).Act["1-tap"].Value, wins[i, 2]); }
+        Expect(s, "undefined gesture falls back", pc.Find("2-tap", .5f, .5f, delegate(Profile p) { return p.Matches("Inbox - Gmail", "firefox"); }).Act["2-tap"].Value, "fallback");
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { try { KeySender.Parse(KeySender.Presets[i, 1]); } catch (Exception) { Expect(s, "preset " + KeySender.Presets[i, 0], "bad", "good"); } }
         Expect(s, "captured keys", KeySender.FromPress(Keys.Shift | Keys.Oemcomma) + " " + KeySender.FromPress(Keys.J) + " " + KeySender.FromPress(Keys.Control | Keys.Right) + " " + KeySender.FromPress(Keys.Space), "< j Ctrl+Right Space");
         Expect(s, "click actions use the mouse", KeySender.Describe("LButton") + " " + KeySender.Describe("RButton") + " " + KeySender.Describe("MButton"), "m2 m4 m8 m16 m32 m64");
@@ -1684,11 +1901,12 @@ class App : Form {
         CheckList(s);
         CheckClipped(s);
         CheckFiles(s, outPath);
+        CheckDeeds(s, outPath);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     static void CheckList(StringBuilder s) {
         Zone z = new Zone(); z.L = .3f; z.R = .7f; z.T = .3f; z.B = 1;
-        foreach (string id in new string[] { "2-tap", "1-edgebottom", "1-left", "1-double" }) z.Act[id] = "x";
+        foreach (string id in new string[] { "2-tap", "1-edgebottom", "1-left", "1-double" }) z.Act[id] = Deed.Key("x");
         Expect(s, "list order", string.Join(" ", z.Ids().ToArray()), "1-double 1-left 1-edgebottom 2-tap");
         Expect(s, "edge out of reach", z.Warning("1-edgeleft"), "Zone must touch the left edge");
         Expect(s, "edges in reach", (z.Warning("1-edgebottom") ?? "ok") + " " + (z.Warning("1-tap") ?? "ok"), "ok ok");
@@ -1793,8 +2011,11 @@ class App : Form {
             Profile p = new Profile(); p.Name = Filled("Wide profile name "); p.InApps = true; p.Apps = Filled("somelongprogramname.exe; "); p.Title = Filled("Window title words ");
             for (int j = 0; j < 2; j++) {
                 Zone z = new Zone(); z.Name = j == 0 ? Filled("W") : Filled("Wide zone name "); z.R = .8f; z.B = 1; // short of the right edge
-                for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Valid(f + "-" + g.Name)) z.Act[f + "-" + g.Name] = Keys;
-                z.Act["1-tap"] = Filled("Ctrl+Alt+Shift+Win+") + Keys;
+                for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Valid(f + "-" + g.Name)) z.Act[f + "-" + g.Name] = Deed.Key(Keys);
+                z.Act["1-tap"] = Deed.Key(Filled("Ctrl+Alt+Shift+Win+") + Keys);
+                Deed text = Made(DeedType.Text, Filled("Long typed text ")), steps = Made(DeedType.Steps, "", text, Waits(500));
+                z.Act["1-double"] = Made(DeedType.Open, @"C:\" + Filled("averylongfoldername") + ".exe");
+                z.Act["1-hold"] = text; z.Act["1-left"] = steps; z.Act["1-right"] = Made(DeedType.Toggle, "", text, steps); z.Act["1-up"] = Made(DeedType.Popup, "", text, steps);
                 p.Zones.Add(z);
             }
             c.Profiles.Add(p);
@@ -1876,8 +2097,8 @@ class App : Form {
             Config c = Config.Load(ini);
             if (c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 2) { // a few more gestures, for the picture only
                 List<Zone> z = c.Profiles[0].Zones;
-                z[0].Act["1-double"] = "MediaPlayPause"; z[0].Act["1-edgeleft"] = "BrowserBack"; z[0].Act["2-hold"] = "VolumeMute";
-                z[2].Act["1-up"] = "VolumeUp"; z[2].Act["1-down"] = "VolumeDown";
+                z[0].Act["1-double"] = Deed.Key("MediaPlayPause"); z[0].Act["1-edgeleft"] = Deed.Key("BrowserBack"); z[0].Act["2-hold"] = Deed.Key("VolumeMute");
+                z[2].Act["1-up"] = Deed.Key("VolumeUp"); z[2].Act["1-down"] = Deed.Key("VolumeDown");
             }
             Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();
             Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png")); return;
