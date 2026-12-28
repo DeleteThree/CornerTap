@@ -60,6 +60,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 ## Known limits
 
 - **Three- and four-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
+- **Taps and roll taps:** while Windows' **Tap with two fingers to right-click** or **Pinch to zoom** is on, the gestures they clash with are greyed out in the gesture dialog, as are three- and four-finger gestures Windows uses. The dialog says what to turn off. Gestures you already saved are kept, and Settings warns you about them.
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.

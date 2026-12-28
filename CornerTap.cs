@@ -1009,6 +1009,7 @@ class ActionDialog : Form {
     Button ok = new Button(); ToolTip tip = new ToolTip();
     Panel body = new Panel(); TableLayoutPanel middle, bar; // the middle scrolls, the bar stays
     float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it, else it is the dialog's screen's
+    Func<string, object> read; WrapLabel why; TableLayoutPanel blockedRow; int step; // step: which way an arrow or the wheel is going
 
     // The lines under the common actions. old is the id being edited, or null when adding.
     public static string Notes(Zone z, string old, string id, int maxContacts) {
@@ -1043,10 +1044,12 @@ class ActionDialog : Form {
     }
 
     // A gesture's action. id is the gesture being edited, or null to add one.
-    public ActionDialog(Zone z, string id) {
-        zone = z; old = id;
+    public ActionDialog(Zone z, string id) : this(z, id, Conflicts.Read) { }
+    // windows reads the touchpad settings; --check gives its own.
+    internal ActionDialog(Zone z, string id, Func<string, object> windows) {
+        zone = z; old = id; read = windows;
         string start = id;
-        if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name); }); start = "1-" + (free == null ? "tap" : free.Name); }
+        if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name) && Conflicts.Blocker("1-" + g.Name, read) == null; }); start = "1-" + (free == null ? "tap" : free.Name); }
         Build(id == null ? null : z.Act[id], Place.Gesture, id == null ? "Add gesture" : "Edit gesture", start);
     }
     // An action inside another. named: a popup choice, which has a name in the menu.
@@ -1066,6 +1069,16 @@ class ActionDialog : Form {
             SettingsForm.Line(top, 0, SettingsForm.Caption("fingerscaption", "Fingers"), count, SettingsForm.Caption("gesturecaption", "Gesture"), kind);
             note = SettingsForm.Wrap("note", ""); note.Margin = new Padding(3, 6, 3, 6);
             parts.Add(top); parts.Add(note);
+            kind.DrawMode = DrawMode.OwnerDrawFixed; kind.DrawItem += DrawGesture;
+            // Arrows and the wheel step over greyed gestures; a click on one is just undone.
+            kind.KeyDown += delegate(object o, KeyEventArgs e) { step = e.KeyCode == Keys.Down || e.KeyCode == Keys.Right ? 1 : e.KeyCode == Keys.Up || e.KeyCode == Keys.Left ? -1 : 0; };
+            kind.KeyUp += delegate { step = 0; }; kind.DropDown += delegate { step = 0; };
+            kind.MouseWheel += delegate(object o, MouseEventArgs e) { step = e.Delta < 0 ? 1 : -1; };
+            blockedRow = SettingsForm.Grid("blockedrow", 100); Button settings = new Button();
+            why = SettingsForm.Wrap("blocked", ""); why.ForeColor = Color.FromArgb(170, 80, 0); why.Margin = new Padding(3, 0, 3, 3);
+            SettingsForm.Btn(settings, "touchpad", "Open touchpad settings"); settings.Click += delegate { SettingsForm.OpenTouchpad(); };
+            SettingsForm.Across(blockedRow, 0, why); SettingsForm.Across(blockedRow, 1, settings); blockedRow.Visible = false;
+            parts.Add(blockedRow);
         }
         if (named) {
             TableLayoutPanel row = SettingsForm.Grid("namerow", 0, 100); SettingsForm.Wide(name, "name"); name.Text = d.Name;
@@ -1093,7 +1106,7 @@ class ActionDialog : Form {
         if (gesture != null) {
             count.SelectedIndex = gesture[0] - '1'; Offer(gesture.Substring(2));
             count.SelectedIndexChanged += delegate { Offer(Id.Substring(2)); };
-            kind.SelectedIndexChanged += delegate { if (!busy) Pick(); };
+            kind.SelectedIndexChanged += delegate { if (!busy) Choose(); };
         }
         Controls.Add(body); Controls.Add(bar); // the bar is docked first, so it stays in view
         ActiveControl = Type == DeedType.Key ? box : Type == DeedType.Open ? target : Type == DeedType.Text ? typed : (Control)types;
@@ -1243,24 +1256,57 @@ class ActionDialog : Form {
     void Offer(string name) {
         busy = true; offered = zone.Offers(count.SelectedIndex + 1, old); kind.Items.Clear();
         foreach (GestureDef g in offered) kind.Items.Add(g.Label);
-        kind.SelectedIndex = Math.Max(0, offered.FindIndex(delegate(GestureDef g) { return g.Name == name; }));
-        busy = false; Pick();
+        int at = offered.FindIndex(delegate(GestureDef g) { return g.Name == name; });
+        if (at < 0 || Blocked(at)) at = Math.Max(0, offered.FindIndex(delegate(GestureDef g) { return !Blocked(offered.IndexOf(g)); }));
+        kind.SelectedIndex = at;
+        busy = false; Explain(); Pick();
     }
+    // The gesture being edited is never greyed for its own entry.
+    bool Blocked(int i) { string id = (count.SelectedIndex + 1) + "-" + offered[i].Name; return id != old && Conflicts.Blocker(id, read) != null; }
+    void Choose() {
+        int i = kind.SelectedIndex, last = offered.FindIndex(delegate(GestureDef g) { return Id.Substring(2) == g.Name; });
+        if (Blocked(i)) {
+            int to = i; if (step != 0) do to += step; while (to >= 0 && to < offered.Count && Blocked(to));
+            busy = true; kind.SelectedIndex = step != 0 && to >= 0 && to < offered.Count ? to : last; busy = false;
+        }
+        Explain(); Pick();
+    }
+    // Which Windows settings grey out gestures with this many fingers.
+    void Explain() {
+        List<string> settings = new List<string>();
+        foreach (GestureDef g in offered) {
+            string blocker = Conflicts.Blocker((count.SelectedIndex + 1) + "-" + g.Name, read); if (blocker == null) continue;
+            foreach (string one in blocker.Split(new string[] { " and " }, StringSplitOptions.None)) if (!settings.Contains("\"" + one + "\"")) settings.Add("\"" + one + "\"");
+        }
+        why.Text = settings.Count == 0 ? "" : "Windows uses some of these gestures. To choose them, turn off in Windows' touchpad settings: " + string.Join(", ", settings.ToArray()) + ".";
+        blockedRow.Visible = settings.Count > 0; kind.Invalidate();
+    }
+    void DrawGesture(object sender, DrawItemEventArgs e) {
+        if (e.Index < 0 || offered == null || e.Index >= offered.Count) return;
+        bool grey = Blocked(e.Index);
+        if (grey) using (SolidBrush b = new SolidBrush(SystemColors.Window)) e.Graphics.FillRectangle(b, e.Bounds); else e.DrawBackground();
+        TextRenderer.DrawText(e.Graphics, offered[e.Index].Label, e.Font, e.Bounds, grey ? SystemColors.GrayText : e.ForeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        e.DrawFocusRectangle();
+    }
+    // Read again on the way back from Windows settings.
+    protected override void OnActivated(EventArgs e) { base.OnActivated(e); if (kind != null) Offer(Id.Substring(2)); }
     void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); if (ready) Grow(); }
 }
 
 // Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
 static class Conflicts {
     class Rule {
-        public int Fingers; public bool Swipe, Warn; public string Value;
-        public Rule(int fingers, bool swipe, string value, bool warn) { Fingers = fingers; Swipe = swipe; Value = value; Warn = warn; }
+        public int Fingers; public bool Swipe, Warn; public string Value, Also, Setting; // Fingers 0: roll taps with any count
+        public Rule(int fingers, bool swipe, string value, string setting) { Fingers = fingers; Swipe = swipe; Value = value; Setting = setting; Warn = setting != null; }
     }
     static readonly Rule[] Rules = {
-        new Rule(3, false, "ThreeFingerTapEnabled", true),
-        new Rule(3, true, "ThreeFingerSlideEnabled", true),
-        new Rule(4, false, "FourFingerTapEnabled", true),
-        new Rule(4, true, "FourFingerSlideEnabled", true),
-        new Rule(2, true, "PanEnabled", false) // only a note: scrolling should stay on
+        new Rule(2, false, "TwoFingerTapEnabled", "Tap with two fingers to right-click") { Also = "TapsEnabled" },
+        new Rule(3, false, "ThreeFingerTapEnabled", "Three-finger gestures: Taps"),
+        new Rule(3, true, "ThreeFingerSlideEnabled", "Three-finger gestures: Swipes"),
+        new Rule(4, false, "FourFingerTapEnabled", "Four-finger gestures: Taps"),
+        new Rule(4, true, "FourFingerSlideEnabled", "Four-finger gestures: Swipes"),
+        new Rule(0, false, "ZoomEnabled", "Pinch to zoom"),
+        new Rule(2, true, "PanEnabled", null) // only a note: scrolling should stay on
     };
     public const string Unknown = "Can't tell if Windows also uses this. Check its touchpad settings.";
     public const string Scroll = "Two-finger swipes may still scroll in some apps.";
@@ -1271,11 +1317,26 @@ static class Conflicts {
         } catch (Exception) { return null; }
     }
 
-    static bool Uses(Zone z, Rule r) {
-        if (r.Swipe) return z.HasSwipe(r.Fingers);
-        foreach (string name in new string[] { "-tap", "-double", "-rollright", "-rollleft" }) if (z.Act.ContainsKey(r.Fingers + name)) return true;
-        return false;
+    static bool Covers(Rule r, string id) {
+        int f = id[0] - '0'; GKind k = GestureDef.KindOf(id);
+        if (r.Fingers == 0) return f >= 2 && k == GKind.Roll;
+        return f == r.Fingers && (r.Swipe ? k >= GKind.Swipe : k == GKind.Tap || k == GKind.Double || k == GKind.Roll);
     }
+    // Null when Windows' value can't be told.
+    static bool? On(Rule r, Func<string, object> read) {
+        object v = read(r.Value), also = r.Also == null ? 1 : read(r.Also);
+        if (!(v is int) || !(also is int)) return null;
+        return (int)v != 0 && (int)also != 0;
+    }
+    // The Windows settings that have to be off before this gesture can be chosen, or null.
+    public static string Blocker(string id, Func<string, object> read) {
+        List<string> r = new List<string>();
+        foreach (Rule rule in Rules) if (rule.Warn && Covers(rule, id) && On(rule, read) == true) r.Add(rule.Setting);
+        return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
+    }
+    // The zones and gestures that clash with a two-finger tap or pinch to zoom.
+    class Clash { public List<string> Gestures = new List<string>(), Where = new List<string>(); public int More; }
+    static string Places(List<string> where, int more) { return string.Join(", ", where.ToArray()) + (more > 0 ? ", and " + more + " more" : ""); }
     static string Kinds(bool taps, bool swipes) { return taps && swipes ? "taps and swipes" : taps ? "taps" : swipes ? "swipes" : ""; }
     static string Short(string s, bool full) { s = SettingsForm.Nm(s); return !full && s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
 
@@ -1284,21 +1345,33 @@ static class Conflicts {
     // full keeps the profile and zone names whole.
     public static string Evaluate(Config c, Func<string, object> read, bool full, out bool warn) {
         bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false, note = false; int more = 0;
-        List<string> where = new List<string>();        foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
-            bool clash = false;
-            foreach (Rule r in Rules) {
-                if (!Uses(z, r)) continue;
-                object v = read(r.Value); bool known = v is int, on = known && (int)v != 0;
-                if (!r.Warn) { if (on || !known) note = true; }
-                else if (!known) unknown = true;
-                else if (on) {
+        List<string> where = new List<string>(); Clash[] others = new Clash[Rules.Length];
+        foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
+            bool clash = false; string place = Short(p.Name, full) + " > " + Short(z.Name, full);
+            for (int i = 0; i < Rules.Length; i++) {
+                Rule r = Rules[i];
+                List<string> used = z.Ids().FindAll(delegate(string id) { return Covers(r, id); });
+                if (used.Count == 0) continue;
+                bool? on = On(r, read);
+                bool own = r.Fingers == 3 || r.Fingers == 4; // these are set to "Nothing", and warn when unreadable
+                if (!r.Warn) { if (on != false) note = true; }
+                else if (own && on == null) unknown = true;
+                else if (on != true) continue;
+                else if (own) {
                     clash = true;
                     if (r.Fingers == 3) { if (r.Swipe) swipes3 = true; else taps3 = true; }
                     else { if (r.Swipe) swipes4 = true; else taps4 = true; }
+                } else {
+                    Clash o = others[i] ?? (others[i] = new Clash());
+                    foreach (string id in used) {
+                        string g = GestureDef.FN[id[0] - '1'].Split(' ')[0].ToLowerInvariant() + "-finger " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
+                        if (!o.Gestures.Contains(g)) o.Gestures.Add(g);
+                    }
+                    if (o.Where.Count < 2) o.Where.Add(place); else o.More++;
                 }
             }
             if (!clash) continue;
-            if (where.Count < 2) where.Add(Short(p.Name, full) + " > " + Short(z.Name, full)); else more++;
+            if (where.Count < 2) where.Add(place); else more++;
         }
         List<string> lines = new List<string>();
         string three = Kinds(taps3, swipes3), four = Kinds(taps4, swipes4);
@@ -1307,8 +1380,12 @@ static class Conflicts {
             string what = four.Length == 0 ? "three-finger " + three : three.Length == 0 ? "four-finger " + four
                 : three == four ? "three- and four-finger " + three : "three-finger " + three + ", and four-finger " + four;
             lines.Add("Windows also uses " + what + ".");
-            lines.Add("Both will happen in: " + string.Join(", ", where.ToArray()) + (more > 0 ? ", and " + more + " more" : ""));
+            lines.Add("Both will happen in: " + Places(where, more));
             lines.Add("In Windows, set " + what + " to \"Nothing\"." + (swipes3 || swipes4 ? " This affects all directions." : ""));
+        }
+        for (int i = 0; i < Rules.Length; i++) if (others[i] != null) {
+            lines.Add("In Windows, turn off \"" + Rules[i].Setting + "\". It clashes with " + string.Join(", ", others[i].Gestures.ToArray()) + " in: " + Places(others[i].Where, others[i].More));
+            clashes = true;
         }
         if (unknown) lines.Add(Unknown);
         if (note) lines.Add(Scroll);
@@ -1636,7 +1713,7 @@ class SettingsForm : Form {
         while (n > 0 && live.GetPreferredSize(new Size(live.Width, 0)).Height > live.Height) live.Text = liveFull.Substring(0, --n).TrimEnd() + "...";
         tip.SetToolTip(live, n < liveFull.Length ? liveFull : "");
     }
-    static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
+    internal static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
     internal void Warn() {
@@ -1704,7 +1781,7 @@ class SettingsForm : Form {
     }
     void EditGesture(string old) {
         Zone z = Cur;
-        using (ActionDialog d = new ActionDialog(z, old)) {
+        using (ActionDialog d = new ActionDialog(z, old, Read)) {
             if (d.ShowDialog(this) != DialogResult.OK) return;
             if (old != null) z.Act.Remove(old);
             z.Act[d.Id] = d.Result;
@@ -2442,7 +2519,7 @@ class App : Form {
         for (int i = 0; i < 3; i++) for (int v = 0; v < 4; v++) {
             string what = "conflict " + ids[i] + " value " + (values[v] ?? "missing");
             Expect(s, what, Banner(Acting(ids[i]), values[v]), want[i][v]);
-            Expect(s, what + ", not configured", Banner(Acting("1-tap", "2-tap"), values[v]), "nothing");
+            Expect(s, what + ", not configured", Banner(Acting("1-tap", "2-hold"), values[v]), "nothing");
         }
         Expect(s, "conflict value of wrong type", Banner(Acting("3-tap"), "1"), unknown);
         Expect(s, "conflict three zones", Banner(Acting("3-tap", "3-up", "3-tap"), -1),
@@ -2456,6 +2533,54 @@ class App : Form {
         List<string> read = new List<string>(); bool warn;
         Conflicts.Evaluate(Acting("4-tap", "4-up"), delegate(string n) { read.Add(n); return 0; }, out warn);
         Expect(s, "four-finger settings read", string.Join(" ", read.ToArray()), "FourFingerTapEnabled FourFingerSlideEnabled");
+        CheckBlocked(s);
+    }
+    // Windows settings with these on and the rest off.
+    static Func<string, object> Only(params string[] on) { return delegate(string n) { return Array.IndexOf(on, n) >= 0 ? 1 : 0; }; }
+    static string Greyed(Func<string, object> read) {
+        List<string> r = new List<string>();
+        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Valid(f + "-" + g.Name) && Conflicts.Blocker(f + "-" + g.Name, read) != null) r.Add(f + "-" + g.Name);
+        return string.Join(" ", r.ToArray());
+    }
+    static void CheckBlocked(StringBuilder s) {
+        Expect(s, "two-finger tap greys", Greyed(Only("TwoFingerTapEnabled", "TapsEnabled")), "2-tap 2-double 2-rollright 2-rollleft");
+        Expect(s, "two-finger tap needs tapping on", Greyed(Only("TwoFingerTapEnabled")) + Greyed(Only("TapsEnabled")), "");
+        Expect(s, "three-finger tap greys", Greyed(Only("ThreeFingerTapEnabled")), "3-tap 3-double 3-rollright 3-rollleft");
+        Expect(s, "four-finger tap greys", Greyed(Only("FourFingerTapEnabled")), "4-tap 4-double 4-rollright 4-rollleft");
+        Expect(s, "three-finger swipes grey", Greyed(Only("ThreeFingerSlideEnabled")), "3-left 3-right 3-up 3-down 3-upleft 3-upright 3-downleft 3-downright");
+        Expect(s, "four-finger swipes grey", Greyed(Only("FourFingerSlideEnabled")), "4-left 4-right 4-up 4-down 4-upleft 4-upright 4-downleft 4-downright");
+        Expect(s, "pinch greys roll taps", Greyed(Only("ZoomEnabled")), "2-rollright 2-rollleft 3-rollright 3-rollleft 4-rollright 4-rollleft");
+        Expect(s, "scrolling greys nothing", Greyed(Only("PanEnabled")), "");
+        Expect(s, "missing or unreadable greys nothing", Greyed(delegate(string n) { return null; }) + Greyed(delegate(string n) { return "1"; }), "");
+        Func<string, object> both = Only("TwoFingerTapEnabled", "TapsEnabled", "ZoomEnabled");
+        Expect(s, "every blocking setting is named", Conflicts.Blocker("2-rollright", both), "Tap with two fingers to right-click and Pinch to zoom");
+        Expect(s, "a greyed tap is warned about", Banner(Acting("2-tap"), -1), "warning: In Windows, turn off \"Tap with two fingers to right-click\". It clashes with two-finger tap in: P > Z1");
+        bool warn;
+        Expect(s, "greyed roll taps are warned about", Conflicts.Evaluate(Acting("2-rollright", "3-rollleft"), Only("ZoomEnabled", "ThreeFingerSlideEnabled"), out warn).Replace("\n", " / ") + " " + warn,
+            "In Windows, turn off \"Pinch to zoom\". It clashes with two-finger tap left to right, three-finger tap right to left in: P > Z1, P > Z2 True");
+
+        Zone z = new Zone(); bool on = true;
+        Func<string, object> read = delegate(string n) { return on && (n == "TwoFingerTapEnabled" || n == "TapsEnabled") ? 1 : 0; };
+        using (ActionDialog d = new ActionDialog(z, null, read)) {
+            ComboBox fingers = (ComboBox)d.Controls.Find("fingers", true)[0], kind = (ComboBox)d.Controls.Find("gesture", true)[0];
+            Control why = d.Controls.Find("blocked", true)[0];
+            Expect(s, "add starts free, with no reason shown", d.Id + " " + why.Text.Length, "1-tap 0");
+            fingers.SelectedIndex = 1;
+            Expect(s, "a greyed gesture is not offered first", d.Id, "2-hold");
+            kind.SelectedIndex = 0;
+            Expect(s, "a greyed gesture cannot be chosen", d.Id + " " + kind.SelectedIndex, "2-hold 2");
+            Expect(s, "the dialog says what to turn off", why.Text.Contains("Tap with two fingers to right-click") ? "yes" : why.Text, "yes");
+            on = false; kind.SelectedIndex = 0;
+            Expect(s, "a setting turned off takes effect at once", d.Id, "2-tap");
+        }
+        on = true; z.Act["2-tap"] = Deed.Key("x");
+        using (ActionDialog d = new ActionDialog(z, "2-tap", read)) {
+            ComboBox kind = (ComboBox)d.Controls.Find("gesture", true)[0];
+            kind.SelectedIndex = 1;
+            Expect(s, "editing a greyed gesture keeps it", d.Id + " " + d.Controls.Find("ok", true)[0].Enabled, "2-tap True");
+            kind.SelectedIndex = 2; kind.SelectedIndex = 0;
+            Expect(s, "and it can be chosen again", d.Id, "2-tap");
+        }
     }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
@@ -2732,13 +2857,22 @@ class App : Form {
                 SettingsForm.big = was; Expect(s, "tooltips stay up" + at, f.tip.AutoPopDelay.ToString(), "30000");
             }
             foreach (string id in new string[] { null, "1-tap", "1-edgeright", "1-double", "1-hold", "1-left", "1-right", "1-up", "4-rollleft" })
-                using (ActionDialog d = new ActionDialog(z, id))
+                using (ActionDialog d = new ActionDialog(z, id, Only()))
                 using (Form host = Unshown(d)) {
                     d.Room = new Rectangle(0, 0, 4000, 3000); d.Zoom(t / dpi);
                     if (id == null) { // 4-double has the most notes
                         ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3; ((ComboBox)d.Controls.Find("gesture", true)[0]).SelectedIndex = 1;
                     }
                     EveryType(s, d, id == null ? "add dialog" : "edit dialog for " + id, t);
+                }
+            // With greyed gestures, the reason and its button take room too.
+            Func<string, object> every = delegate(string n) { return 1; };
+            foreach (string id in new string[] { null, "4-rollleft" })
+                using (ActionDialog d = new ActionDialog(z, id, every))
+                using (Form host = Unshown(d)) {
+                    d.Room = new Rectangle(0, 0, 4000, 3000); d.Zoom(t / dpi);
+                    if (id == null) ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3;
+                    EveryType(s, d, (id == null ? "add" : "edit") + " dialog with greyed gestures", t);
                 }
             // Inside another action: a popup choice, a step (new, so empty) and a toggle side.
             Deed[] inner = { z.Act["1-up"].Kids[0], null, z.Act["1-right"].Kids[1] };
