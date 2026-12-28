@@ -10,6 +10,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 
 - **Zones:** draw areas on a picture of your trackpad, then move and resize them.
 - **Gestures:** with one to four fingers: tap, double tap, hold, and swipes left, right, up, down and diagonally. With one finger, also swipes in from the left, right, top or bottom edge.
+- **Directional taps:** with two to four fingers, put them down one after another for **Tap left to right** or **Tap right to left**.
 - **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause, switching tabs and the F13 to F24 keys.
 - **Open:** a program, folder, file or web address. Tap a corner to open your email.
 - **Type text:** tap a corner to type your home address.

@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 class Pt { public float X, Y; }
 
-enum GKind { Tap, Double, Hold, Swipe, Diagonal, Edge } // Swipe and later move the finger
+enum GKind { Tap, Double, Hold, Roll, Swipe, Diagonal, Edge } // Swipe and later move the finger
 
 // The gesture table. Gesture ids are "fingers-name": 1-tap, 2-left, 4-upright and so on.
 class GestureDef {
@@ -21,6 +21,7 @@ class GestureDef {
     public static readonly string[] FN = { "One finger", "Two fingers", "Three fingers", "Four fingers" };
     public static readonly GestureDef[] All = {
         new GestureDef("tap", "Tap", GKind.Tap), new GestureDef("double", "Double tap", GKind.Double), new GestureDef("hold", "Hold", GKind.Hold),
+        new GestureDef("rollright", "Tap left to right", GKind.Roll), new GestureDef("rollleft", "Tap right to left", GKind.Roll),
         new GestureDef("left", "Swipe left", GKind.Swipe), new GestureDef("right", "Swipe right", GKind.Swipe),
         new GestureDef("up", "Swipe up", GKind.Swipe), new GestureDef("down", "Swipe down", GKind.Swipe),
         new GestureDef("upleft", "Swipe up-left", GKind.Diagonal), new GestureDef("upright", "Swipe up-right", GKind.Diagonal),
@@ -32,10 +33,12 @@ class GestureDef {
         for (int i = 0; i < All.Length; i++) if (string.CompareOrdinal(id, 2, All[i].Name, 0, int.MaxValue) == 0) return i;
         return -1;
     }
-    // Fingers 1-4 and a name from the table; edge swipes are for one finger only.
+    // Edge swipes are for one finger only, taps in a direction for two or more.
+    public static bool Fits(GKind kind, int fingers) { return kind == GKind.Edge ? fingers == 1 : kind != GKind.Roll || fingers > 1; }
+    // Fingers 1-4 and a name from the table that fits them.
     public static bool Valid(string id) {
         if (id.Length < 3 || id[0] < '1' || id[0] > '4' || id[1] != '-') return false;
-        int i = Index(id); return i >= 0 && (All[i].Kind != GKind.Edge || id[0] == '1');
+        int i = Index(id); return i >= 0 && Fits(All[i].Kind, id[0] - '0');
     }
     public static GKind KindOf(string id) { return All[Index(id)].Kind; }
     public static string Full(string id) { return FN[id[0] - '1'] + ", " + All[Index(id)].Label.ToLowerInvariant(); }
@@ -132,7 +135,7 @@ class Zone {
     // The gestures to offer for this many fingers. old, the id being edited, is always among them.
     public List<GestureDef> Offers(int fingers, string old) {
         return new List<GestureDef>(GestureDef.All).FindAll(delegate(GestureDef g) {
-            string id = fingers + "-" + g.Name; return g.Kind != GKind.Edge || (fingers == 1 && (id == old || Warning(id) == null));
+            string id = fingers + "-" + g.Name; return GestureDef.Fits(g.Kind, fingers) && (g.Kind != GKind.Edge || id == old || Warning(id) == null);
         });
     }
     public Zone Clone() {
@@ -333,7 +336,7 @@ class Config {
         return c;
     }
     public string Text() {
-        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=5\r\n");
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=6\r\n");
         s.Append("tapms=" + TapMs + "\r\nswipemin=" + P(SwipeMin) + "\r\n");
         foreach (Profile p in Profiles) {
             s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n");
@@ -349,7 +352,7 @@ class Config {
         if (File.Exists(path)) {
             string v = "";
             foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
-            if (v != "5") File.Copy(path, Path.ChangeExtension(path, v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
+            if (v != "6") File.Copy(path, Path.ChangeExtension(path, v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
         }
         string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); File.Copy(tmp, path, true); File.Delete(tmp);
     }
@@ -571,6 +574,17 @@ class Recognizer {
     public const int QuietMs = 500, StaleMs = 2000; long seen, heldAt; // the last report, and when the hold fired
     public bool Moved { get { return moved; } }
     long landed; bool lifted, palm, canceled, fired;
+    public const int RollGapMs = 70, RollMs = 700; // first to last landing at least, the whole touch at most
+    readonly List<float> landX = new List<float>(); long firstLanded; // where each finger of this touch landed, in order
+    // The id of the tap in a direction this touch can still count as, or null: the fingers landed one
+    // after another across the pad and are all down together.
+    public string Roll(long now) {
+        int n = landX.Count;
+        if (Used || Held || moved || n < 2 || n > 4 || n != MaxFingers || now - Start > RollMs || landed - firstLanded < RollGapMs) return null;
+        bool right = true, left = true;
+        for (int i = 1; i < n; i++) { right &= landX[i] > landX[i - 1]; left &= landX[i] < landX[i - 1]; }
+        return right ? n + "-rollright" : left ? n + "-rollleft" : null;
+    }
     public bool Held { get; private set; }
     // Whether to block the mouse for a hold. A lost lift report must not leave it blocked.
     public bool Holding(long now) { return Held && Active.Count > 0 && now - Math.Max(seen, heldAt) <= QuietMs; }
@@ -592,9 +606,9 @@ class Recognizer {
         if (!down) { if (gone != null) gone.Remove(id); if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) gone = null; } return; }
         Pt old; bool back = gone != null && gone.TryGetValue(id, out old) && Math.Abs(x - old.X) <= 0.04f && Math.Abs(y - old.Y) <= 0.05f;
         if (back) { gone.Remove(id); if (Active.Count == 0) Held = goneHeld; }
-        else if (Active.Count == 0) { MaxFingers = 0; Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = false; }
+        else if (Active.Count == 0) { MaxFingers = 0; landX.Clear(); Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = false; }
         if (isPalm) palm = true;
-        Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; if (!back) landed = now; }
+        Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; if (!back) { landed = now; if (landX.Count == 0) firstLanded = now; landX.Add(x); } }
         p.X = x; p.Y = y;
         if (Active.Count < MaxFingers) return;
         float cx = 0, cy = 0; foreach (Pt q in Active.Values) { cx += q.X; cy += q.Y; }
@@ -614,9 +628,11 @@ class Recognizer {
     public void CancelHold() { canceled = true; }
     public void Unhold() { Held = false; } // the hold does nothing here, so the touch counts as usual
     // The gesture ids this touch can count as, preferred first, or null. holdSet: a hold is set
-    // where it started, so a touch that lasted that long is no tap.
-    public string[] Finish(long now, int tapMs, float swipeMin, bool holdSet = false) {
+    // where it started, so a touch that lasted that long is no tap. rollSet: an action is set there
+    // for this tap in a direction; without one the touch counts as if it had no direction.
+    public string[] Finish(long now, int tapMs, float swipeMin, bool holdSet = false, Func<string, bool> rollSet = null) {
         if (Used || Held || MaxFingers < 1 || MaxFingers > 4) return null;
+        string roll = Roll(now); if (roll != null && rollSet != null && rollSet(roll)) return new string[] { roll };
         long d = now - Start; string n = MaxFingers + "-";
         if (!moved) return d <= tapMs && !(holdSet && now - landed >= HoldMs) ? new string[] { n + "tap" } : null;
         if (d > SwipeMs) return null;
@@ -1255,7 +1271,11 @@ static class Conflicts {
         } catch (Exception) { return null; }
     }
 
-    static bool Uses(Zone z, Rule r) { return r.Swipe ? z.HasSwipe(r.Fingers) : z.Act.ContainsKey(r.Fingers + "-tap") || z.Act.ContainsKey(r.Fingers + "-double"); }
+    static bool Uses(Zone z, Rule r) {
+        if (r.Swipe) return z.HasSwipe(r.Fingers);
+        foreach (string name in new string[] { "-tap", "-double", "-rollright", "-rollleft" }) if (z.Act.ContainsKey(r.Fingers + name)) return true;
+        return false;
+    }
     static string Kinds(bool taps, bool swipes) { return taps && swipes ? "taps and swipes" : taps ? "taps" : swipes ? "swipes" : ""; }
     static string Short(string s, bool full) { s = SettingsForm.Nm(s); return !full && s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
 
@@ -1729,7 +1749,8 @@ class SettingsForm : Form {
     public void Held(Recognizer q) { seq.Hold(q.MaxFingers + "-hold", q.SX, q.SY, q.Cursor0, IntPtr.Zero); }
     public void TouchEnd(Recognizer q, long now) {
         bool hold = cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, Edited) != null;
-        seq.Result(q.Finish(now, cfg.TapMs, cfg.SwipeMin, hold), q.SX, q.SY, q.Cursor0, now, IntPtr.Zero);
+        string[] g = q.Finish(now, cfg.TapMs, cfg.SwipeMin, hold, delegate(string id) { return cfg.Find(id, q.SX, q.SY, Edited) != null; });
+        seq.Result(g, q.SX, q.SY, q.Cursor0, now, IntPtr.Zero);
         wait.Enabled = seq.Waiting;
     }
     void Gesture(string g, string id, Zone z, Point cursor) {
@@ -1812,7 +1833,10 @@ class App : Form {
                 foreach (Pad p in pads.Values) {
                     Recognizer q = p.Rec;
                     if (q.Holding(t)) eat = true;
-                    if (q.Used || q.Active.Count == 0 || t - q.Start > cfg.TapMs) continue;
+                    if (q.Used || q.Active.Count == 0) continue;
+                    string roll = q.Roll(t); // may last longer than a tap
+                    if (roll != null && cfg.Find(roll, q.SX, q.SY, active) != null) { eat = true; continue; }
+                    if (t - q.Start > cfg.TapMs) continue;
                     if (cfg.Find(q.MaxFingers + "-tap", q.SX, q.SY, active) != null) eat = true;
                     else if (cfg.Find(q.MaxFingers + "-double", q.SX, q.SY, active) != null) keep = true;
                 }
@@ -1887,8 +1911,9 @@ class App : Form {
         if (ui != null) ui.TouchEnd(q, t);
         if (!on.Checked) return;
         if (q.Held) gate.Arm(t);
-        string[] g = q.Finish(t, cfg.TapMs, cfg.SwipeMin, cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, active) != null);
-        string id; if (g != null && g[0].EndsWith("-tap") && cfg.Resolve(g, q.SX, q.SY, active, out id) != null) gate.Arm(t);
+        string[] g = q.Finish(t, cfg.TapMs, cfg.SwipeMin, cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, active) != null,
+            delegate(string roll) { return cfg.Find(roll, q.SX, q.SY, active) != null; });
+        string id; if (g != null && (g[0].EndsWith("-tap") || GestureDef.KindOf(g[0]) == GKind.Roll) && cfg.Resolve(g, q.SX, q.SY, active, out id) != null) gate.Arm(t);
         seq.Result(g, q.SX, q.SY, q.Cursor0, t, Front.Window);
     }
     void Watch(Recognizer q, long t) {
@@ -1967,7 +1992,7 @@ class App : Form {
     static void CheckGestures(StringBuilder s) {
         List<string> ids = new List<string>();
         for (int f = 1; f <= 4; f++) foreach (GestureDef d in GestureDef.All) if (GestureDef.Valid(f + "-" + d.Name)) ids.Add(f + "-" + d.Name);
-        Expect(s, "gesture ids", ids.Count.ToString(), "48");
+        Expect(s, "gesture ids", ids.Count.ToString(), "54");
         Expect(s, "full label", GestureDef.Full("4-up") + " / " + GestureDef.Full("1-edgeleft") + " / " + GestureDef.Full("2-downright"),
             "Four fingers, swipe up / One finger, swipe from left edge / Two fingers, swipe down-right");
         Config k = Of(Full(0, ids.ToArray()));
@@ -2045,6 +2070,59 @@ class App : Form {
         q = Down(1); q.Update(0, false, 0, 0, 550);
         Expect(s, "550 ms tap without a hold set", q.Finish(550, 600, .07f) == null ? "none" : "tap", "tap");
         Expect(s, "550 ms touch with a hold set", q.Finish(550, 600, .07f, true) == null ? "none" : "tap", "none");
+    }
+    // Fingers landing this far apart in time, at these places across the pad, lifted together at lift.
+    static Recognizer Rolled(int gap, int lift, params float[] x) {
+        Recognizer q = new Recognizer(); for (int i = 0; i < x.Length; i++) q.Update(i, true, x[i], .5f, i * gap);
+        for (int i = 0; i < x.Length; i++) q.Update(i, false, 0, 0, lift);
+        return q;
+    }
+    // What the touch counts as with these actions set.
+    static string Judged(Config c, Recognizer q, long now) {
+        Func<Profile, bool> any = delegate { return true; };
+        string[] g = q.Finish(now, c.TapMs, c.SwipeMin, false, delegate(string id) { return c.Find(id, q.SX, q.SY, any) != null; });
+        return g == null ? "none" : string.Join(" ", g);
+    }
+    static void CheckRolls(StringBuilder s) {
+        List<string> ids = new List<string>(); for (int f = 2; f <= 4; f++) { ids.Add(f + "-tap"); ids.Add(f + "-rollright"); ids.Add(f + "-rollleft"); }
+        Config c = Of(Full(0, ids.ToArray())), none = Of(Full(0, "3-tap"));
+        for (int f = 2; f <= 4; f++) {
+            float[] x = new float[f], back = new float[f]; for (int i = 0; i < f; i++) { x[i] = .3f + i * .1f; back[f - 1 - i] = x[i]; }
+            Expect(s, f + " fingers left to right", Judged(c, Rolled(100, 400, x), 400), f + "-rollright");
+            Expect(s, f + " fingers right to left", Judged(c, Rolled(100, 400, back), 400), f + "-rollleft");
+        }
+        Expect(s, "mixed order is a tap", Judged(c, Rolled(100, 300, .4f, .3f, .5f), 300), "3-tap");
+        Expect(s, "landing 70 ms apart is a roll", Judged(c, Rolled(35, 200, .3f, .4f, .5f), 200), "3-rollright");
+        Expect(s, "landing 68 ms apart is a tap", Judged(c, Rolled(34, 200, .3f, .4f, .5f), 200), "3-tap");
+        Expect(s, "700 ms roll", Judged(c, Rolled(100, 700, .3f, .4f, .5f), 700), "3-rollright");
+        Expect(s, "701 ms roll is nothing", Judged(c, Rolled(100, 701, .3f, .4f, .5f), 701), "none");
+        Expect(s, "unset roll within the tap time is a tap", Judged(none, Rolled(100, 350, .3f, .4f, .5f), 350), "3-tap");
+        Expect(s, "unset roll past the tap time is nothing", Judged(none, Rolled(100, 400, .3f, .4f, .5f), 400), "none");
+        Expect(s, "roll set outside the zone is a tap", Judged(Of(Full(.5f, "3-rollright")), Rolled(100, 300, .3f, .4f, .5f), 300), "3-tap");
+        Recognizer q = new Recognizer();
+        q.Update(0, true, .3f, .5f, 0); q.Update(1, true, .4f, .5f, 100); string got = q.Roll(150);
+        q.Update(0, true, .45f, .5f, 200); q.Update(1, true, .55f, .5f, 200);
+        Expect(s, "a moved touch is no roll", got + " " + (q.Roll(250) ?? "none"), "2-rollright none");
+        q = new Recognizer(); q.Update(0, true, .3f, .5f, 0); q.Update(1, true, .32f, .5f, 100); q.Update(0, false, 0, 0, 200); q.Update(2, true, .34f, .5f, 250);
+        q.Update(1, false, 0, 0, 300); q.Update(2, false, 0, 0, 300);
+        Expect(s, "fingers not all down together", Judged(c, q, 300), "2-tap");
+        q = new Recognizer(); q.Update(0, true, .3f, .5f, 0); q.Update(1, true, .4f, .5f, 100);
+        got = q.HoldDue(600) + " " + Judged(c, q, 650);
+        Expect(s, "a hold is no roll", got, "True none");
+        q = Rolled(100, 400, .3f, .4f); q.UseUp(); Expect(s, "a used up touch is no roll", Judged(c, q, 400), "none");
+        q = Rolled(100, 300, .5f, .4f); Judged(c, q, 300); q.Update(0, true, .3f, .5f, 1000); q.Update(1, true, .4f, .5f, 1100);
+        Expect(s, "the landing order starts over", q.Roll(1150), "2-rollright");
+
+        Sequencer seq = Seq(Of(Full(0, "2-tap=a", "2-double=b", "2-rollright=r"))); Touched(seq, "2-tap", .7f, 0); Touched(seq, "2-rollright", .7f, 150);
+        Expect(s, "a waiting tap runs before the roll", log.ToString(), "2-tap a;2-rollright r;");
+        Touched(seq, "2-tap", .7f, 300); seq.Tick(2000, IntPtr.Zero);
+        Expect(s, "a roll is no half of a double tap", log.ToString(), "2-tap a;2-rollright r;2-tap a;");
+        Expect(s, "rolls need two fingers", GestureDef.Valid("1-rollright") + " " + GestureDef.Valid("2-rollleft"), "False True");
+        Zone z = new Zone();
+        Func<int, string> offered = delegate(int f) { return z.Offers(f, null).FindAll(delegate(GestureDef g) { return g.Kind == GKind.Roll; }).Count.ToString(); };
+        Expect(s, "rolls offered", offered(1) + offered(2) + offered(4), "022");
+        z.Act["2-rollright"] = Deed.Key("x");
+        Expect(s, "a roll holds no pointer", z.HasSwipe(2) + " " + z.HoldsPointer(2, .5f, .5f), "False False");
     }
     static void CheckQuiet(StringBuilder s) {
         Recognizer q = Down(1); q.HoldDue(500);
@@ -2270,7 +2348,13 @@ class App : Form {
         Expect(s, "version 4 keys after saving", Sent(Config.Load(tmp).Profiles[0].Zones[0]), want);
         Expect(s, "version 4 file is copied first", File.Exists(v4) && File.ReadAllText(v4) == old ? "v4" : "wrong", "v4");
         File.Delete(v4); c.Save(tmp);
-        Expect(s, "version 5 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 6 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
+        string v5 = Path.ChangeExtension(tmp, ".v5.ini"), older = head.Replace("version=4", "version=5") + "2-tap=a\r\n";
+        File.WriteAllText(tmp, older); c.Save(tmp);
+        Expect(s, "version 5 file is copied first", File.Exists(v5) && File.ReadAllText(v5) == older ? "v5" : "wrong", "v5");
+        File.Delete(v5);
+        File.WriteAllText(tmp, head + "2-rollright=a\r\n4-rollleft=popup\r\n4-rollleft.1=b\r\n1-rollright=c\r\n");
+        Expect(s, "directional taps load", string.Join(" ", Config.Load(tmp).Profiles[0].Zones[0].Ids().ToArray()), "2-rollright 4-rollleft");
 
         // Nested actions out and back in.
         Deed open = Made(DeedType.Open, @"C:\Tools\notepad.exe"); open.Args = "--new \"My file\" \\n";
@@ -2329,10 +2413,10 @@ class App : Form {
         string old = "# x\r\nversion=3\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=version=2\r\napps=firefox\r\ntitle=\r\n\r\n[zone]\r\nname=Z\r\nrect=0,70,25,100\r\n1-tap=<\r\n3-down=Win+d\r\n";
         File.WriteAllText(tmp, old); Config c = Config.Load(tmp); c.Save(tmp);
         Expect(s, "version 3 file is copied", File.Exists(v3) && File.ReadAllText(v3) == old && !File.Exists(v2) ? "v3" : "wrong", "v3");
-        Expect(s, "saved as version 5", Array.IndexOf(File.ReadAllLines(tmp), "version=5") >= 0 ? "5" : "other", "5");
+        Expect(s, "saved as version 6", Array.IndexOf(File.ReadAllLines(tmp), "version=6") >= 0 ? "6" : "other", "6");
         Expect(s, "version 3 settings reload the same", Config.Load(tmp).Text() == c.Text() && c.Text().Contains("1-tap=<\r\n3-down=Win+d\r\n") ? "same" : "different", "same");
         File.Delete(v3); c.Save(tmp);
-        Expect(s, "version 5 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 6 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
         File.WriteAllText(tmp, "[zone]\r\nname=version=3\r\nrect=0,0,100,100\r\n1-tap=x\r\n"); c.Save(tmp);
         Expect(s, "file without a version is copied as version 2", File.Exists(v2) && !File.Exists(v3) ? "v2" : "wrong", "v2");
         File.WriteAllText(tmp, "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n4-upleft=a\r\n1-edgetop=b\r\n2-edgetop=c\r\n5-tap=d\r\n1-nope=e\r\n2-hold=f\r\n1-double=g\r\n");
@@ -2405,6 +2489,7 @@ class App : Form {
         CheckConflicts(s);
         CheckGestures(s);
         CheckHolds(s);
+        CheckRolls(s);
         CheckSequencer(s);
         CheckQuiet(s);
         CheckWatch(s);
@@ -2646,7 +2731,7 @@ class App : Form {
                 }
                 SettingsForm.big = was; Expect(s, "tooltips stay up" + at, f.tip.AutoPopDelay.ToString(), "30000");
             }
-            foreach (string id in new string[] { null, "1-tap", "1-edgeright", "1-double", "1-hold", "1-left", "1-right", "1-up" })
+            foreach (string id in new string[] { null, "1-tap", "1-edgeright", "1-double", "1-hold", "1-left", "1-right", "1-up", "4-rollleft" })
                 using (ActionDialog d = new ActionDialog(z, id))
                 using (Form host = Unshown(d)) {
                     d.Room = new Rectangle(0, 0, 4000, 3000); d.Zoom(t / dpi);
