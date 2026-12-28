@@ -519,12 +519,13 @@ class Runner {
     // Takes the action on and returns the work, or null while another one is running.
     public ThreadStart Accept(Deed d, IntPtr window, Point point) {
         if (busy) return null;
-        if (d.Type == DeedType.Popup) return null; // popups don't open yet: show the menu from here
+        if (d.Type == DeedType.Popup) return null; // a popup is a menu, not something to run: the app opens it
         if (d.Type == DeedType.Toggle) { int side; sides.TryGetValue(d, out side); sides[d] = 1 - side; d = d.Kids[side]; }
         busy = true; stop = false; win = window; at = point; adopt = false;
         // An error on this thread would end the program, so it only ends the action.
         return delegate { try { Do(d); } catch (Exception) { } finally { busy = false; } };
     }
+    public bool Busy { get { return busy; } }
     public void Stop() { stop = true; }
     public void Forget() { sides.Clear(); } // toggles start at First again
     // False if the rest is to be left out.
@@ -571,6 +572,10 @@ class Recognizer {
     public bool Held { get; private set; }
     // Whether to block the mouse for a hold. A lost lift report must not leave it blocked.
     public bool Holding(long now) { return Held && Active.Count > 0 && now - Math.Max(seen, heldAt) <= QuietMs; }
+    // A popup takes the touch: it triggers nothing more, even after the popup has closed. The block
+    // of a hold that opened it stays until the lift.
+    public bool Used { get; private set; }
+    public void UseUp() { Used = true; }
     // Before a report: forgets fingers whose lift report never came. True if there were any.
     // A pad can also stop reporting a finger that rests still, so they are remembered: a report
     // from the same contact near the same place carries on the old touch, used up as it was.
@@ -585,7 +590,7 @@ class Recognizer {
         if (!down) { if (gone != null) gone.Remove(id); if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) gone = null; } return; }
         Pt old; bool back = gone != null && gone.TryGetValue(id, out old) && Math.Abs(x - old.X) <= 0.04f && Math.Abs(y - old.Y) <= 0.05f;
         if (back) { gone.Remove(id); if (Active.Count == 0) Held = goneHeld; }
-        else if (Active.Count == 0) { MaxFingers = 0; Start = now; gone = null; lifted = palm = canceled = fired = Held = false; }
+        else if (Active.Count == 0) { MaxFingers = 0; Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = false; }
         if (isPalm) palm = true;
         Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; if (!back) landed = now; }
         p.X = x; p.Y = y;
@@ -597,11 +602,11 @@ class Recognizer {
     }
     // True while this touch could still become a swipe with this many fingers.
     public bool MaybeSwipe(Config c, int fingers, long now, Func<Profile, bool> ok) {
-        return Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
+        return !Used && Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
     }
     // True once, when all fingers have rested still long enough to be a hold.
     public bool HoldDue(long now) {
-        if (fired || canceled || lifted || palm || moved || Active.Count == 0 || MaxFingers > 4 || now - landed < HoldMs) return false;
+        if (Used || fired || canceled || lifted || palm || moved || Active.Count == 0 || MaxFingers > 4 || now - landed < HoldMs) return false;
         heldAt = now; return fired = Held = true;
     }
     public void CancelHold() { canceled = true; }
@@ -609,7 +614,7 @@ class Recognizer {
     // The gesture ids this touch can count as, preferred first, or null. holdSet: a hold is set
     // where it started, so a touch that lasted that long is no tap.
     public string[] Finish(long now, int tapMs, float swipeMin, bool holdSet = false) {
-        if (Held || MaxFingers < 1 || MaxFingers > 4) return null;
+        if (Used || Held || MaxFingers < 1 || MaxFingers > 4) return null;
         long d = now - Start; string n = MaxFingers + "-";
         if (!moved) return d <= tapMs && !(holdSet && now - landed >= HoldMs) ? new string[] { n + "tap" } : null;
         if (d > SwipeMs) return null;
@@ -703,7 +708,7 @@ class Sequencer {
         if (waiting) {
             if (window != win) Drop();
             else if (second && g != null && g[0] == tap && twice.Contains(x, y)) {
-                string d = tap.Substring(0, 2) + "double"; Zone z = twice; Drop(); touch.Clear(); Run(d, d, z, cursor); return;
+                string d = tap.Substring(0, 2) + "double"; Zone z = twice; Drop(); touch.Clear(); Give(d, d, z, cursor); return;
             } else Flush();
         }
         if (g == null) { Release(); return; }
@@ -714,7 +719,7 @@ class Sequencer {
                 waiting = true; second = false; since = now; win = window; tap = g[0]; id = got; zone = hit; twice = two; cur = cursor; kept.AddRange(touch); touch.Clear(); return;
             }
         }
-        Release(); Run(g[0], got, hit, cursor);
+        Release(); Give(g[0], got, hit, cursor);
     }
     public void Hold(string g, float x, float y, Point cursor, IntPtr window) {
         string got; Zone hit = Cfg.Resolve(new string[] { g }, x, y, Ok, out got);
@@ -722,13 +727,18 @@ class Sequencer {
             if (waiting) { if (window != win) Drop(); else Flush(); }
             Release();
         }
-        Run(g, got, hit, cursor);
+        Give(g, got, hit, cursor);
     }
     public void Cancel() {
         List<Click> c = Take(kept); Drop(); SendAll(c);
         Release();
     }
-    void Flush() { List<Click> c = Take(kept); Drop(); SendAll(c); Late = true; try { Run(tap, id, zone, cur); } finally { Late = false; } }
+    void Flush() { List<Click> c = Take(kept); Drop(); SendAll(c); Late = true; try { Give(tap, id, zone, cur); } finally { Late = false; } }
+    // A popup must not open with a click still held: the click would close it or land in it.
+    void Give(string g, string used, Zone z, Point at) {
+        Deed d; if (z != null && z.Act.TryGetValue(used, out d) && d.Type == DeedType.Popup) Release();
+        Run(g, used, z, at);
+    }
     void Drop() { waiting = second = false; kept.Clear(); }
     void Release() { SendAll(Take(touch)); }
     static List<Click> Take(List<Click> l) { List<Click> r = new List<Click>(l); l.Clear(); return r; }
@@ -1073,6 +1083,71 @@ class WrapLabel : Label {
     protected override void OnPaint(PaintEventArgs e) {
         Rectangle r = new Rectangle(Padding.Left, Padding.Top, Width - Padding.Horizontal, Height - Padding.Vertical);
         TextRenderer.DrawText(e.Graphics, Text, Font, r, Enabled ? ForeColor : SystemColors.GrayText, Flags);
+    }
+}
+
+// A small list of choices that never takes focus, so the text cursor stays put. It closes on a pick,
+// Esc or a front window change; the owner closes it for a click outside, which only its mouse hook sees.
+class ActionPopup : Form {
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    public readonly IntPtr Under; // the window that was in front at opening
+    Deed menu; Action<Deed> picked;
+    System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
+    Panel scroll = new Panel(); TableLayoutPanel list = new TableLayoutPanel();
+
+    public ActionPopup(Deed popup, IntPtr under, Action<Deed> pick) {
+        menu = popup; Under = under; picked = pick;
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+        Text = "CornerTap"; Font = SystemFonts.MessageBoxFont; BackColor = SystemColors.ControlDark;
+        float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
+        list.AutoSize = true; list.AutoSizeMode = AutoSizeMode.GrowAndShrink; list.ColumnCount = 1;
+        list.Margin = Padding.Empty; list.BackColor = SystemColors.Window;
+        for (int i = 0; i < menu.Kids.Count; i++) {
+            int n = i; WrapLabel c = new WrapLabel(); // a label can't take the focus, a button would try to
+            c.Text = menu.Kids[i].Name.Length > 0 ? menu.Kids[i].Name : Deed.Cut(menu.Kids[i].Label(), 120);
+            c.Margin = Padding.Empty; c.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            c.MaximumSize = new Size((int)(240 * k), 0); c.Padding = new Padding((int)(14 * k), (int)(11 * k), (int)(14 * k), (int)(11 * k));
+            c.ForeColor = SystemColors.WindowText; c.BackColor = SystemColors.Window;
+            c.MouseEnter += delegate { c.BackColor = SystemColors.Highlight; c.ForeColor = SystemColors.HighlightText; };
+            c.MouseLeave += delegate { c.BackColor = SystemColors.Window; c.ForeColor = SystemColors.WindowText; };
+            c.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Choose(n); };
+            list.Controls.Add(c, 0, i);
+        }
+        scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true; scroll.BackColor = SystemColors.Window;
+        scroll.Controls.Add(list); Controls.Add(scroll);
+        watch.Interval = 30; watch.Tick += delegate { if (Front.Window != Under) Close(); };
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x80 | 0x8; return p; } // NOACTIVATE, TOOLWINDOW, TOPMOST
+    }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; } // WM_MOUSEACTIVATE: MA_NOACTIVATE
+        if (m.Msg == 0x312) { Close(); return; } // WM_HOTKEY: Esc
+        base.WndProc(ref m);
+    }
+    // Closes first, so the choice runs with the popup gone.
+    public void Choose(int i) { Close(); picked(menu.Kids[i]); }
+    // Just beside this point, all of it inside the area.
+    public static Point Beside(Point at, Size size, Rectangle area) {
+        return new Point(Math.Max(area.Left, Math.Min(at.X + 8, area.Right - size.Width)), Math.Max(area.Top, Math.Min(at.Y + 8, area.Bottom - size.Height)));
+    }
+    // Sizes and places it on a screen with this working area. A list too tall for it scrolls.
+    public void Fit(Point at, Rectangle area) {
+        Size s = list.GetPreferredSize(Size.Empty);
+        int h = Math.Min(s.Height, area.Height - 2);
+        int w = Math.Min(s.Width + (s.Height > h ? SystemInformation.VerticalScrollBarWidth : 0), area.Width - 2);
+        scroll.Size = new Size(w, h); list.Size = s; list.PerformLayout();
+        ClientSize = new Size(w + 2, h + 2); Location = Beside(at, Size, area);
+    }
+    public void ShowAt(Point at) {
+        Fit(at, Screen.FromPoint(at).WorkingArea);
+        Show(); RegisterHotKey(Handle, 1, 0x4000, 0x1B); watch.Start(); // Esc is taken only while it is open
+    }
+    public bool Outside(Point p) { return !Bounds.Contains(p); }
+    protected override void OnFormClosed(FormClosedEventArgs e) {
+        watch.Dispose(); UnregisterHotKey(Handle, 1); base.OnFormClosed(e);
     }
 }
 
@@ -1477,16 +1552,16 @@ class App : Form {
         RID r = new RID(); r.page = 0x0D; r.usage = 5; r.flags = 0x100; r.hwnd = Handle;
         if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
         proc = Hook; hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
-        Application.ApplicationExit += delegate { try { runner.Stop(); seq.Cancel(); } finally { UnhookWindowsHookEx(hook); tray.Visible = false; } };
+        Application.ApplicationExit += delegate { try { ClosePopup(); runner.Stop(); seq.Cancel(); } finally { UnhookWindowsHookEx(hook); tray.Visible = false; } };
         seq.Cfg = cfg; seq.Ok = active; seq.Run = Act; seq.Send = SendClick;
         runner.Window = delegate { return Front.Window; }; runner.Chunk = KeySender.Type; runner.Open = OpenTarget; runner.Sleep = Thread.Sleep;
         runner.Keys = delegate(string keys, Point p) { if (KeySender.Clicks(keys)) SendAt(p, keys); else KeySender.Send(keys); };
-        on.CheckedChanged += delegate { if (!on.Checked) { runner.Stop(); seq.Cancel(); } };
+        on.CheckedChanged += delegate { if (!on.Checked) { ClosePopup(); runner.Stop(); seq.Cancel(); } };
         timer.Interval = 15; timer.Tick += delegate { try { Waits(); } catch (Exception) { } };
     }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
-        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { runner.Stop(); runner.Forget(); seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
+        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
         ui.Show(); ui.Restore(); ui.Activate();
     }
     // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
@@ -1510,21 +1585,46 @@ class App : Form {
                 foreach (Pad p in pads.Values) {
                     Recognizer q = p.Rec;
                     if (q.Holding(t)) eat = true;
-                    if (q.Active.Count == 0 || t - q.Start > cfg.TapMs) continue;
+                    if (q.Used || q.Active.Count == 0 || t - q.Start > cfg.TapMs) continue;
                     if (cfg.Find(q.MaxFingers + "-tap", q.SX, q.SY, active) != null) eat = true;
                     else if (cfg.Find(q.MaxFingers + "-double", q.SX, q.SY, active) != null) keep = true;
                 }
                 // Where only a double tap is set, the click is kept in case no second tap follows.
-                if (!eat && (keep || seq.KeepsNext)) {
+                if (!eat && popup == null && (keep || seq.KeepsNext)) {
                     Point at; GetCursorPos(out at); seq.Keep(gate.Keep(msg, at), keep);
                     foreach (Pad p in pads.Values) p.Rec.CancelHold();
                     return (IntPtr)1;
                 }
                 if (gate.Down(msg, t, eat)) return (IntPtr)1;
                 foreach (Pad p in pads.Values) p.Rec.CancelHold();
+                ClickedAt(l);
             } else if ((msg == 0x202 || msg == 0x205 || msg == 0x208) && gate.Up(msg)) return (IntPtr)1;
+            else if (msg == 0x20B) ClickedAt(l); // the side buttons
         }
         return CallNextHookEx(hook, code, w, l);
+    }
+    // A button went down and is not blocked. Outside the popup it closes it, and goes on to its target.
+    void ClickedAt(IntPtr l) {
+        ActionPopup open = popup;
+        if (open != null && open.Outside(new Point(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4))))
+            BeginInvoke((MethodInvoker)delegate { if (open == popup) ClosePopup(); }); // never delay the hook
+    }
+    ActionPopup popup;
+    void ClosePopup() { if (popup != null) popup.Close(); }
+    void OpenPopup(Deed d, Point at) {
+        if (d.Kids.Count == 0 || runner.Busy) return;
+        ActionPopup p = null;
+        p = new ActionPopup(d, Front.Window, delegate(Deed choice) {
+            Picked(choice, p.Under, at, delegate(Point to) { SetCursorPos(to.X, to.Y); }, delegate(Deed c, IntPtr w, Point point) { runner.Start(c, w, point); });
+        });
+        p.FormClosed += delegate { if (popup == p) popup = null; };
+        foreach (Pad pad in pads.Values) pad.Rec.UseUp();
+        popup = p; p.ShowAt(at);
+    }
+    // A click goes where the gesture was made, not on the popup's row, so the pointer is moved back first.
+    static void Picked(Deed choice, IntPtr under, Point at, Action<Point> move, Action<Deed, IntPtr, Point> start) {
+        if (choice.Type == DeedType.Key && KeySender.Clicks(choice.Value)) move(at);
+        start(choice, under, at);
     }
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x00FF) { try { Raw(m.LParam); } catch (Exception) { } }
@@ -1546,6 +1646,7 @@ class App : Form {
             if (!was && p.Rec.Active.Count > 0) {
                 Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c;
                 seq.Start(t, Front.Window); if (ui != null) ui.TouchStart(t); timer.Start();
+                if (popup != null) p.Rec.UseUp(); // zones pause while it is open
             }
             Watch(p.Rec, t);
             if (was && p.Rec.Active.Count == 0) Done(p.Rec, t);
@@ -1578,7 +1679,7 @@ class App : Form {
         if (!down && !seq.Waiting) timer.Stop();
     }
     void Act(string g, string id, Zone z, Point cursor) {
-        if (z == null) return;
+        if (z == null || popup != null) return;
         GKind kind = GestureDef.KindOf(id);
         if (kind == GKind.Double) gate.Arm(Now); // single taps arm it at their lift, in Done
         else if (kind == GKind.Hold) { if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); }
@@ -1586,6 +1687,7 @@ class App : Form {
             if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); else if (id[0] == '2') wheelUntil = Now + 700;
         }
         Deed d = z.Act[id];
+        if (d.Type == DeedType.Popup) { OpenPopup(d, cursor); return; }
         if (d.Type != DeedType.Key) { runner.Start(d, Front.Window, cursor); return; }
         // A click that had to wait goes where the tap was made.
         if (kind == GKind.Tap && seq.Late && KeySender.Clicks(d.Value)) SendAt(cursor, d.Value); else KeySender.Send(d.Value);
@@ -1917,7 +2019,7 @@ class App : Form {
         Expect(s, "Stop ends long text", f.Do(Made(DeedType.Text, long1)), "text " + a31 + ";");
         f.Then = delegate { };
         Expect(s, "the next one runs after Stop", f.Do(Deed.Key("a")), "key a@3,4;");
-        Expect(s, "a popup does nothing yet", f.Do(Made(DeedType.Popup, "", Deed.Key("a"))) + " " + f.Do(Deed.Key("a")), "ignored key a@3,4;");
+        Expect(s, "the runner does not run a popup itself",f.Do(Made(DeedType.Popup, "", Deed.Key("a"))) + " " + f.Do(Deed.Key("a")), "ignored key a@3,4;");
 
         // A tap that waited for a second one.
         Config c = Of(Full(0, "1-tap=a", "1-double=b")); c.Profiles[0].Zones[0].Act["1-tap"] = flip.Clone();
@@ -2082,7 +2184,74 @@ class App : Form {
         CheckFiles(s, outPath);
         CheckDeeds(s, outPath);
         CheckRunner(s);
+        CheckPopup(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
+    }
+    static void CheckPopup(StringBuilder s) {
+        // A touch on the pad when a popup opens, or one that starts while it is open.
+        Config k = Of(Full(0, "1-tap", "1-hold", "1-right"));
+        Func<Profile, bool> any = delegate { return true; };
+        Recognizer q = Down(1); string before = q.MaybeSwipe(k, 1, 50, any).ToString(); q.UseUp();
+        Expect(s, "a used up touch gives no hold and holds no pointer", before + " " + q.MaybeSwipe(k, 1, 50, any) + " " + q.HoldDue(600), "True False False");
+        q.Update(0, false, 0, 0, 100);
+        Expect(s, "a used up touch gives no gesture at its lift", q.Finish(100, 350, .07f) == null ? "none" : "tap", "none");
+        q.Update(0, true, .4f, .5f, 1000); q.Update(0, false, 0, 0, 1080);
+        Expect(s, "the next touch counts again", q.Finish(1080, 350, .07f) == null ? "none" : "tap", "tap");
+        q = Down(1); q.HoldDue(500); q.UseUp();
+        Expect(s, "the opening hold keeps blocking until the lift", q.Holding(600) + " " + q.Held, "True True");
+        q = Down(1); q.UseUp(); q.Expire(3000); q.Update(0, true, .4f, .5f, 3000);
+        Expect(s, "a resting finger stays used up after a silence", q.Used + " " + q.HoldDue(3600), "True False");
+
+        // Held clicks go out before the popup opens.
+        Deed menu = Made(DeedType.Popup, "", Deed.Key("a"));
+        Config c = Of(Full(0, "1-tap=a", "1-double=b")); c.Profiles[0].Zones[0].Act["1-tap"] = menu; IntPtr w = IntPtr.Zero;
+        Func<Sequencer> tapped = delegate {
+            Sequencer n = Seq(c); n.Run = delegate(string g, string id, Zone z, Point p) { log.Append(z == null ? g + " -;" : "popup;"); };
+            Touched(n, "1-tap", .7f, 0); n.Start(200, w); n.Keep(new ClickGate().Keep(0x201, Point.Empty), true); return n;
+        };
+        Sequencer seq = tapped(); Recognizer two = new Recognizer(); two.Update(0, true, .7f, .5f, 200); two.Update(1, true, .76f, .5f, 200); seq.Watch(two, 210, w);
+        Expect(s, "click held during a touch goes before the popup", log.ToString(), "click LButton;popup;");
+        seq = tapped(); seq.Result(new string[] { "1-left" }, .7f, .5f, Point.Empty, 280, w);
+        Expect(s, "and when the touch ends as something else", log.ToString(), "click LButton;popup;1-left -;");
+
+        // A pick runs with the window that was in front at opening.
+        Fake f = new Fake(); IntPtr under = new IntPtr(7); Deed chosen = null;
+        Deed choices = Made(DeedType.Popup, "", Made(DeedType.Text, "hi"), Deed.Key("LButton"));
+        Action<Deed> pick = delegate(Deed d) {
+            chosen = d; f.Log.Length = 0; ThreadStart job = null;
+            Picked(d, under, new Point(3, 4), delegate(Point p) { f.Log.Append("move " + p.X + "," + p.Y + ";"); }, delegate(Deed e, IntPtr win, Point p) { job = f.R.Accept(e, win, p); });
+            if (job != null) job();
+        };
+        f.Front = under; using (ActionPopup m = new ActionPopup(choices, under, pick)) m.Choose(0);
+        Expect(s, "a pick runs its choice", (chosen == choices.Kids[0]) + " " + f.Log, "True text hi;");
+        using (ActionPopup m = new ActionPopup(choices, under, pick)) m.Choose(1);
+        Expect(s, "a picked click moves the pointer back first", f.Log.ToString(), "move 3,4;key LButton@3,4;");
+        f.Front = new IntPtr(8); using (ActionPopup m = new ActionPopup(choices, under, pick)) m.Choose(0);
+        Expect(s, "a pick is for the window in front at opening", f.Log.ToString(), "");
+        ThreadStart running = f.R.Accept(Deed.Key("a"), f.Front, Point.Empty); string busy = f.R.Busy.ToString(); running();
+        Expect(s, "the runner says when it is busy", busy + " " + f.R.Busy, "True False");
+
+        // Placement, never shown.
+        Rectangle area = new Rectangle(-6000, -6000, 500, 300);
+        Expect(s, "a popup opens beside the point", ActionPopup.Beside(new Point(-5900, -5900), new Size(100, 50), area).ToString(), new Point(-5892, -5892).ToString());
+        Expect(s, "and is pushed back at the edges", ActionPopup.Beside(new Point(-5501, -5701), new Size(100, 50), area) + " " + ActionPopup.Beside(new Point(-7000, -7000), new Size(100, 50), area),
+            new Point(-5600, -5750) + " " + new Point(-6000, -6000));
+        Deed many = Made(DeedType.Popup, "");
+        for (int i = 0; i < Deed.MaxChoices; i++) {
+            Deed d = Made(DeedType.Text, Filled("Long typed text ")); if (i % 2 == 0) d.Name = Filled(i % 4 == 0 ? "W" : "Long choice name "); many.Kids.Add(d);
+        }
+        using (ActionPopup m = new ActionPopup(many, under, pick)) {
+            m.Fit(new Point(-5510, -5710), area);
+            Expect(s, "12 long choices stay on the screen", area.Contains(m.Bounds) ? "yes" : m.Bounds.ToString(), "yes");
+            Expect(s, "12 long choices are not cut off", string.Join("; ", Clipped.Find(m).ToArray()), "");
+            Control rows = m.Controls[0].Controls[0];
+            Expect(s, "a list too tall scrolls", rows.Controls.Count + " " + (rows.Height > m.Controls[0].Height) + " " + ((ScrollableControl)m.Controls[0]).VerticalScroll.Visible, "12 True True");
+        }
+        using (ActionPopup m = new ActionPopup(Made(DeedType.Popup, "", Deed.Key("a"), Made(DeedType.Text, "hi")), under, pick)) {
+            m.Fit(new Point(-5900, -5900), area);
+            Expect(s, "unnamed choices show their label", m.Controls[0].Controls[0].Controls[0].Text + " / " + m.Controls[0].Controls[0].Controls[1].Text, "a / Type: hi");
+            Expect(s, "a short popup needs no scrolling", ((ScrollableControl)m.Controls[0]).VerticalScroll.Visible + " " + Faults(m), "False ");
+        }
     }
     static void CheckList(StringBuilder s) {
         Zone z = new Zone(); z.L = .3f; z.R = .7f; z.T = .3f; z.B = 1;
