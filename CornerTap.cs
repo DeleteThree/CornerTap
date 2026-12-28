@@ -670,7 +670,16 @@ class PadView : Control {
 
 class KeyBox : TextBox {
     public string Keys0 = ""; public event EventHandler Captured;
-    public KeyBox() { ReadOnly = true; BackColor = Color.White; TextAlign = HorizontalAlignment.Center; }
+    public KeyBox() { ReadOnly = true; BackColor = Color.White; TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
+    // Grows to show all of a long key text.
+    void Fit() {
+        int w = ClientSize.Width - 6; if (w < 1) return; // the box keeps a margin inside
+        int h = TextRenderer.MeasureText(Text.Length == 0 ? "A" : Text, Font, new Size(w, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix).Height + Height - ClientSize.Height + 3;
+        if (Height != h) Height = h;
+    }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Fit(); }
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); Fit(); }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Fit(); }
     protected override bool ProcessCmdKey(ref Message m, Keys data) {
         string s = KeySender.FromPress(data);
         if (s != null) { Keys0 = s; Text = KeySender.Show(s); if (Captured != null) Captured(this, EventArgs.Empty); }
@@ -680,7 +689,8 @@ class KeyBox : TextBox {
 
 class ActionDialog : Form {
     public string Result = "", Id; KeyBox box = new KeyBox(); ComboBox list = new ComboBox(), count = new ComboBox(), kind = new ComboBox();
-    Label note = new Label(); Zone zone; string old; List<GestureDef> offered; bool busy;
+    WrapLabel note; Zone zone; string old; List<GestureDef> offered; bool busy, ready;
+    Panel body = new Panel(); TableLayoutPanel middle, bar; // the middle scrolls, the bar stays
 
     // The lines under the common actions. old is the id being edited, or null when adding.
     public static string Notes(Zone z, string old, string id, int maxContacts) {
@@ -699,20 +709,25 @@ class ActionDialog : Form {
         if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name); }); start = "1-" + (free == null ? "tap" : free.Name); }
         string current = id == null ? "" : z.Act[id];
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = id == null ? "Add gesture" : "Edit gesture"; ClientSize = new Size(360, 312); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
-        Label c = new Label(); c.Text = "Fingers"; c.SetBounds(16, 17, 60, 20);
-        count.SetBounds(80, 14, 264, 26); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
-        Label d = new Label(); d.Text = "Gesture"; d.SetBounds(16, 51, 60, 20);
-        kind.SetBounds(80, 48, 264, 26); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
-        Label a = new Label(); a.Text = "Click the box, then press the key or shortcut:"; a.SetBounds(16, 86, 330, 20);
-        box.SetBounds(16, 108, 328, 26);
-        Label b = new Label(); b.Text = "Or choose a common action:"; b.SetBounds(16, 144, 330, 20);
-        list.SetBounds(16, 166, 328, 26); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
+        Text = id == null ? "Add gesture" : "Edit gesture"; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        SettingsForm.Wide(count, "fingers"); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
+        SettingsForm.Wide(kind, "gesture"); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
+        SettingsForm.Wide(box, "key");
+        SettingsForm.Wide(list, "presets"); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) list.Items.Add(KeySender.Presets[i, 0]);
-        note.SetBounds(16, 200, 328, 62); note.UseMnemonic = false;
+        TableLayoutPanel top = SettingsForm.Grid("toprow", 0, 40, 0, 60); // gesture names are the longer ones
+        SettingsForm.Line(top, 0, SettingsForm.Caption("fingerscaption", "Fingers"), count, SettingsForm.Caption("gesturecaption", "Gesture"), kind);
+        note = SettingsForm.Wrap("note", ""); note.Margin = new Padding(3, 6, 3, 6);
+        middle = SettingsForm.Grid("middle", 100); middle.Dock = DockStyle.Top; middle.Padding = new Padding(10, 8, 10, 4);
+        Control[] parts = { top, note, SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut:"), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
+        for (int i = 0; i < parts.Length; i++) SettingsForm.Across(middle, i, parts[i]);
+        body.Name = "body"; body.Dock = DockStyle.Fill; body.AutoScroll = true; body.Controls.Add(middle);
         Button ok = new Button(), no = new Button();
-        ok.Text = "OK"; ok.SetBounds(172, 268, 82, 32); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
-        no.Text = "Cancel"; no.SetBounds(262, 268, 82, 32); no.DialogResult = DialogResult.Cancel;
+        SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
+        SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
+        ok.Padding = no.Padding = new Padding(22, 4, 22, 4);
+        bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8);
+        bar.Controls.Add(ok, 1, 0); bar.Controls.Add(no, 2, 0);
         box.Keys0 = current; box.Text = KeySender.Show(current);
         for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
         list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); };
@@ -720,8 +735,21 @@ class ActionDialog : Form {
         count.SelectedIndex = start[0] - '1'; Offer(start.Substring(2));
         count.SelectedIndexChanged += delegate { Offer(Id.Substring(2)); };
         kind.SelectedIndexChanged += delegate { if (!busy) Pick(); };
-        Controls.AddRange(new Control[] { count, kind, box, list, ok, no, c, d, a, b, note }); ActiveControl = box;
+        Controls.Add(body); Controls.Add(bar); ActiveControl = box; // the bar is docked first, so it stays in view
         ResumeLayout(false); PerformLayout();
+
+        // Sizes from here on are in real pixels.
+        float scale; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96;
+        Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
+        MaximumSize = area;
+        MinimumSize = SettingsForm.Within(new Size((int)(420 * scale), (int)(380 * scale)), area);
+        Size = SettingsForm.Within(new Size((int)(480 * scale), MinimumSize.Height), area);
+        PerformLayout(); ready = true; Grow();
+    }
+    // Taller, up to the working area, when the content needs it. Never shorter: that is the user's choice.
+    void Grow() {
+        int need = middle.Height + bar.Height + Height - ClientSize.Height;
+        if (need > Height) Height = Math.Min(need, MaximumSize.Height);
     }
     void Offer(string name) {
         busy = true; offered = zone.Offers(count.SelectedIndex + 1, old); kind.Items.Clear();
@@ -729,7 +757,7 @@ class ActionDialog : Form {
         kind.SelectedIndex = Math.Max(0, offered.FindIndex(delegate(GestureDef g) { return g.Name == name; }));
         busy = false; Pick();
     }
-    void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); }
+    void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); if (ready) Grow(); }
 }
 
 // Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
@@ -855,8 +883,10 @@ static class Clipped {
         } else if (list != null && list.DropDownStyle == ComboBoxStyle.DropDownList) {
             foreach (object item in list.Items) need.Width = Math.Max(need.Width, TextRenderer.MeasureText(list.GetItemText(item), c.Font).Width);
             if (need.Width > 0) need.Width += SystemInformation.VerticalScrollBarWidth; // the arrow button
-        } else if (box != null && box.ReadOnly && !box.Multiline) {
-            has = box.ClientSize; need.Width = TextRenderer.MeasureText(box.Text, box.Font).Width;
+        } else if (box != null && box.ReadOnly) {
+            has = box.ClientSize;
+            if (!box.Multiline) need.Width = TextRenderer.MeasureText(box.Text, box.Font).Width;
+            else need.Height = TextRenderer.MeasureText(box.Text, box.Font, new Size(Math.Max(1, has.Width), int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix).Height;
         }
         return need.Width > has.Width || need.Height > has.Height ? "needs " + need.Width + "x" + need.Height + ", has " + has.Width + "x" + has.Height : null;
     }
@@ -876,7 +906,7 @@ class SettingsForm : Form {
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
 
     // A table that sizes to what is in it. A column is as wide as its content (0) or a share of the rest (percent).
-    static TableLayoutPanel Grid(string name, params int[] cols) {
+    internal static TableLayoutPanel Grid(string name, params int[] cols) {
         TableLayoutPanel t = new TableLayoutPanel(); t.Name = name; t.AutoSize = true; t.AutoSizeMode = AutoSizeMode.GrowAndShrink; t.Margin = Padding.Empty; t.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         t.ColumnCount = cols.Length; foreach (int w in cols) t.ColumnStyles.Add(w == 0 ? new ColumnStyle(SizeType.AutoSize) : new ColumnStyle(SizeType.Percent, w));
         return t;
@@ -887,12 +917,12 @@ class SettingsForm : Form {
         for (int i = 0; i < rowCount; i++) t.RowStyles.Add(i == spare ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
         return t;
     }
-    static void Line(TableLayoutPanel t, int row, params Control[] c) { for (int i = 0; i < c.Length; i++) t.Controls.Add(c[i], i, row); }
-    static void Across(TableLayoutPanel t, int row, Control c) { t.Controls.Add(c, 0, row); t.SetColumnSpan(c, t.ColumnCount); }
-    static Label Caption(string id, string text) { Label l = new Label(); l.Name = id; l.UseMnemonic = false; l.Text = text; l.AutoSize = true; l.Anchor = AnchorStyles.Left; return l; }
-    static WrapLabel Wrap(string id, string text) { WrapLabel l = new WrapLabel(); l.Name = id; l.Text = text; l.Anchor = AnchorStyles.Left | AnchorStyles.Right; return l; }
-    static void Wide(Control c, string id) { c.Name = id; c.Anchor = AnchorStyles.Left | AnchorStyles.Right; }
-    static Button Btn(Button b, string id, string text) {
+    internal static void Line(TableLayoutPanel t, int row, params Control[] c) { for (int i = 0; i < c.Length; i++) t.Controls.Add(c[i], i, row); }
+    internal static void Across(TableLayoutPanel t, int row, Control c) { t.Controls.Add(c, 0, row); t.SetColumnSpan(c, t.ColumnCount); }
+    internal static Label Caption(string id, string text) { Label l = new Label(); l.Name = id; l.UseMnemonic = false; l.Text = text; l.AutoSize = true; l.Anchor = AnchorStyles.Left; return l; }
+    internal static WrapLabel Wrap(string id, string text) { WrapLabel l = new WrapLabel(); l.Name = id; l.Text = text; l.Anchor = AnchorStyles.Left | AnchorStyles.Right; return l; }
+    internal static void Wide(Control c, string id) { c.Name = id; c.Anchor = AnchorStyles.Left | AnchorStyles.Right; }
+    internal static Button Btn(Button b, string id, string text) {
         b.Name = id; b.Text = text; b.AutoSize = true; b.AutoSizeMode = AutoSizeMode.GrowAndShrink; b.Padding = new Padding(6, 1, 6, 1); b.Anchor = AnchorStyles.Left; b.UseVisualStyleBackColor = true; return b;
     }
     // A dropdown cuts a long name: the tooltip has it whole, and the open list is as wide as it needs.
@@ -1016,7 +1046,7 @@ class SettingsForm : Form {
         ready = true; Rows(); Warn(); FitPad();
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
-    static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
+    internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
     // The pad keeps its shape and takes what room there is, in the middle.
     void FitPad() {
         Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
@@ -1664,10 +1694,11 @@ class App : Form {
             Child<CheckBox>(p, "check", Long, 0, 30, 60, 20);
             Child<Label>(p, "label", Long, 0, 60, 60, 18);
             Child<LinkLabel>(p, "link", Long, 0, 90, 60, 18);
-            KeyBox key = Child<KeyBox>(p, "key", Long, 0, 120, 60, 24);
+            Child<TextBox>(p, "key", Long, 0, 120, 60, 24).ReadOnly = true;
+            TextBox tall = Child<TextBox>(p, "lines", Long, 80, 120, 60, 24); tall.ReadOnly = tall.Multiline = true;
             ComboBox list = Child<ComboBox>(p, "list", "", 0, 150, 60, 24); list.DropDownStyle = ComboBoxStyle.DropDownList; list.Items.Add(Long);
             Child<WrapLabel>(p, "squashed", Long, 0, 180, 60, 18);
-            Expect(s, "cut text is found", Faults(p), "narrow: cut text; check: cut text; label: cut text; link: cut text; key: cut text; list: cut text; squashed: cut text");
+            Expect(s, "cut text is found", Faults(p), "narrow: cut text; check: cut text; label: cut text; link: cut text; key: cut text; lines: cut text; list: cut text; squashed: cut text");
             foreach (Control c in p.Controls) c.Visible = false;
             Expect(s, "hidden controls are skipped", Faults(p), "");
         }
@@ -1723,6 +1754,20 @@ class App : Form {
         }
         using (SettingsForm f = new SettingsForm(Config.Load(""), "", null, delegate { })) // no file: the starter settings
             Expect(s, "settings window has no layout faults", string.Join("; ", Clipped.Find(f).ToArray()), "");
+        using (Panel p = Host(400, 300)) {
+            KeyBox key = Child<KeyBox>(p, "key", Long, 0, 0, 60, 24);
+            Expect(s, "a key box grows to show a long text", key.Height > 2 * key.Font.Height ? Faults(p) : key.Size.ToString(), "");
+        }
+        Zone z = new Zone(); z.R = z.B = 1;
+        foreach (string id in new string[] { "4-tap", "1-edgebottom", "1-edgeleft" }) z.Act[id] = "Ctrl+Alt+Shift+Win+MediaPreviousTrack";
+        foreach (string id in new string[] { null, "4-tap", "1-edgebottom" })
+            using (ActionDialog d = new ActionDialog(z, id)) {
+                string what = id == null ? "add dialog" : "edit dialog for " + id;
+                if (id == null) ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3; // on to 4-tap, for the "Already set" note
+                Expect(s, what + " has no layout faults", string.Join("; ", Clipped.Find(d).ToArray()), "");
+                d.Size = d.MinimumSize; d.PerformLayout();
+                Expect(s, what + " has none at minimum size", string.Join("; ", Clipped.Find(d).ToArray()), "");
+            }
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
