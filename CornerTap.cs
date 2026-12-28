@@ -424,6 +424,34 @@ static class KeySender {
     public static void Press(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(0, a.Count / 2)); }
     public static void LetGo(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(a.Count / 2, a.Count / 2)); }
     static void Put(List<INPUT> a) { SendInput((uint)a.Count, a.ToArray(), Marshal.SizeOf(typeof(INPUT))); }
+    public const int ChunkSize = 32;
+    // Long text in pieces that can each be sent as one unit, never splitting an emoji.
+    public static List<string> Chunks(string text) {
+        List<string> r = new List<string>(); text = text.Replace("\r", "");
+        for (int i = 0, n; i < text.Length; i += n) {
+            n = Math.Min(ChunkSize, text.Length - i);
+            if (i + n < text.Length && char.IsHighSurrogate(text[i + n - 1])) n--;
+            r.Add(text.Substring(i, n));
+        }
+        return r;
+    }
+    // Characters go as Unicode, whatever the layout. A new line is Shift+Enter, which doesn't send in most chat apps.
+    static List<INPUT> BuildText(string chunk) {
+        List<INPUT> a = new List<INPUT>();
+        foreach (char c in chunk) {
+            if (c == '\n') { a.Add(Make(0x10, false)); a.Add(Make(13, false)); a.Add(Make(13, true)); a.Add(Make(0x10, true)); }
+            else for (int up = 0; up < 2; up++) { INPUT i = new INPUT(); i.type = 1; i.u.ki.scan = c; i.u.ki.flags = 4u | (up == 1 ? 2u : 0u); a.Add(i); } // 4: KEYEVENTF_UNICODE
+        }
+        for (int n = 0; n < a.Count; n++) { INPUT i = a[n]; i.u.ki.extra = Tag; a[n] = i; }
+        return a;
+    }
+    // For the self-check: u = character, k = key code, ^ = release, ? = not marked as ours.
+    public static string DescribeText(string chunk) {
+        List<string> r = new List<string>();
+        foreach (INPUT i in BuildText(chunk)) r.Add(((i.u.ki.flags & 4) != 0 && i.u.ki.vk == 0 ? "u" + i.u.ki.scan : "k" + i.u.ki.vk) + ((i.u.ki.flags & 2) != 0 ? "^" : "") + (i.u.ki.extra == Tag ? "" : "?"));
+        return string.Join(" ", r.ToArray());
+    }
+    public static void Type(string chunk) { Put(BuildText(chunk)); }
     // Turns a key press into the text stored in the settings, or null for a modifier on its own.
     public static string FromPress(Keys data) {
         Keys k = data & Keys.KeyCode; bool ctrl = (data & Keys.Control) != 0, alt = (data & Keys.Alt) != 0, shift = (data & Keys.Shift) != 0;
@@ -470,6 +498,66 @@ static class Front {
         StringBuilder s = new StringBuilder(512); GetWindowText(h, s, 512);
         return p.Matches(s.ToString(), lastName);
     }
+}
+
+// Runs everything but a gesture's plain key, one action at a time on its own thread. It stops if the
+// front window changes. No Windows calls of its own, so it can be self-tested.
+class Runner {
+    public const int BetweenMs = 30; const int SliceMs = 50; // a long pause is slept in slices, so Stop is quick
+    public Func<IntPtr> Window; public Action<string, Point> Keys; public Action<string> Chunk;
+    public Func<string, string, bool> Open; public Action<int> Sleep; // Open gets target and arguments; false if it failed
+    Dictionary<Deed, int> sides = new Dictionary<Deed, int>(); // the next side of each toggle, by object
+    volatile bool busy, stop;
+    IntPtr win; Point at; bool adopt; // adopt: something was opened, so the next key or text takes the window then in front
+
+    // False if ignored.
+    public bool Start(Deed d, IntPtr window, Point point) {
+        ThreadStart job = Accept(d, window, point); if (job == null) return false;
+        Thread t = new Thread(job); t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
+        return true;
+    }
+    // Takes the action on and returns the work, or null while another one is running.
+    public ThreadStart Accept(Deed d, IntPtr window, Point point) {
+        if (busy) return null;
+        if (d.Type == DeedType.Popup) return null; // popups don't open yet: show the menu from here
+        if (d.Type == DeedType.Toggle) { int side; sides.TryGetValue(d, out side); sides[d] = 1 - side; d = d.Kids[side]; }
+        busy = true; stop = false; win = window; at = point; adopt = false;
+        // An error on this thread would end the program, so it only ends the action.
+        return delegate { try { Do(d); } catch (Exception) { } finally { busy = false; } };
+    }
+    public void Stop() { stop = true; }
+    public void Forget() { sides.Clear(); } // toggles start at First again
+    // False if the rest is to be left out.
+    bool Do(Deed d) {
+        if (d.Type == DeedType.Steps) {
+            for (int i = 0; i < d.Kids.Count; i++) {
+                if (i > 0) Wait(BetweenMs);
+                if (!Do(d.Kids[i])) return false;
+            }
+            return true;
+        }
+        if (stop) return false;
+        if (adopt && (d.Type == DeedType.Key || d.Type == DeedType.Text)) { win = Window(); adopt = false; }
+        if (!adopt && Window() != win) return false;
+        switch (d.Type) {
+            case DeedType.Key: Keys(d.Value, at); return true;
+            case DeedType.Pause: Wait(d.Wait); return !stop;
+            case DeedType.Open:
+                if (!Open(Environment.ExpandEnvironmentVariables(d.Value), Environment.ExpandEnvironmentVariables(d.Args))) return false;
+                adopt = true; return true;
+            case DeedType.Text:
+                List<string> parts = KeySender.Chunks(d.Value);
+                for (int i = 0; i < parts.Count; i++) {
+                    if (i > 0 && (stop || Window() != win)) return false;
+                    Chunk(parts[i]);
+                }
+                if (!d.Enter) return true;
+                if (stop || Window() != win) return false;
+                Keys("Enter", at); return true;
+            default: return false;
+        }
+    }
+    void Wait(int ms) { for (int left = ms; left > 0 && !stop; left -= SliceMs) Sleep(Math.Min(left, SliceMs)); }
 }
 
 // Turns finger positions (0..1) into gestures. No Windows calls, so it can be self-tested.
@@ -1367,6 +1455,7 @@ class App : Form {
     Config cfg; string ini; NotifyIcon tray; ToolStripMenuItem on; HookProc proc; IntPtr hook; SettingsForm ui; Func<Profile, bool> active;
     ClickGate gate = new ClickGate(); long wheelUntil;
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    Runner runner = new Runner();
     public static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
 
     static Icon MakeIcon() {
@@ -1388,14 +1477,16 @@ class App : Form {
         RID r = new RID(); r.page = 0x0D; r.usage = 5; r.flags = 0x100; r.hwnd = Handle;
         if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
         proc = Hook; hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
-        Application.ApplicationExit += delegate { try { seq.Cancel(); } finally { UnhookWindowsHookEx(hook); tray.Visible = false; } };
+        Application.ApplicationExit += delegate { try { runner.Stop(); seq.Cancel(); } finally { UnhookWindowsHookEx(hook); tray.Visible = false; } };
         seq.Cfg = cfg; seq.Ok = active; seq.Run = Act; seq.Send = SendClick;
-        on.CheckedChanged += delegate { if (!on.Checked) seq.Cancel(); };
+        runner.Window = delegate { return Front.Window; }; runner.Chunk = KeySender.Type; runner.Open = OpenTarget; runner.Sleep = Thread.Sleep;
+        runner.Keys = delegate(string keys, Point p) { if (KeySender.Clicks(keys)) SendAt(p, keys); else KeySender.Send(keys); };
+        on.CheckedChanged += delegate { if (!on.Checked) { runner.Stop(); seq.Cancel(); } };
         timer.Interval = 15; timer.Tick += delegate { try { Waits(); } catch (Exception) { } };
     }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
-        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
+        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { runner.Stop(); runner.Forget(); seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
         ui.Show(); ui.Restore(); ui.Activate();
     }
     // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
@@ -1494,13 +1585,25 @@ class App : Form {
         else if (kind >= GKind.Swipe) {
             if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); else if (id[0] == '2') wheelUntil = Now + 700;
         }
-        Deed d = z.Act[id]; if (d.Type != DeedType.Key) return; // the other types don't run yet
+        Deed d = z.Act[id];
+        if (d.Type != DeedType.Key) { runner.Start(d, Front.Window, cursor); return; }
         // A click that had to wait goes where the tap was made.
         if (kind == GKind.Tap && seq.Late && KeySender.Clicks(d.Value)) SendAt(cursor, d.Value); else KeySender.Send(d.Value);
     }
     void SendClick(Click c) {
         if (!gate.Pass(c)) SendAt(c.At, c.Keys);
         else { SetCursorPos(c.At.X, c.At.Y); KeySender.Press(c.Keys); } // still held: drag from where it was pressed
+    }
+    // Opens it as a double click would. Called on the Runner's thread.
+    bool OpenTarget(string target, string args) {
+        try {
+            System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(target, args); i.UseShellExecute = true;
+            using (System.Diagnostics.Process.Start(i)) { }
+            return true;
+        } catch (Exception x) {
+            BeginInvoke((MethodInvoker)delegate { tray.ShowBalloonTip(5000, "CornerTap", "Could not open " + target + ": " + x.Message, ToolTipIcon.Warning); });
+            return false;
+        }
     }
     static void SendAt(Point at, string keys) {
         Point back; GetCursorPos(out back); SetCursorPos(at.X, at.Y); KeySender.Send(keys); SetCursorPos(back.X, back.Y);
@@ -1748,6 +1851,82 @@ class App : Form {
         List<string> r = new List<string>(); foreach (KeyValuePair<string, Deed> a in z.Act) r.Add(a.Key + ": " + KeySender.Describe(a.Value.Value));
         return string.Join(", ", r.ToArray());
     }
+    // A Runner that only writes down what it would do. front is the window; then runs after each thing it does.
+    class Fake {
+        public Runner R = new Runner(); public IntPtr Front = new IntPtr(1); public StringBuilder Log = new StringBuilder();
+        public bool Opens = true; public int Slept; public Action<string> Then = delegate { };
+        public Fake() {
+            R.Window = delegate { return Front; };
+            R.Keys = delegate(string k, Point p) { Note("key " + k + "@" + p.X + "," + p.Y); };
+            R.Chunk = delegate(string t) { Note("text " + t); };
+            R.Open = delegate(string t, string a) { Note("open " + t + (a.Length > 0 ? " [" + a + "]" : "")); return Opens; };
+            R.Sleep = delegate(int ms) { Slept += ms; Then("sleep"); };
+        }
+        void Note(string what) { Log.Append(what + ";"); Then(what); }
+        public string Do(Deed d) {
+            Log.Length = 0; Slept = 0;
+            ThreadStart job = R.Accept(d, Front, new Point(3, 4)); if (job == null) return "ignored";
+            job(); return Log.ToString();
+        }
+    }
+    static void CheckRunner(StringBuilder s) {
+        Expect(s, "accented text", KeySender.DescribeText("\u00e9a"), "u233 u233^ u97 u97^");
+        Expect(s, "emoji as two units", KeySender.DescribeText("\uD83D\uDE00"), "u55357 u55357^ u56832 u56832^");
+        Expect(s, "new line is Shift+Enter", KeySender.DescribeText("a\nb"), "u97 u97^ k16 k13 k13^ k16^ u98 u98^");
+        string a31 = new string('a', 31), long1 = a31 + "\uD83D\uDE00" + new string('b', 40);
+        List<string> parts = KeySender.Chunks(long1);
+        Expect(s, "chunks keep an emoji whole", string.Join(",", parts.ConvertAll<string>(delegate(string p) { return p.Length.ToString(); }).ToArray()) + " " + (string.Join("", parts.ToArray()) == long1), "31,32,10 True");
+
+        Fake f = new Fake();
+        Deed hi = Made(DeedType.Text, "Hi\r\nyou"); hi.Enter = true;
+        Expect(s, "text then the final Enter", f.Do(hi), "text Hi\nyou;key Enter@3,4;");
+        Deed steps = Made(DeedType.Steps, "", Deed.Key("a"), Waits(120), Made(DeedType.Text, "t"), Deed.Key("LButton"));
+        Expect(s, "steps run in order", f.Do(steps) + " " + f.Slept, "key a@3,4;text t;key LButton@3,4; 210");
+        f.Then = delegate(string w) { if (w == "key a@3,4") f.Front = new IntPtr(2); };
+        Expect(s, "a window switch stops the rest", f.Do(steps), "key a@3,4;");
+        f.Front = new IntPtr(1); f.Then = delegate(string w) { f.Front = new IntPtr(2); };
+        Expect(s, "a window switch stops long text", f.Do(Made(DeedType.Text, long1)), "text " + a31 + ";");
+        Deed entered = Made(DeedType.Text, "t"); entered.Enter = true; f.Front = new IntPtr(1);
+        Expect(s, "a window switch stops the final Enter", f.Do(entered), "text t;");
+
+        Deed open = Made(DeedType.Open, "%SystemRoot%\\x.exe"); open.Args = "%SystemRoot%";
+        string root = Environment.GetEnvironmentVariable("SystemRoot");
+        Deed launch = Made(DeedType.Steps, "", open, Waits(100), Deed.Key("a"), Deed.Key("b"));
+        f.Front = new IntPtr(1); f.Then = delegate(string w) { if (w.StartsWith("open")) f.Front = new IntPtr(5); };
+        Expect(s, "after Open the new window is used", f.Do(launch), "open " + root + "\\x.exe [" + root + "];key a@3,4;key b@3,4;");
+        f.Front = new IntPtr(1); f.Then = delegate(string w) { if (w == "key a@3,4") f.Front = new IntPtr(6); };
+        Expect(s, "and checked from then on", f.Do(launch), "open " + root + "\\x.exe [" + root + "];key a@3,4;");
+        f.Then = delegate { }; f.Opens = false;
+        Expect(s, "a failed Open stops", f.Do(launch), "open " + root + "\\x.exe [" + root + "];");
+        f.Opens = true;
+
+        ThreadStart first = f.R.Accept(Deed.Key("a"), f.Front, Point.Empty);
+        Deed flip = Made(DeedType.Toggle, "", Deed.Key("x"), Deed.Key("y"));
+        Expect(s, "a second start while busy does nothing", f.Do(Deed.Key("b")) + " " + f.Do(flip), "ignored ignored");
+        first();
+        Expect(s, "toggle alternates, ignored starts don't count", f.Do(flip) + f.Do(flip) + f.Do(flip), "key x@3,4;key y@3,4;key x@3,4;");
+        Deed flip2 = Made(DeedType.Toggle, "", Deed.Key("x"), Made(DeedType.Steps, "", Deed.Key("y"), Deed.Key("z")));
+        Expect(s, "two toggles stay separate", f.Do(flip2) + f.Do(flip) + f.Do(flip2), "key x@3,4;key y@3,4;key y@3,4;key z@3,4;");
+        Expect(s, "a cloned toggle starts at First", f.Do(flip.Clone()), "key x@3,4;");
+        f.Do(flip); f.R.Forget();
+        Expect(s, "after saving a toggle starts at First", f.Do(flip), "key x@3,4;");
+
+        f.Then = delegate(string w) { if (w == "sleep") f.R.Stop(); };
+        Expect(s, "Stop ends a pause and the rest", f.Do(Made(DeedType.Steps, "", Waits(60000), Deed.Key("a"))) + f.Slept, "50");
+        f.Then = delegate(string w) { f.R.Stop(); };
+        Expect(s, "Stop ends long text", f.Do(Made(DeedType.Text, long1)), "text " + a31 + ";");
+        f.Then = delegate { };
+        Expect(s, "the next one runs after Stop", f.Do(Deed.Key("a")), "key a@3,4;");
+        Expect(s, "a popup does nothing yet", f.Do(Made(DeedType.Popup, "", Deed.Key("a"))) + " " + f.Do(Deed.Key("a")), "ignored key a@3,4;");
+
+        // A tap that waited for a second one.
+        Config c = Of(Full(0, "1-tap=a", "1-double=b")); c.Profiles[0].Zones[0].Act["1-tap"] = flip.Clone();
+        Sequencer q = Seq(c); q.Run = delegate(string g, string id, Zone z, Point p) { log.Append(f.Do(z.Act[id])); };
+        Touched(q, "1-tap", .7f, 0); q.Tick(200, IntPtr.Zero); string before = log.ToString(); q.Tick(381, IntPtr.Zero); q.Tick(2000, IntPtr.Zero);
+        Expect(s, "a delayed tap runs a toggle once", before + "|" + log, "|key x@3,4;");
+        Touched(q, "1-tap", .7f, 3000); q.Tick(4000, IntPtr.Zero);
+        Expect(s, "and it has changed sides", log.ToString(), "key x@3,4;key y@3,4;");
+    }
     static void CheckDeeds(StringBuilder s, string outPath) {
         string tmp = outPath + ".deeds.ini", v4 = Path.ChangeExtension(tmp, ".v4.ini"); File.Delete(v4);
         const string head = "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n";
@@ -1902,6 +2081,7 @@ class App : Form {
         CheckClipped(s);
         CheckFiles(s, outPath);
         CheckDeeds(s, outPath);
+        CheckRunner(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     static void CheckList(StringBuilder s) {
