@@ -778,6 +778,62 @@ static class Conflicts {
     }
 }
 
+// A label that wraps to its width and asks for the height that needs. A word wider than the line (a path) breaks anywhere.
+class WrapLabel : Label {
+    const TextFormatFlags Flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
+    public WrapLabel() { UseMnemonic = false; AutoSize = true; SetStyle(ControlStyles.ResizeRedraw, true); }
+    public override Size GetPreferredSize(Size proposed) {
+        int w = proposed.Width, max = MaximumSize.Width; if (w <= 1) w = max > 0 ? max : Width; // 0 or 1: not told
+        if (max > 0 && w > max) w = max;
+        Size t = TextRenderer.MeasureText(Text, Font, new Size(w > Padding.Horizontal ? w - Padding.Horizontal : int.MaxValue, int.MaxValue), Flags);
+        bool fills = Dock == DockStyle.Top || Dock == DockStyle.Bottom || (Anchor & (AnchorStyles.Left | AnchorStyles.Right)) == (AnchorStyles.Left | AnchorStyles.Right);
+        return new Size(fills && w > 1 ? w : t.Width + Padding.Horizontal, t.Height + Padding.Vertical);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Rectangle r = new Rectangle(Padding.Left, Padding.Top, Width - Padding.Horizontal, Height - Padding.Vertical);
+        TextRenderer.DrawText(e.Graphics, Text, Font, r, Enabled ? ForeColor : SystemColors.GrayText, Flags);
+    }
+}
+
+// Layout faults under a control, one line each: cut-off text, sticking out of the parent, siblings overlapping.
+static class Clipped {
+    // The control's own flag: Visible is false for everything on a form that was never shown.
+    static readonly System.Reflection.MethodInfo State = typeof(Control).GetMethod("GetState", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+    static bool Shown(Control c) { return (bool)State.Invoke(c, new object[] { 2 }); } // 2 = STATE_VISIBLE
+    public static List<string> Find(Control root) { List<string> r = new List<string>(); Walk(root, r); return r; }
+    static void Walk(Control p, List<string> r) {
+        ScrollableControl sc = p as ScrollableControl; bool scrolls = sc != null && sc.AutoScroll;
+        List<Control> seen = new List<Control>();
+        foreach (Control c in p.Controls) {
+            if (!Shown(c) || c is ScrollBar) continue;
+            string cut = Cut(c); if (cut != null) r.Add(Who(c) + ": cut text (" + cut + ")");
+            if (!scrolls && !new Rectangle(Point.Empty, p.ClientSize).Contains(c.Bounds)) r.Add(Who(c) + ": outside parent (" + c.Bounds + " in " + p.ClientSize + ")");
+            foreach (Control o in seen) if (o.Bounds.IntersectsWith(c.Bounds)) r.Add(Who(c) + ": overlaps " + Who(o));
+            seen.Add(c);
+            if (!(c is UpDownBase || c is DataGridView || c is ComboBox || c is TextBoxBase)) Walk(c, r); // their children are their own business
+        }
+    }
+    static string Who(Control c) { return c.Name.Length > 0 ? c.Name : c.GetType().Name + " \"" + c.Text + "\""; }
+    // "needs WxH, has WxH" when the text does not fit, else null.
+    static string Cut(Control c) {
+        Label l = c as Label; ButtonBase b = c as ButtonBase; ComboBox list = c as ComboBox; TextBox box = c as TextBox;
+        bool dots = (l != null && l.AutoEllipsis) || (b != null && b.AutoEllipsis) || list != null;
+        if (dots && c.Tag as string == "ellipsis") return null;
+        Size need = Size.Empty, has = c.Size;
+        if (l != null || c is CheckBox) { if (c.Text.Length > 0) need = c.GetPreferredSize(new Size(Math.Max(2, c.Width), 0)); }
+        else if (c is Button) { // the text and the button's own border; its preferred size is roomier than it needs
+            has = new Size(c.Width - 8, c.Height - 6);
+            if (c.Text.Length > 0) need = TextRenderer.MeasureText(c.Text, c.Font, new Size(Math.Max(1, has.Width), int.MaxValue), TextFormatFlags.WordBreak);
+        } else if (list != null && list.DropDownStyle == ComboBoxStyle.DropDownList) {
+            foreach (object item in list.Items) need.Width = Math.Max(need.Width, TextRenderer.MeasureText(list.GetItemText(item), c.Font).Width);
+            if (need.Width > 0) need.Width += SystemInformation.VerticalScrollBarWidth; // the arrow button
+        } else if (box != null && box.ReadOnly && !box.Multiline) {
+            has = box.ClientSize; need.Width = TextRenderer.MeasureText(box.Text, box.Font).Width;
+        }
+        return need.Width > has.Width || need.Height > has.Height ? "needs " + need.Width + "x" + need.Height + ", has " + has.Width + "x" + has.Height : null;
+    }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const int GestureWidth = 146; // the list column, at 96 DPI
@@ -786,7 +842,8 @@ class SettingsForm : Form {
         List<string> r = new List<string>();
         using (Label l = new Label()) {
             l.UseCompatibleTextRendering = false; l.Font = UiFont;
-            foreach (GestureDef g in GestureDef.All) { l.Text = g.Label; if (l.PreferredWidth > GestureWidth) r.Add(g.Label + " " + l.PreferredWidth); }
+            float max; using (Graphics dc = Graphics.FromHwnd(IntPtr.Zero)) max = GestureWidth * dc.DpiX / 96;
+            foreach (GestureDef g in GestureDef.All) { l.Text = g.Label; if (l.PreferredWidth > max) r.Add(g.Label + " " + l.PreferredWidth); }
         }
         return string.Join(", ", r.ToArray());
     }
@@ -1474,6 +1531,7 @@ class App : Form {
         CheckWatch(s);
         CheckDrag(s);
         CheckList(s);
+        CheckClipped(s);
         CheckFiles(s, outPath);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
@@ -1492,6 +1550,64 @@ class App : Form {
         Expect(s, "no finger note when unknown or enough", ActionDialog.Notes(z, null, "4-tap", 0) + ActionDialog.Notes(z, null, "4-tap", 5), "");
         Expect(s, "gesture names fit the list", SettingsForm.TooWide(), "");
     }
+    // The faults found, without their sizes.
+    static string Faults(Control host) { return string.Join("; ", Clipped.Find(host).ConvertAll(delegate(string x) { int i = x.IndexOf(" ("); return i < 0 ? x : x.Substring(0, i); }).ToArray()); }
+    static T Child<T>(Control host, string name, string text, int x, int y, int w, int h) where T : Control, new() {
+        T c = new T(); c.Name = name; c.Text = text; c.AutoSize = false; c.SetBounds(x, y, w, h); host.Controls.Add(c); return c;
+    }
+    static Panel Host(int w, int h) { Panel p = new Panel(); p.Font = SettingsForm.UiFont; p.Size = new Size(w, h); return p; }
+    static void CheckClipped(StringBuilder s) {
+        const string Long = "A caption much too long for this";
+        using (Panel p = Host(400, 300)) {
+            Child<Button>(p, "narrow", Long, 0, 0, 60, 24);
+            Child<CheckBox>(p, "check", Long, 0, 30, 60, 20);
+            Child<Label>(p, "label", Long, 0, 60, 60, 18);
+            Child<LinkLabel>(p, "link", Long, 0, 90, 60, 18);
+            KeyBox key = Child<KeyBox>(p, "key", Long, 0, 120, 60, 24);
+            ComboBox list = Child<ComboBox>(p, "list", "", 0, 150, 60, 24); list.DropDownStyle = ComboBoxStyle.DropDownList; list.Items.Add(Long);
+            Child<WrapLabel>(p, "squashed", Long, 0, 180, 60, 18);
+            Expect(s, "cut text is found", Faults(p), "narrow: cut text; check: cut text; label: cut text; link: cut text; key: cut text; list: cut text; squashed: cut text");
+            foreach (Control c in p.Controls) c.Visible = false;
+            Expect(s, "hidden controls are skipped", Faults(p), "");
+        }
+        using (Panel p = Host(400, 300)) {
+            Panel inner = Child<Panel>(p, "inner", "", 0, 0, 100, 100); Child<Button>(inner, "out", "OK", 60, 0, 80, 28);
+            Expect(s, "outside the parent is found", Faults(p), "out: outside parent");
+            inner.AutoScroll = true; Expect(s, "a scrolling parent may overflow", Faults(p), "");
+            inner.AutoScroll = false; inner.Visible = false; Expect(s, "inside a hidden parent is skipped", Faults(p), "");
+        }
+        using (Panel p = Host(400, 300)) {
+            Child<Button>(p, "first", "OK", 0, 0, 80, 28); Button second = Child<Button>(p, "second", "OK", 40, 10, 80, 28);
+            Expect(s, "overlap is found", Faults(p), "second: overlaps first");
+            second.Left = 80; Expect(s, "touching is not overlapping", Faults(p), "");
+        }
+        using (Panel p = Host(400, 300)) {
+            Child<Label>(p, "label", "Fingers", 0, 0, 0, 0).AutoSize = true;
+            Child<LinkLabel>(p, "link", "Show the window", 0, 30, 0, 0).AutoSize = true;
+            Child<CheckBox>(p, "check", "Start with Windows", 0, 60, 0, 0).AutoSize = true;
+            Child<Button>(p, "ok", "OK", 0, 90, 75, 23);
+            Child<KeyBox>(p, "key", "Ctrl+Right", 0, 120, 200, 24);
+            ComboBox list = Child<ComboBox>(p, "list", "", 0, 150, 200, 24); list.DropDownStyle = ComboBoxStyle.DropDownList; list.Items.Add("Volume up");
+            Child<TextBox>(p, "typed", Long, 0, 180, 60, 24); Child<TrackBar>(p, "bar", "", 0, 210, 200, 45);
+            Expect(s, "a good layout has no faults", Faults(p), "");
+        }
+        using (Panel p = Host(400, 300)) {
+            Label dots = Child<Label>(p, "dots", Long, 0, 0, 60, 18); dots.AutoEllipsis = true;
+            ComboBox list = Child<ComboBox>(p, "list", "", 0, 30, 60, 24); list.DropDownStyle = ComboBoxStyle.DropDownList; list.Items.Add(Long);
+            Button plain = Child<Button>(p, "plain", Long, 0, 60, 60, 24); plain.Tag = "ellipsis";
+            Expect(s, "dots need the tag", Faults(p), "dots: cut text; list: cut text; plain: cut text");
+            dots.Tag = list.Tag = "ellipsis"; Expect(s, "the ellipsis tag exempts", Faults(p), "plain: cut text");
+        }
+        using (Panel p = Host(400, 400)) {
+            TableLayoutPanel t = new TableLayoutPanel(); t.Name = "table"; t.SetBounds(0, 0, 200, 300); t.ColumnCount = 1; t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            WrapLabel path = new WrapLabel(); path.Name = "path"; path.Margin = Padding.Empty; path.Anchor = AnchorStyles.Left | AnchorStyles.Right; path.Text = @"C:\" + new string('a', 197);
+            p.Controls.Add(t); t.Controls.Add(path); t.PerformLayout();
+            Expect(s, "a long path wraps to several lines", path.Width == 200 && path.Height >= 3 * path.Font.Height ? "yes" : path.Size.ToString(), "yes");
+            Expect(s, "a wrapped path fits", Faults(p), "");
+            int tall = path.Height; t.Width = 400; t.PerformLayout();
+            Expect(s, "a wider label gets shorter", path.Height < tall ? "yes" : path.Size.ToString(), "yes");
+        }
+    }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
         using (Bitmap b = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height)); b.Save(path, System.Drawing.Imaging.ImageFormat.Png); }
@@ -1499,8 +1615,12 @@ class App : Form {
     }
     [STAThread] static void Main(string[] a) {
         string dir = AppDomain.CurrentDomain.BaseDirectory, ini = Path.Combine(dir, "CornerTap.ini"), arg = a.Length > 0 ? a[0] : "";
-        if (arg == "--check") { string o = Path.Combine(dir, "check.txt"); try { Check(ini, o); } catch (Exception x) { File.WriteAllText(o, "FAILED " + x); } return; }
-        SetProcessDPIAware(); Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+        SetProcessDPIAware(); Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); // tests measure as the app does
+        if (arg == "--check") {
+            string o = Path.Combine(dir, "check.txt");
+            try { Check(ini, o); if (fails > 0) Environment.ExitCode = 1; } catch (Exception x) { File.WriteAllText(o, "FAILED " + x); Environment.ExitCode = 1; }
+            return;
+        }
         if (arg == "--shot") {
             Config c = Config.Load(ini);
             if (c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 2) { // a few more gestures, for the picture only
