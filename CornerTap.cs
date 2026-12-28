@@ -578,7 +578,8 @@ class Pad {
 
 // The picture of the trackpad: drag zones to move them, drag edges to resize.
 class PadView : Control {
-    public List<Zone> Zones; public int Sel = -1; public Dictionary<IntPtr, Pad> Pads;
+    public List<Zone> Zones; public int Sel = -1; public Dictionary<IntPtr, Pad> Pads; public ToolTip Tip;
+    List<Zone> cut = new List<Zone>(); Zone tipped; // the zones whose text did not all fit, and the one the tooltip is for
     public event EventHandler Picked, Edited;
     const int EL = 1, ET = 2, ER = 4, EB = 8, MOVE = 16; const float MinSize = .08f;
     int drag; Point from; Zone orig;
@@ -609,7 +610,7 @@ class PadView : Control {
     protected override void OnMouseMove(MouseEventArgs e) {
         if (Zones == null) return;
         if (drag == 0) {
-            int h; Find(e.Location, out h);
+            int h, i = Find(e.Location, out h); Hint(i >= 0 && cut.Contains(Zones[i]) ? Zones[i] : null);
             Cursor = h == MOVE ? Cursors.SizeAll : h == (EL | ET) || h == (ER | EB) ? Cursors.SizeNWSE : h == (ER | ET) || h == (EL | EB) ? Cursors.SizeNESW
                 : (h & (EL | ER)) != 0 ? Cursors.SizeWE : h != 0 ? Cursors.SizeNS : Cursors.Default;
             return;
@@ -627,21 +628,36 @@ class PadView : Control {
         if (Edited != null) Edited(this, EventArgs.Empty);
         Invalidate();
     }
+    // What a zone says in the picture: its name, then a line for each gesture.
+    static List<string> Lines(Zone z) {
+        List<string> t = new List<string>(); t.Add(z.Name);
+        foreach (string id in z.Ids()) t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + KeySender.Show(z.Act[id]));
+        return t;
+    }
+    void Hint(Zone z) {
+        if (Tip == null || z == tipped) return;
+        tipped = z; Tip.SetToolTip(this, z == null ? "" : string.Join("\n", Lines(z).ToArray()));
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Hint(null); }
     protected override void OnPaint(PaintEventArgs e) {
         Graphics g = e.Graphics; g.Clear(Color.FromArgb(244, 245, 247)); g.SmoothingMode = SmoothingMode.AntiAlias;
         if (Zones == null) return;
+        cut.Clear();
         for (int pass = 0; pass < 2; pass++) for (int i = Zones.Count - 1; i >= 0; i--) {
             bool s = i == Sel; if (s != (pass == 1)) continue;
             Zone z = Zones[i]; RectangleF r = Box(z);
             using (Brush b = new SolidBrush(s ? Color.FromArgb(90, 0, 103, 192) : Color.FromArgb(70, 100, 116, 139))) g.FillRectangle(b, r);
             using (Pen p = new Pen(s ? Color.FromArgb(0, 103, 192) : Color.FromArgb(130, 140, 155), s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
-            List<string> t = new List<string>(); t.Add(z.Name);
-            foreach (string id in z.Ids()) t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + KeySender.Show(z.Act[id]));
+            List<string> t = Lines(z);
             RectangleF q = RectangleF.Inflate(r, -6, -6); float line = Font.GetHeight(g); int fit = Math.Max(1, (int)(q.Height / line));
             using (StringFormat f = new StringFormat(StringFormatFlags.NoWrap)) {
                 f.Trimming = StringTrimming.EllipsisCharacter;
-                for (int n = 0; n < Math.Min(t.Count, fit); n++)
+                bool over = t.Count > fit;
+                for (int n = 0; n < Math.Min(t.Count, fit); n++) {
+                    over |= g.MeasureString(t[n], Font, PointF.Empty, f).Width > q.Width;
                     g.DrawString(n > 0 && n == fit - 1 && t.Count > fit ? "..." : t[n], Font, Brushes.Black, new RectangleF(q.X, q.Y + n * line, q.Width, line + 1), f);
+                }
+                if (over) cut.Add(z);
             }
             if (s) foreach (PointF c in new PointF[] { new PointF(r.Left, r.Top), new PointF(r.Right, r.Top), new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Bottom) })
                 using (Brush b = new SolidBrush(Color.FromArgb(0, 103, 192))) g.FillRectangle(b, c.X - 4, c.Y - 4, 8, 8);
@@ -740,10 +756,12 @@ static class Conflicts {
 
     static bool Uses(Zone z, Rule r) { return r.Swipe ? z.HasSwipe(r.Fingers) : z.Act.ContainsKey(r.Fingers + "-tap") || z.Act.ContainsKey(r.Fingers + "-double"); }
     static string Kinds(bool taps, bool swipes) { return taps && swipes ? "taps and swipes" : taps ? "taps" : swipes ? "swipes" : ""; }
-    static string Short(string s) { s = SettingsForm.Nm(s); return s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
+    static string Short(string s, bool full) { s = SettingsForm.Nm(s); return !full && s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
 
     // Empty text means there is nothing to say. warn is false when there is at most the mild note.
-    public static string Evaluate(Config c, Func<string, object> read, out bool warn) {
+    public static string Evaluate(Config c, Func<string, object> read, out bool warn) { return Evaluate(c, read, false, out warn); }
+    // full keeps the profile and zone names whole.
+    public static string Evaluate(Config c, Func<string, object> read, bool full, out bool warn) {
         bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false, note = false; int more = 0;
         List<string> where = new List<string>();        foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
             bool clash = false;
@@ -759,7 +777,7 @@ static class Conflicts {
                 }
             }
             if (!clash) continue;
-            if (where.Count < 2) where.Add(Short(p.Name) + " > " + Short(z.Name)); else more++;
+            if (where.Count < 2) where.Add(Short(p.Name, full) + " > " + Short(z.Name, full)); else more++;
         }
         List<string> lines = new List<string>();
         string three = Kinds(taps3, swipes3), four = Kinds(taps4, swipes4);
@@ -846,63 +864,103 @@ static class Clipped {
 
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
-    const int GestureWidth = 146; // the list column, at 96 DPI
-    // The gesture names too long for that column, which a label would wrap and cut.
-    public static string TooWide() {
-        List<string> r = new List<string>();
-        using (Label l = new Label()) {
-            l.UseCompatibleTextRendering = false; l.Font = UiFont;
-            float max; using (Graphics dc = Graphics.FromHwnd(IntPtr.Zero)) max = GestureWidth * dc.DpiX / 96;
-            foreach (GestureDef g in GestureDef.All) { l.Text = g.Label; if (l.PreferredWidth > max) r.Add(g.Label + " " + l.PreferredWidth); }
-        }
-        return string.Join(", ", r.ToArray());
-    }
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
-    Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1;
+    static Size kept; static bool big; // the window as it was last closed, until the app exits
+    internal Func<string, object> Read = Conflicts.Read;
+    Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), gadd = new Button();
-    Panel rows = new Panel(); Label help; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
-    PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); Label swipeL = new Label(), tapL = new Label(), live = new Label(); CheckBox startup = new CheckBox();
-    Panel banner = new Panel(); Label warning = new Label();
+    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), close = new Button(), gadd = new Button();
+    Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
+    PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); WrapLabel swipeL, tapL, live, warning; CheckBox startup = new CheckBox();
+    ToolTip tip = new ToolTip();
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
 
-    Label L(string t, int x, int y, int w, int h) { Label l = new Label(); l.Text = t; l.SetBounds(x, y, w, h); Controls.Add(l); return l; }
-    void Put(Control c, int x, int y, int w, int h) { c.SetBounds(x, y, w, h); Controls.Add(c); }
-    void Btn(Button b, string t, int x, int y, int w) { b.Text = t; Put(b, x, y, w, 28); }
+    // A table that sizes to what is in it. A column is as wide as its content (0) or a share of the rest (percent).
+    static TableLayoutPanel Grid(string name, params int[] cols) {
+        TableLayoutPanel t = new TableLayoutPanel(); t.Name = name; t.AutoSize = true; t.AutoSizeMode = AutoSizeMode.GrowAndShrink; t.Margin = Padding.Empty; t.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        t.ColumnCount = cols.Length; foreach (int w in cols) t.ColumnStyles.Add(w == 0 ? new ColumnStyle(SizeType.AutoSize) : new ColumnStyle(SizeType.Percent, w));
+        return t;
+    }
+    // A table that fills its place. One of its rows takes the spare height.
+    static TableLayoutPanel Filled(string name, int rowCount, int spare, params int[] cols) {
+        TableLayoutPanel t = Grid(name, cols); t.AutoSize = false; t.Dock = DockStyle.Fill; t.RowCount = rowCount;
+        for (int i = 0; i < rowCount; i++) t.RowStyles.Add(i == spare ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+        return t;
+    }
+    static void Line(TableLayoutPanel t, int row, params Control[] c) { for (int i = 0; i < c.Length; i++) t.Controls.Add(c[i], i, row); }
+    static void Across(TableLayoutPanel t, int row, Control c) { t.Controls.Add(c, 0, row); t.SetColumnSpan(c, t.ColumnCount); }
+    static Label Caption(string id, string text) { Label l = new Label(); l.Name = id; l.UseMnemonic = false; l.Text = text; l.AutoSize = true; l.Anchor = AnchorStyles.Left; return l; }
+    static WrapLabel Wrap(string id, string text) { WrapLabel l = new WrapLabel(); l.Name = id; l.Text = text; l.Anchor = AnchorStyles.Left | AnchorStyles.Right; return l; }
+    static void Wide(Control c, string id) { c.Name = id; c.Anchor = AnchorStyles.Left | AnchorStyles.Right; }
+    static Button Btn(Button b, string id, string text) {
+        b.Name = id; b.Text = text; b.AutoSize = true; b.AutoSizeMode = AutoSizeMode.GrowAndShrink; b.Padding = new Padding(6, 1, 6, 1); b.Anchor = AnchorStyles.Left; b.UseVisualStyleBackColor = true; return b;
+    }
+    // A dropdown cuts a long name: the tooltip has it whole, and the open list is as wide as it needs.
+    static void Names(ComboBox c, string id) {
+        Wide(c, id); c.DropDownStyle = ComboBoxStyle.DropDownList; c.Tag = "ellipsis";
+        c.DropDown += delegate {
+            int w = c.Width; foreach (object item in c.Items) w = Math.Max(w, TextRenderer.MeasureText(c.GetItemText(item), c.Font).Width + SystemInformation.VerticalScrollBarWidth);
+            c.DropDownWidth = w;
+        };
+    }
 
     public SettingsForm(Config c, string iniPath, Dictionary<IntPtr, Pad> pads, Action<Config> onSave) {
         cfg = c.Clone(); ini = iniPath; saved = onSave;
         SuspendLayout(); Font = UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "CornerTap settings"; ClientSize = new Size(1000, 690); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen;
+        Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
-        L("Profile", 16, 17, 60, 20); profs.DropDownStyle = ComboBoxStyle.DropDownList; Put(profs, 80, 14, 310, 26);
-        Button padd = new Button(); Btn(padd, "New profile", 400, 12, 100); Btn(pdup, "Duplicate", 508, 12, 90); Btn(pdel, "Delete profile", 606, 12, 110);
-        L("Name", 16, 53, 60, 20); Put(pname, 80, 50, 310, 26);
-        L("Active", 410, 53, 50, 20); mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "In these apps" }); Put(mode, 464, 50, 150, 26);
-        Put(apps, 624, 50, 252, 26); Btn(pick, "Pick an app", 884, 48, 100);
-        L("Only when the window title contains (optional)", 410, 87, 290, 20); Put(title, 704, 84, 280, 26);
-        Label line = L("", 16, 122, 968, 2); line.BorderStyle = BorderStyle.Fixed3D;
+        content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true;
+        TableLayoutPanel main = Filled("main", 6, 4, 100); main.Padding = new Padding(10, 8, 10, 4);
 
-        L("Zones in this profile. Drag a zone to move it. Drag its edges or corners to resize it.", 16, 134, 560, 20);
-        view.Pads = pads; Put(view, 16, 158, 560, 328);
-        live.Text = "Touch the trackpad to see your fingers here. No actions are sent while this window is in front."; Put(live, 16, 492, 560, 20);
-        Btn(add, "Add zone", 16, 518, 100); Btn(dup, "Duplicate", 124, 518, 100); Btn(del, "Delete zone", 232, 518, 100);
-        Put(swipeL, 16, 564, 280, 20); swipe.Minimum = 5; swipe.Maximum = 25; swipe.TickFrequency = 5; Put(swipe, 10, 584, 260, 40);
-        Put(tapL, 310, 564, 270, 20); tap.Minimum = 15; tap.Maximum = 60; tap.TickFrequency = 5; Put(tap, 304, 584, 260, 40);
-        startup.Text = "Start CornerTap when I sign in to Windows"; Put(startup, 16, 644, 320, 24);
+        TableLayoutPanel first = Grid("profilerow", 0, 100, 0, 0, 0); Names(profs, "profile");
+        Line(first, 0, Caption("profilecaption", "Profile"), profs, Btn(padd, "newprofile", "New profile"), Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
+        TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
+        Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "In these apps" }); mode.Width = 150; mode.Anchor = AnchorStyles.Left; Wide(apps, "apps");
+        Line(second, 0, Caption("namecaption", "Name"), pname, Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Pick an app"));
+        TableLayoutPanel third = Grid("titlerow", 0, 100); Wide(title, "title");
+        Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title);
+        Label line = new Label(); line.Name = "separator"; line.BorderStyle = BorderStyle.Fixed3D; line.Height = 2; line.Anchor = AnchorStyles.Left | AnchorStyles.Right; line.Margin = new Padding(3, 6, 3, 6);
 
-        L("Zone", 600, 137, 70, 20); zones.DropDownStyle = ComboBoxStyle.DropDownList; Put(zones, 676, 134, 308, 26);
-        L("Name", 600, 171, 70, 20); Put(name, 676, 168, 308, 26);
-        L("Gestures in this zone", 600, 210, 200, 20); Btn(gadd, "Add gesture", 874, 204, 110);
-        rows.AutoScroll = true; Put(rows, 600, 236, 384, 174);
-        help = L("If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
-          "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.", 600, 416, 384, 72);
-        Put(banner, 600, 488, 384, 150); warning.UseMnemonic = false; warning.AutoEllipsis = true; warning.SetBounds(8, 2, 368, 120); banner.Controls.Add(warning);
-        open.Text = "Open touchpad settings"; open.UseVisualStyleBackColor = true; open.SetBounds(8, 122, 180, 26); banner.Controls.Add(open);
+        TableLayoutPanel columns = Filled("columns", 1, 0, 57, 43);
+        TableLayoutPanel left = Filled("left", 5, 1, 100); left.Margin = new Padding(0, 0, 12, 0);
+        host.Name = "padhost"; host.Dock = DockStyle.Fill; view.Name = "pad"; view.Pads = pads; view.Tip = tip; host.Controls.Add(view);
+        host.SizeChanged += delegate { FitPad(); };
+        live = Wrap("live", ""); live.AutoSize = false;
+        FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = "zonebuttons"; buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        buttons.Controls.AddRange(new Control[] { Btn(add, "addzone", "Add zone"), Btn(dup, "copyzone", "Duplicate"), Btn(del, "deletezone", "Delete zone") });
+        TableLayoutPanel sliders = Grid("sliders", 50, 50);
+        swipeL = Wrap("swipecaption", ""); tapL = Wrap("tapcaption", ""); Wide(swipe, "swipe"); Wide(tap, "tap");
+        swipe.Minimum = 5; swipe.Maximum = 25; swipe.TickFrequency = 5; tap.Minimum = 15; tap.Maximum = 60; tap.TickFrequency = 5;
+        Line(sliders, 0, swipeL, tapL); Line(sliders, 1, swipe, tap);
+        Across(left, 0, Wrap("padhelp", "Zones in this profile. Drag a zone to move it. Drag its edges or corners to resize it."));
+        Across(left, 1, host); Across(left, 2, live); Across(left, 3, buttons); Across(left, 4, sliders);
+
+        TableLayoutPanel right = Filled("right", 4, 3, 0, 100);
+        Names(zones, "zone"); Wide(name, "zonename");
+        Line(right, 0, Caption("zonecaption", "Zone"), zones); Line(right, 1, Caption("zonenamecaption", "Name"), name);
+        TableLayoutPanel head = Grid("gesturehead", 100, 0); Line(head, 0, Caption("gesturescaption", "Gestures in this zone"), Btn(gadd, "addgesture", "Add gesture"));
+        Across(right, 2, head);
+        rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
+        list = Grid("gesturelist", 100); list.Dock = DockStyle.Top; rows.Controls.Add(list);
+        Across(right, 3, rows);
+        Line(columns, 0, left, right);
+
+        banner = Grid("banner", 100, 0); banner.Padding = new Padding(8, 4, 8, 4); banner.Margin = new Padding(3, 6, 3, 0);
+        warning = Wrap("warning", ""); Btn(open, "touchpad", "Open touchpad settings");
+        Line(banner, 0, warning, open);
+        banner.SizeChanged += delegate { MinContent(); };
         open.Click += delegate { OpenTouchpad(); };
-        win.Text = "Open Windows touchpad settings"; Put(win, 600, 646, 186, 20);
+
+        Across(main, 0, first); Across(main, 1, second); Across(main, 2, third); Across(main, 3, line); Across(main, 4, columns); Across(main, 5, banner);
+        content.Controls.Add(main);
+
+        TableLayoutPanel bar = Grid("bottombar", 0, 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
+        startup.Name = "startup"; startup.Text = "Start CornerTap when I sign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left;
+        win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Right; win.Margin = new Padding(3, 3, 12, 3);
         win.LinkClicked += delegate { OpenTouchpad(); };
-        save.Text = "Save"; Put(save, 786, 640, 94, 34); Button close = new Button(); close.Text = "Close"; Put(close, 890, 640, 94, 34);
+        Line(bar, 0, startup, win, Btn(save, "save", "Save"), Btn(close, "close", "Close"));
+        save.Padding = close.Padding = new Padding(22, 4, 22, 4);
+        Controls.Add(content); Controls.Add(bar); // the bar is docked first, so it stays in view
 
         loading = true;
         swipe.Value = Math.Max(5, Math.Min(25, (int)Math.Round(cfg.SwipeMin * 100))); tap.Value = Math.Max(15, Math.Min(60, cfg.TapMs / 10)); startup.Checked = StartsUp();
@@ -915,7 +973,7 @@ class SettingsForm : Form {
             if (Pr.Zones.Count > 0 && MessageBox.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
         };
-        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; loading = true; profs.Items[pi] = Nm(Pr.Name); loading = false; Dirty(); };
+        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; loading = true; profs.Items[pi] = Nm(Pr.Name); loading = false; tip.SetToolTip(profs, Nm(Pr.Name)); Dirty(); };
         mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; Dirty(); };
         apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; Dirty(); };
         title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; Dirty(); };
@@ -924,7 +982,7 @@ class SettingsForm : Form {
         view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); Rows(); };
         gadd.Click += delegate { EditGesture(null); };
         zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
-        name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; Dirty(); };
+        name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; tip.SetToolTip(zones, Nm(Cur.Name)); Dirty(); };
         add.Click += delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
         dup.Click += delegate {
             Zone z = Cur.Clone(); z.Name += " copy"; float w = z.R - z.L, h = z.B - z.T; z.L = Math.Min(1 - w, z.L + .05f); z.R = z.L + w; z.T = Math.Max(0, z.T - .1f); z.B = z.T + h;
@@ -940,21 +998,48 @@ class SettingsForm : Form {
             DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
             if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
         };
+        // Followed as it changes: a window closed while minimized still comes back maximized if it was.
+        Resize += delegate { if (ready && WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized; };
+        FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); };
         save.Enabled = false; Listen(); ResumeLayout(false); PerformLayout();
-        ready = true; Rows(); Warn();
+
+        // Sizes from here on are in real pixels.
+        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+        Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
+        MinimumSize = Within(Scaled(960, 660), area);
+        Size = Within(kept.IsEmpty ? Scaled(1200, 800) : kept, area);
+        if (big) WindowState = FormWindowState.Maximized;
+        live.Height = live.GetPreferredSize(new Size(short.MaxValue - 1, 0)).Height; // empty text: one line
+        live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height;
+        live.SizeChanged += delegate { TrimLive(); };
+        Live("Touch the trackpad to see your fingers here. No actions are sent while this window is in front.");
+        ready = true; Rows(); Warn(); FitPad();
+    }
+    Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
+    static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
+    // The pad keeps its shape and takes what room there is, in the middle.
+    void FitPad() {
+        Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
+        view.SetBounds((s.Width - w) / 2, (s.Height - h) / 2, w, h);
+    }
+    // Below this the content scrolls.
+    void MinContent() { content.AutoScrollMinSize = Scaled(900, 460) + new Size(0, warning.Text.Length > 0 ? banner.Height : 0); }
+    // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
+    void Live(string text) { liveFull = text; TrimLive(); }
+    void TrimLive() {
+        if (liveFull == null) return;
+        live.Text = liveFull; int n = liveFull.Length;
+        while (n > 0 && live.GetPreferredSize(new Size(live.Width, 0)).Height > live.Height) live.Text = liveFull.Substring(0, --n).TrimEnd() + "...";
+        tip.SetToolTip(live, n < liveFull.Length ? liveFull : "");
     }
     static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
-    void Warn() {
-        bool amber; string text = Conflicts.Evaluate(cfg, Conflicts.Read, out amber);
+    internal void Warn() {
+        bool amber; string text = Conflicts.Evaluate(cfg, Read, out amber), full = Conflicts.Evaluate(cfg, Read, true, out amber);
         warning.Text = text; banner.BackColor = amber ? Color.FromArgb(255, 228, 150) : SystemColors.ControlLight; banner.Visible = text.Length > 0;
-        if (!ready) return;
-        // A long message makes the banner grow upward, over the help text.
-        float k = banner.Width / 384f; int bottom = (int)(638 * k), need = TextRenderer.MeasureText(text, warning.Font, new Size(warning.Width, 0), TextFormatFlags.WordBreak).Height + (int)(36 * k);
-        int top = Math.Max((int)(412 * k), Math.Min((int)(488 * k), bottom - need));
-        banner.SetBounds(banner.Left, top, banner.Width, bottom - top); warning.Height = banner.Height - (int)(32 * k); open.Top = banner.Height - (int)(28 * k);
-        help.Visible = text.Length == 0 || top >= help.Bottom;
+        tip.SetToolTip(warning, full == text ? "" : full);
+        MinContent();
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
     Zone Cur { get { return Pr.Zones[view.Sel]; } }
@@ -964,6 +1049,7 @@ class SettingsForm : Form {
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
         profs.Items.Clear(); foreach (Profile q in cfg.Profiles) profs.Items.Add(Nm(q.Name)); profs.SelectedIndex = i;
+        tip.SetToolTip(profs, on ? Nm(p.Name) : "");
         profs.Enabled = pname.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = pdel.Enabled = add.Enabled = on; apps.Enabled = pick.Enabled = on && p.InApps;
         pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; apps.Text = p.Apps; title.Text = p.Title;
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
@@ -971,39 +1057,45 @@ class SettingsForm : Form {
     void Fill(int i) {
         loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
         bool on = i >= 0; name.Enabled = zones.Enabled = del.Enabled = dup.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
+        tip.SetToolTip(zones, on ? Nm(c.Name) : "");
         loading = false; view.Invalidate(); Rows();
     }
     // The list of gestures in the selected zone. Made again only when what it shows has changed.
     void Rows() {
         if (!ready) return;
-        Zone z = view.Sel >= 0 ? Cur : null; gadd.Enabled = rows.Enabled = z != null;
+        Zone z = view.Sel >= 0 ? Cur : null; gadd.Enabled = z != null;
         List<string> ids = z == null ? new List<string>() : z.Ids();
         StringBuilder now = new StringBuilder(z == null ? "-" : "+"); foreach (string id in ids) now.Append(id + "=" + z.Act[id] + "|" + z.Warning(id) + "\n");
         if (now.ToString() == shown) return;
         shown = now.ToString();
-        int scroll = -rows.AutoScrollPosition.Y, y = 0; float k = rows.Width / 384f;
-        while (rows.Controls.Count > 0) rows.Controls[0].Dispose();
+        int scroll = -rows.AutoScrollPosition.Y;
         rows.AutoScrollPosition = Point.Empty;
-        if (z != null && ids.Count == 0) Cell(new Label(), "No gestures yet.", 0, 6, 200, 20, k);
+        rows.SuspendLayout(); list.SuspendLayout();
+        while (list.Controls.Count > 0) {
+            Control old = list.Controls[0];
+            foreach (Control part in old.Controls) tip.SetToolTip(part, null);
+            old.Dispose();
+        }
+        if (z != null && ids.Count == 0) list.Controls.Add(Wrap("nogestures", "No gestures yet."));
         foreach (string each in ids) {
-            string id = each, warn = z.Warning(id);
-            Cell(new Label(), id.Substring(0, 1) + "\u00d7", 0, y + 6, 20, 20, k);
-            Cell(new Label(), GestureDef.All[GestureDef.Index(id)].Label, 20, y + 6, GestureWidth, 20, k);
-            Label action = new Label(); action.AutoEllipsis = true; action.ForeColor = Color.FromArgb(0, 80, 160);
-            Cell(action, KeySender.Show(z.Act[id]), 168, y + 6, 88, 20, k);
+            string id = each, warn = z.Warning(id), full = KeySender.Show(z.Act[id]);
+            TableLayoutPanel item = Grid("gesture-" + id, 0, 100, 0, 0); item.Margin = new Padding(0, 0, 0, (int)(8 * k));
             Button edit = new Button(), remove = new Button();
             // Later, because either one disposes the button that was clicked.
             edit.Click += delegate { BeginInvoke(new MethodInvoker(delegate { EditGesture(id); })); };
             remove.Click += delegate { BeginInvoke(new MethodInvoker(delegate { if (Cur.Act.Remove(id)) { Rows(); Dirty(); } })); };
-            Cell(edit, "Edit", 258, y + 2, 44, 28, k); Cell(remove, "Remove", 304, y + 2, 62, 28, k);
-            if (warn != null) { Label w = new Label(); w.ForeColor = Color.FromArgb(170, 80, 0); Cell(w, warn, 20, y + 30, 340, 18, k); }
-            y += warn == null ? 32 : 50;
+            Line(item, 0, Caption("count-" + id, id.Substring(0, 1) + "\u00d7"), Wrap("gesturename-" + id, GestureDef.All[GestureDef.Index(id)].Label), Btn(edit, "edit-" + id, "Edit"), Btn(remove, "remove-" + id, "Remove"));
+            WrapLabel action = Wrap("action-" + id, full); action.ForeColor = Color.FromArgb(0, 80, 160);
+            if (full.Length > 120) { action.Text = full.Substring(0, 120) + "..."; action.Tag = "ellipsis"; tip.SetToolTip(action, full); }
+            Across(item, 1, action);
+            if (warn != null) { WrapLabel w = Wrap("edge-" + id, warn); w.ForeColor = Color.FromArgb(170, 80, 0); Across(item, 2, w); }
+            list.Controls.Add(item);
         }
+        WrapLabel help = Wrap("help", "If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
+            "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.");
+        help.Margin = new Padding(3, (int)(8 * k), 3, 3); list.Controls.Add(help);
+        list.ResumeLayout(true); rows.ResumeLayout(true);
         rows.AutoScrollPosition = new Point(0, scroll);
-    }
-    void Cell(Control c, string text, int x, int y, int w, int h, float k) {
-        Label l = c as Label; if (l != null) l.UseMnemonic = false;
-        c.Text = text; c.SetBounds((int)(x * k), (int)(y * k), (int)(w * k), (int)(h * k)); rows.Controls.Add(c);
     }
     void EditGesture(string old) {
         Zone z = Cur;
@@ -1016,9 +1108,9 @@ class SettingsForm : Form {
         Fill(view.Sel); Dirty();
     }
     void PickApp() {
-        ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> list = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) { try { if (p.MainWindowTitle.Length > 0) list[p.ProcessName] = p.MainWindowTitle; } catch (Exception) { } p.Dispose(); }
-        foreach (KeyValuePair<string, string> a in list) {
+        ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> running = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) { try { if (p.MainWindowTitle.Length > 0) running[p.ProcessName] = p.MainWindowTitle; } catch (Exception) { } p.Dispose(); }
+        foreach (KeyValuePair<string, string> a in running) {
             string app = a.Key, t = a.Value.Length > 50 ? a.Value.Substring(0, 50) + "..." : a.Value; if (app == "CornerTap") continue;
             m.Items.Add((app + "  (" + t + ")").Replace("&", "&&"), null, delegate {
                 string old = apps.Text.Trim(' ', ';'); apps.Text = old.Length == 0 ? app : old + "; " + app;
@@ -1038,7 +1130,7 @@ class SettingsForm : Form {
                 if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
             }
         } catch (Exception x) { MessageBox.Show(this, "Could not save: " + x.Message, "CornerTap"); return false; }
-        saved(cfg.Clone()); dirty = false; save.Enabled = false; live.Text = "Saved. Your changes are active now."; return true;
+        saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now."); return true;
     }
     public void Touch() { view.Invalidate(); }
     // The live line has its own sequencer for the profile being edited, so it waits as the app does.
@@ -1060,7 +1152,7 @@ class SettingsForm : Form {
         if (pi < 0) return;
         string n = GestureDef.Full(g), keys = null; if (z != null) z.Act.TryGetValue(id, out keys); // may have been edited while waiting
         if (keys != null && id != g) n += ", used as " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant();
-        live.Text = "Last gesture: " + n + (keys == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(keys));
+        Live("Last gesture: " + n + (keys == null ? " (no action here in this profile)" : "  \u2192  " + KeySender.Show(keys)));
     }
 }
 
@@ -1558,7 +1650,6 @@ class App : Form {
         Expect(s, "no note on the edited gesture", ActionDialog.Notes(z, "2-tap", "2-tap", 3), "");
         Expect(s, "note on four-finger hold", ActionDialog.Notes(z, null, "4-hold", 3), "A finger resting here can trigger this.\nThis trackpad reports up to 3 fingers.");
         Expect(s, "no finger note when unknown or enough", ActionDialog.Notes(z, null, "4-tap", 0) + ActionDialog.Notes(z, null, "4-tap", 5), "");
-        Expect(s, "gesture names fit the list", SettingsForm.TooWide(), "");
     }
     // The faults found, without their sizes.
     static string Faults(Control host) { return string.Join("; ", Clipped.Find(host).ConvertAll(delegate(string x) { int i = x.IndexOf(" ("); return i < 0 ? x : x.Substring(0, i); }).ToArray()); }
@@ -1630,6 +1721,8 @@ class App : Form {
             Size free = w.GetPreferredSize(new Size(int.MaxValue, int.MaxValue));
             Expect(s, "an unbounded width gives the text width", free.Width < 1000 && f.PreferredSize.Width < 1000 ? "yes" : free + " " + f.PreferredSize, "yes");
         }
+        using (SettingsForm f = new SettingsForm(Config.Load(""), "", null, delegate { })) // no file: the starter settings
+            Expect(s, "settings window has no layout faults", string.Join("; ", Clipped.Find(f).ToArray()), "");
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
