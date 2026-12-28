@@ -785,9 +785,10 @@ class WrapLabel : Label {
     public override Size GetPreferredSize(Size proposed) {
         int w = proposed.Width, max = MaximumSize.Width; if (w <= 1) w = max > 0 ? max : Width; // 0 or 1: not told
         if (max > 0 && w > max) w = max;
-        Size t = TextRenderer.MeasureText(Text, Font, new Size(w > Padding.Horizontal ? w - Padding.Horizontal : int.MaxValue, int.MaxValue), Flags);
+        bool free = w >= short.MaxValue; // unbounded: int.MaxValue and the like
+        Size t = TextRenderer.MeasureText(Text, Font, new Size(!free && w > Padding.Horizontal ? w - Padding.Horizontal : int.MaxValue, int.MaxValue), Flags);
         bool fills = Dock == DockStyle.Top || Dock == DockStyle.Bottom || (Anchor & (AnchorStyles.Left | AnchorStyles.Right)) == (AnchorStyles.Left | AnchorStyles.Right);
-        return new Size(fills && w > 1 ? w : t.Width + Padding.Horizontal, t.Height + Padding.Vertical);
+        return new Size(fills && !free && w > 1 ?w : t.Width + Padding.Horizontal, t.Height + Padding.Vertical);
     }
     protected override void OnPaint(PaintEventArgs e) {
         Rectangle r = new Rectangle(Padding.Left, Padding.Top, Width - Padding.Horizontal, Height - Padding.Vertical);
@@ -814,13 +815,22 @@ static class Clipped {
         }
     }
     static string Who(Control c) { return c.Name.Length > 0 ? c.Name : c.GetType().Name + " \"" + c.Text + "\""; }
+    // The preferred size at the control's width. MaximumSize would cap the answer, so it is lifted while asking.
+    static Size Unclamped(Control c) {
+        Size max = c.MaximumSize, at = new Size(Math.Max(2, c.Width), 0);
+        if (max.IsEmpty) return c.GetPreferredSize(at);
+        Control p = c.Parent; Rectangle was = c.Bounds; p.SuspendLayout(); c.MaximumSize = Size.Empty;
+        Size need = c.GetPreferredSize(at);
+        c.MaximumSize = max; c.Bounds = was; p.ResumeLayout(false);
+        return need;
+    }
     // "needs WxH, has WxH" when the text does not fit, else null.
     static string Cut(Control c) {
         Label l = c as Label; ButtonBase b = c as ButtonBase; ComboBox list = c as ComboBox; TextBox box = c as TextBox;
         bool dots = (l != null && l.AutoEllipsis) || (b != null && b.AutoEllipsis) || list != null;
         if (dots && c.Tag as string == "ellipsis") return null;
         Size need = Size.Empty, has = c.Size;
-        if (l != null || c is CheckBox) { if (c.Text.Length > 0) need = c.GetPreferredSize(new Size(Math.Max(2, c.Width), 0)); }
+        if (l != null || c is CheckBox) { if (c.Text.Length > 0) need = Unclamped(c); }
         else if (c is Button) { // the text and the button's own border; its preferred size is roomier than it needs
             has = new Size(c.Width - 8, c.Height - 6);
             if (c.Text.Length > 0) need = TextRenderer.MeasureText(c.Text, c.Font, new Size(Math.Max(1, has.Width), int.MaxValue), TextFormatFlags.WordBreak);
@@ -1606,6 +1616,19 @@ class App : Form {
             Expect(s, "a wrapped path fits", Faults(p), "");
             int tall = path.Height; t.Width = 400; t.PerformLayout();
             Expect(s, "a wider label gets shorter", path.Height < tall ? "yes" : path.Size.ToString(), "yes");
+        }
+        using (Panel p = Host(400, 300)) {
+            Child<Label>(p, "label", Long, 0, 0, 60, 18).MaximumSize = new Size(60, 18);
+            Child<LinkLabel>(p, "link", Long, 0, 30, 60, 18).MaximumSize = new Size(60, 18);
+            Child<CheckBox>(p, "check", Long, 0, 60, 60, 20).MaximumSize = new Size(60, 20);
+            Expect(s, "a maximum size hides no cut text", Faults(p), "label: cut text; link: cut text; check: cut text");
+            Expect(s, "the maximum size is put back", p.Controls[0].MaximumSize + " " + p.Controls[0].Size, new Size(60, 18) + " " + new Size(60, 18));
+        }
+        using (FlowLayoutPanel f = new FlowLayoutPanel()) {
+            f.Font = SettingsForm.UiFont; f.FlowDirection = FlowDirection.TopDown; f.AutoSize = true;
+            WrapLabel w = new WrapLabel(); w.Text = Long; w.Anchor = AnchorStyles.Left | AnchorStyles.Right; f.Controls.Add(w);
+            Size free = w.GetPreferredSize(new Size(int.MaxValue, int.MaxValue));
+            Expect(s, "an unbounded width gives the text width", free.Width < 1000 && f.PreferredSize.Width < 1000 ? "yes" : free + " " + f.PreferredSize, "yes");
         }
     }
     static void Shot(Form f, string path) {
