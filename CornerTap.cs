@@ -373,7 +373,9 @@ static class KeySender {
         { "Back", "BrowserBack" }, { "Forward", "BrowserForward" }, { "Next tab", "Ctrl+Tab" }, { "Previous tab", "Ctrl+Shift+Tab" },
         { "Close tab", "Ctrl+w" }, { "Reopen tab", "Ctrl+Shift+t" }, { "Copy", "Ctrl+c" }, { "Paste", "Ctrl+v" }, { "Undo", "Ctrl+z" },
         { "Show desktop", "Win+d" }, { "Task view", "Win+Tab" }, { "Next desktop", "Ctrl+Win+Right" }, { "Previous desktop", "Ctrl+Win+Left" },
-        { "Screenshot", "Win+Shift+s" } };
+        { "Screenshot", "Win+Shift+s" },
+        { "F13", "F13" }, { "F14", "F14" }, { "F15", "F15" }, { "F16", "F16" }, { "F17", "F17" }, { "F18", "F18" },
+        { "F19", "F19" }, { "F20", "F20" }, { "F21", "F21" }, { "F22", "F22" }, { "F23", "F23" }, { "F24", "F24" } };
 
     public static List<ushort> Parse(string keys) {
         List<ushort> r = new List<ushort>();
@@ -929,10 +931,68 @@ class KeyBox : TextBox {
     }
 }
 
+// The steps or the popup choices: a list with Add, Edit, Remove, Up and Down.
+class DeedList {
+    public readonly TableLayoutPanel Panel; public readonly ListBox Box = new ListBox(); public readonly List<Deed> Items = new List<Deed>();
+    Button add = new Button(), edit = new Button(), remove = new Button(), up = new Button(), down = new Button();
+    DeedType type; ToolTip tip; int hovered = -1;
+    public DeedList(DeedType t, IEnumerable<Deed> start, ToolTip tips, Action changed) {
+        type = t; tip = tips; foreach (Deed d in start) Items.Add(d.Clone());
+        string id = t == DeedType.Steps ? "steps" : "popup";
+        Panel = SettingsForm.Grid(id + "panel", 100);
+        SettingsForm.Wide(Box, id); Box.IntegralHeight = false; Box.HorizontalScrollbar = true; Box.Height = 90;
+        FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = id + "buttons"; buttons.WrapContents = false; /* else it is measured as several lines */ buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left;
+        buttons.Controls.AddRange(new Control[] { SettingsForm.Btn(add, id + "-add", "Add"), SettingsForm.Btn(edit, id + "-edit", "Edit"), SettingsForm.Btn(remove, id + "-remove", "Remove"), SettingsForm.Btn(up, id + "-up", "Up"), SettingsForm.Btn(down, id + "-down", "Down") });
+        SettingsForm.Across(Panel, 0, Box); SettingsForm.Across(Panel, 1, buttons);
+        add.Click += delegate { Open(-1); changed(); };
+        edit.Click += delegate { Open(Box.SelectedIndex); changed(); };
+        Box.DoubleClick += delegate { if (Box.SelectedIndex >= 0) { Open(Box.SelectedIndex); changed(); } };
+        remove.Click += delegate { int i = Box.SelectedIndex; Items.RemoveAt(i); Fill(Math.Min(i, Items.Count - 1)); changed(); };
+        up.Click += delegate { Move(-1); changed(); };
+        down.Click += delegate { Move(1); changed(); };
+        Box.SelectedIndexChanged += delegate { Enable(); };
+        Box.MouseMove += delegate(object o, MouseEventArgs e) {
+            int i = Box.IndexFromPoint(e.Location); if (i == hovered) return;
+            hovered = i; tip.SetToolTip(Box, i >= 0 && i < Items.Count ? Items[i].Details() : "");
+        };
+        Fill(Items.Count > 0 ? 0 : -1);
+    }
+    // Adds one, at i = -1, or edits the one at i, in a dialog of its own.
+    void Open(int i) {
+        bool steps = type == DeedType.Steps; int n = i < 0 ? Items.Count + 1 : i + 1;
+        using (ActionDialog d = new ActionDialog(i < 0 ? null : Items[i], steps ? Place.Step : Place.Choice, (steps ? "Step " : "Popup choice ") + n, !steps)) {
+            if (d.ShowDialog(Box.FindForm()) != DialogResult.OK) return;
+            if (i < 0) Items.Add(d.Result); else Items[i] = d.Result;
+        }
+        Fill(n - 1);
+    }
+    void Move(int by) { int i = Box.SelectedIndex; Deed d = Items[i]; Items.RemoveAt(i); Items.Insert(i + by, d); Fill(i + by); }
+    void Fill(int select) {
+        Box.BeginUpdate(); Box.Items.Clear(); hovered = -1;
+        for (int i = 0; i < Items.Count; i++) {
+            Deed d = Items[i]; string s = Deed.Cut(d.Label(), 120);
+            Box.Items.Add(type == DeedType.Steps ? (i + 1) + ". " + s : d.Name.Length > 0 ? d.Name + " - " + s : s);
+        }
+        Box.SelectedIndex = select; Box.EndUpdate(); Enable();
+    }
+    void Enable() {
+        int i = Box.SelectedIndex;
+        add.Enabled = Items.Count < (type == DeedType.Steps ? Deed.MaxSteps : Deed.MaxChoices);
+        edit.Enabled = remove.Enabled = i >= 0; up.Enabled = i > 0; down.Enabled = i >= 0 && i < Items.Count - 1;
+    }
+}
+
+// Edits one action: a gesture's, or a step, toggle side or popup choice inside another. It works on copies, so Cancel drops everything.
 class ActionDialog : Form {
-    public string Result = "", Id; KeyBox box = new KeyBox(); ComboBox list = new ComboBox(), count = new ComboBox(), kind = new ComboBox();
-    WrapLabel note; Zone zone; string old; List<GestureDef> offered; bool busy, ready;
+    static readonly string[] TypeNames = { "Key", "Open", "Type text", "Steps", "Toggle", "Popup", "Pause" }; // in DeedType order
+    public Deed Result; public string Id;
+    ComboBox count, kind, types = new ComboBox(), list = new ComboBox(); KeyBox box = new KeyBox();
+    TextBox target = new TextBox(), args = new TextBox(), typed = new TextBox(), name = new TextBox(); CheckBox enter = new CheckBox(); NumericUpDown seconds = new NumericUpDown();
+    DeedList steps, choices; Deed[] sides = new Deed[2]; WrapLabel[] shown = new WrapLabel[2]; WrapLabel note, hint; Zone zone; string old, keptName = ""; bool named, busy, ready;
+    List<GestureDef> offered; List<DeedType> allowed = new List<DeedType>(); Control[] panels = new Control[TypeNames.Length];
+    Button ok = new Button(); ToolTip tip = new ToolTip();
     Panel body = new Panel(); TableLayoutPanel middle, bar; // the middle scrolls, the bar stays
+    float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it, else it is the dialog's screen's
 
     // The lines under the common actions. old is the id being edited, or null when adding.
     public static string Notes(Zone z, string old, string id, int maxContacts) {
@@ -944,57 +1004,226 @@ class ActionDialog : Form {
         if (id[0] == '4' && maxContacts > 0 && maxContacts < 4) r.Add("This trackpad reports up to " + maxContacts + " fingers.");
         return string.Join("\n", r.ToArray());
     }
-    // id is the gesture being edited, or null to add one.
+    // An Open target as it is kept: no quotes around it, and www. gets its https://.
+    public static string Tidy(string s) {
+        s = s.Trim(); if (s.Length > 1 && s[0] == '"' && s[s.Length - 1] == '"') s = s.Substring(1, s.Length - 2).Trim();
+        return s.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? "https://" + s : s;
+    }
+    // Typed tabs would change fields.
+    public static string Untab(string s) { return s.Replace('\t', ' '); }
+    public static bool Complete(Deed d) {
+        switch (d.Type) {
+            case DeedType.Key: case DeedType.Open: case DeedType.Text: return d.Value.Length > 0;
+            case DeedType.Pause: return d.Wait >= Deed.MinWait && d.Wait <= Deed.MaxWait;
+            default:
+                int least = d.Type == DeedType.Toggle ? 2 : 1, most = d.Type == DeedType.Steps ? Deed.MaxSteps : d.Type == DeedType.Popup ? Deed.MaxChoices : 2;
+                return d.Kids.Count >= least && d.Kids.Count <= most && d.Kids.TrueForAll(Complete);
+        }
+    }
+    // The first key or text step directly after an Open, which may come before the program is ready; or -1.
+    public static int Unpaused(List<Deed> steps) {
+        for (int i = 1; i < steps.Count; i++) if (steps[i - 1].Type == DeedType.Open && (steps[i].Type == DeedType.Key || steps[i].Type == DeedType.Text)) return i;
+        return -1;
+    }
+
+    // A gesture's action. id is the gesture being edited, or null to add one.
     public ActionDialog(Zone z, string id) {
         zone = z; old = id;
         string start = id;
         if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name); }); start = "1-" + (free == null ? "tap" : free.Name); }
-        string current = id != null && z.Act[id].Type == DeedType.Key ? z.Act[id].Value : "";
+        Build(id == null ? null : z.Act[id], Place.Gesture, id == null ? "Add gesture" : "Edit gesture", start);
+    }
+    // An action inside another. named: a popup choice, which has a name in the menu.
+    public ActionDialog(Deed start, Place place, string title, bool named) { this.named = named; Build(start, place, title, null); }
+
+    void Build(Deed had, Place place, string title, string gesture) {
+        Deed d = had == null ? new Deed() : had.Clone(); keptName = d.Name;
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = id == null ? "Add gesture" : "Edit gesture"; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
-        SettingsForm.Wide(count, "fingers"); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
-        SettingsForm.Wide(kind, "gesture"); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
-        SettingsForm.Wide(box, "key");
-        SettingsForm.Wide(list, "presets"); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
-        for (int i = 0; i < KeySender.Presets.GetLength(0); i++) list.Items.Add(KeySender.Presets[i, 0]);
-        TableLayoutPanel top = SettingsForm.Grid("toprow", 0, 40, 0, 60); // gesture names are the longer ones
-        SettingsForm.Line(top, 0, SettingsForm.Caption("fingerscaption", "Fingers"), count, SettingsForm.Caption("gesturecaption", "Gesture"), kind);
-        note = SettingsForm.Wrap("note", ""); note.Margin = new Padding(3, 6, 3, 6);
-        middle = SettingsForm.Grid("middle", 100); middle.Dock = DockStyle.Top; middle.Padding = new Padding(10, 8, 10, 4);
-        Control[] parts = { top, note, SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut:"), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
-        for (int i = 0; i < parts.Length; i++) SettingsForm.Across(middle, i, parts[i]);
+        Text = title; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        middle = SettingsForm.Grid("middle", 100); middle.Dock = DockStyle.Top; middle.Padding = new Padding(6, 8, 6, 4);
+        List<Control> parts = new List<Control>();
+        if (gesture != null) {
+            count = new ComboBox(); kind = new ComboBox();
+            SettingsForm.Wide(count, "fingers"); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
+            SettingsForm.Wide(kind, "gesture"); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
+            TableLayoutPanel top = SettingsForm.Grid("toprow", 0, 37, 0, 63); // gesture names are the longer ones
+            SettingsForm.Line(top, 0, SettingsForm.Caption("fingerscaption", "Fingers"), count, SettingsForm.Caption("gesturecaption", "Gesture"), kind);
+            note = SettingsForm.Wrap("note", ""); note.Margin = new Padding(3, 6, 3, 6);
+            parts.Add(top); parts.Add(note);
+        }
+        if (named) {
+            TableLayoutPanel row = SettingsForm.Grid("namerow", 0, 100); SettingsForm.Wide(name, "name"); name.Text = d.Name;
+            SettingsForm.Line(row, 0, SettingsForm.Caption("namecaption", "Name in menu"), name);
+            parts.Add(row);
+        }
+        SettingsForm.Wide(types, "type"); types.DropDownStyle = ComboBoxStyle.DropDownList;
+        foreach (DeedType t in Enum.GetValues(typeof(DeedType))) if (Deed.Allowed(place, t)) { allowed.Add(t); types.Items.Add(TypeNames[(int)t]); }
+        TableLayoutPanel typerow = SettingsForm.Grid("typerow", 0, 100);
+        SettingsForm.Line(typerow, 0, SettingsForm.Caption("typecaption", "Action"), types);
+        parts.Add(typerow);
+        foreach (DeedType t in allowed) { Control p = PanelFor(t, d); panels[(int)t] = p; p.Visible = false; parts.Add(p); }
+        for (int i = 0; i < parts.Count; i++) SettingsForm.Across(middle, i, parts[i]);
+
         body.Name = "body"; body.Dock = DockStyle.Fill; body.AutoScroll = true; body.Controls.Add(middle);
-        Button ok = new Button(), no = new Button();
-        SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Result = box.Keys0; DialogResult = DialogResult.OK; };
+        Button no = new Button();
+        SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Accept(); };
         SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
         ok.Padding = no.Padding = new Padding(22, 4, 22, 4);
         bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8);
         bar.Controls.Add(ok, 1, 0); bar.Controls.Add(no, 2, 0);
-        box.Keys0 = current; box.Text = KeySender.Show(current);
-        for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
-        list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); };
-        box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; };
-        count.SelectedIndex = start[0] - '1'; Offer(start.Substring(2));
-        count.SelectedIndexChanged += delegate { Offer(Id.Substring(2)); };
-        kind.SelectedIndexChanged += delegate { if (!busy) Pick(); };
-        Controls.Add(body); Controls.Add(bar); ActiveControl = box; // the bar is docked first, so it stays in view
+
+        types.SelectedIndex = Math.Max(0, allowed.IndexOf(d.Type)); panels[(int)Type].Visible = true;
+        types.SelectedIndexChanged += delegate { SwitchType(); };
+        if (gesture != null) {
+            count.SelectedIndex = gesture[0] - '1'; Offer(gesture.Substring(2));
+            count.SelectedIndexChanged += delegate { Offer(Id.Substring(2)); };
+            kind.SelectedIndexChanged += delegate { if (!busy) Pick(); };
+        }
+        Controls.Add(body); Controls.Add(bar); // the bar is docked first, so it stays in view
+        ActiveControl = Type == DeedType.Key ? box : Type == DeedType.Open ? target : Type == DeedType.Text ? typed : (Control)types;
         ResumeLayout(false); PerformLayout();
 
         // Sizes from here on are in real pixels.
-        float scale; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96;
-        Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
-        MaximumSize = area;
-        MinimumSize = SettingsForm.Within(new Size((int)(420 * scale), (int)(380 * scale)), area);
-        Size = SettingsForm.Within(new Size((int)(480 * scale), MinimumSize.Height), area);
-        PerformLayout(); ready = true; Grow();
+        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+        Size = Scaled(480, 380); body.SizeChanged += delegate { Stretch(); };
+        ready = true; Check();
     }
-    // Taller, up to the working area, when the content needs it. Never shorter: that is the user's choice.
+    // The fields for one type, filled from d if that is its type.
+    Control PanelFor(DeedType t, Deed d) {
+        bool mine = d.Type == t;
+        if (t == DeedType.Key) {
+            TableLayoutPanel p = SettingsForm.Grid("keypanel", 100);
+            SettingsForm.Wide(box, "key"); SettingsForm.Wide(list, "presets"); list.DropDownStyle = ComboBoxStyle.DropDownList; list.MaxDropDownItems = 12;
+            for (int i = 0; i < KeySender.Presets.GetLength(0); i++) list.Items.Add(KeySender.Presets[i, 0]);
+            string current = mine ? d.Value : "";
+            box.Keys0 = current; box.Text = KeySender.Show(current);
+            for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
+            list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); Changed(); };
+            box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; Changed(); };
+            Control[] c = { SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut:"), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
+            for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
+            return p;
+        }
+        if (t == DeedType.Open) {
+            TableLayoutPanel p = SettingsForm.Grid("openpanel", 100);
+            SettingsForm.Wide(target, "target"); SettingsForm.Wide(args, "args"); target.Text = mine ? d.Value : ""; args.Text = mine ? d.Args : "";
+            target.TextChanged += delegate { Check(); };
+            Button file = new Button(), folder = new Button();
+            FlowLayoutPanel browse = new FlowLayoutPanel(); browse.Name = "browse"; browse.WrapContents = false; browse.AutoSize = true; browse.AutoSizeMode = AutoSizeMode.GrowAndShrink; browse.Margin = Padding.Empty; browse.Anchor = AnchorStyles.Left;
+            browse.Controls.AddRange(new Control[] { SettingsForm.Btn(file, "file", "File..."), SettingsForm.Btn(folder, "folder", "Folder...") });
+            file.Click += delegate { using (OpenFileDialog o = new OpenFileDialog()) if (o.ShowDialog(this) == DialogResult.OK) target.Text = o.FileName; };
+            folder.Click += delegate { using (FolderBrowserDialog o = new FolderBrowserDialog()) if (o.ShowDialog(this) == DialogResult.OK) target.Text = o.SelectedPath; };
+            Control[] c = { SettingsForm.Wrap("targetcaption", "Program, folder, file or web address:"), target, browse, SettingsForm.Wrap("argscaption", "Program arguments (optional)"), args };
+            for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
+            return p;
+        }
+        if (t == DeedType.Text) {
+            TableLayoutPanel p = SettingsForm.Grid("textpanel", 100);
+            SettingsForm.Wide(typed, "typed"); typed.Multiline = typed.AcceptsReturn = true; typed.ScrollBars = ScrollBars.Vertical; typed.Height = 90;
+            typed.Text = mine ? d.Value.Replace("\n", "\r\n") : "";
+            typed.TextChanged += delegate {
+                if (typed.Text.IndexOf('\t') >= 0) { int at = typed.SelectionStart; typed.Text = Untab(typed.Text); typed.SelectionStart = at; typed.ScrollToCaret(); } // pasted
+                Check();
+            };
+            enter.Name = "pressenter"; enter.Text = "Press Enter at the end"; enter.AutoSize = true; enter.Anchor = AnchorStyles.Left; enter.Checked = mine && d.Enter;
+            Control[] c = { SettingsForm.Wrap("typedcaption", "Text to type:"), typed, enter, SettingsForm.Wrap("textnote", "Saved as plain text. Don't store passwords here.") };
+            for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
+            return p;
+        }
+        if (t == DeedType.Steps) {
+            steps = new DeedList(t, mine ? d.Kids : new List<Deed>(), tip, Changed);
+            hint = SettingsForm.Wrap("pausehint", ""); SettingsForm.Across(steps.Panel, 2, hint); Hint();
+            return steps.Panel;
+        }
+        if (t == DeedType.Popup) { choices = new DeedList(t, mine ? d.Kids : new List<Deed>(), tip, Changed); return choices.Panel; }
+        if (t == DeedType.Toggle) {
+            TableLayoutPanel p = SettingsForm.Grid("togglepanel", 0, 100, 0);
+            for (int i = 0; i < 2; i++) {
+                int n = i; string word = i == 0 ? "First" : "Then", id = word.ToLowerInvariant();
+                if (mine && i < d.Kids.Count) sides[i] = d.Kids[i];
+                shown[i] = SettingsForm.Wrap(id, ""); Button edit = new Button();
+                edit.Click += delegate {
+                    using (ActionDialog x = new ActionDialog(sides[n], Place.Choice, "Toggle: " + word, false)) { if (x.ShowDialog(this) != DialogResult.OK) return; sides[n] = x.Result; }
+                    Side(n); Changed();
+                };
+                SettingsForm.Line(p, i, SettingsForm.Caption(id + "caption", word), shown[i], SettingsForm.Btn(edit, "edit-" + id, "Edit"));
+                Side(i);
+            }
+            return p;
+        }
+        TableLayoutPanel pause = SettingsForm.Grid("pausepanel", 0, 100);
+        seconds.Name = "seconds"; seconds.Anchor = AnchorStyles.Left; seconds.Width = 90; seconds.DecimalPlaces = mine && d.Wait % 10 != 0 ? 3 : 2;
+        seconds.Minimum = Deed.MinWait / 1000m; seconds.Maximum = Deed.MaxWait / 1000m; seconds.Increment = 0.1m; seconds.Value = mine ? d.Wait / 1000m : 1;
+        SettingsForm.Line(pause, 0, SettingsForm.Caption("secondscaption", "Seconds"), seconds);
+        return pause;
+    }
+    void Side(int i) {
+        shown[i].Text = sides[i] == null ? "(not set)" : Deed.Cut(sides[i].Label(), 120);
+        tip.SetToolTip(shown[i], sides[i] == null ? "" : sides[i].Details());
+    }
+    void Hint() {
+        int i = Unpaused(steps.Items);
+        hint.Text = i < 0 ? "" : "Step " + (i + 1) + " follows Open. A slow program may miss it, so add a pause between them.";
+    }
+    DeedType Type { get { return allowed[types.SelectedIndex]; } }
+    // The action as entered so far.
+    internal Deed Entered() {
+        Deed d = new Deed(); d.Type = Type; d.Name = named ? name.Text.Trim() : keptName;
+        switch (d.Type) {
+            case DeedType.Key: d.Value = box.Keys0; break;
+            case DeedType.Open: d.Value = Tidy(target.Text); d.Args = args.Text.Trim(); break;
+            case DeedType.Text: d.Value = Untab(typed.Text.Replace("\r\n", "\n").Replace('\r', '\n')); d.Enter = enter.Checked; break;
+            case DeedType.Pause: d.Wait = (int)Math.Round(seconds.Value * 1000); break;
+            case DeedType.Toggle: foreach (Deed s in sides) if (s != null) d.Kids.Add(s.Clone()); break;
+            default: foreach (Deed s in (d.Type == DeedType.Steps ? steps : choices).Items) d.Kids.Add(s.Clone()); break;
+        }
+        return d;
+    }
+    void Accept() {
+        Deed d = Entered();
+        if (d.Type == DeedType.Key) try { KeySender.Parse(d.Value); } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; }
+        Result = d; DialogResult = DialogResult.OK;
+    }
+    void Check() { if (ready) ok.Enabled = Complete(Entered()); }
+    // After something that can change how tall the content is.
+    void Changed() { if (hint != null) Hint(); Check(); Grow(); }
+    void SwitchType() {
+        SuspendLayout(); middle.SuspendLayout();
+        foreach (DeedType t in allowed) panels[(int)t].Visible = t == Type;
+        middle.ResumeLayout(true); ResumeLayout(true);
+        Changed();
+    }
+    Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
+    Rectangle Area { get { return Room.IsEmpty ? Screen.FromControl(this).WorkingArea : Room; } }
+    void Limit(Rectangle area) {
+        MinimumSize = Size.Empty; MaximumSize = area.Size; MinimumSize = SettingsForm.Within(Scaled(420, 380), area.Size);
+    }
+    // The text box or list, which takes the spare height.
+    Control Stretching { get { return Type == DeedType.Text ? typed : Type == DeedType.Steps ? steps.Box : Type == DeedType.Popup ? (Control)choices.Box : null; } }
+    int Least { get { return (int)(90 * k); } }
+    void Stretch() {
+        if (!ready || Stretching == null) return;
+        Control c = Stretching; int h = Math.Max(Least, c.Height + body.ClientSize.Height - middle.Height);
+        if (h != c.Height) c.Height = h;
+    }
+    // Taller when the content needs it, never shorter: that is the user's choice. It stays wholly on its screen,
+    // and only a screen too small for it makes the middle scroll.
     internal void Grow() {
+        if (!ready) return;
+        Rectangle area = Area; Limit(area);
+        if (Stretching != null) Stretching.Height = Least;
+        PerformLayout(); body.PerformLayout(); middle.PerformLayout();
         int need = middle.Height + bar.Height + Height - ClientSize.Height;
-        if (need > Height) Height = Math.Min(need, MaximumSize.Height);
+        Size = SettingsForm.Within(new Size(Width, Math.Max(need, Height)), area.Size);
+        if (Bounds.IntersectsWith(area)) // not when it is parked off-screen for a picture
+            Location = new Point(Math.Max(area.Left, Math.Min(Left, area.Right - Width)), Math.Max(area.Top, Math.Min(Top, area.Bottom - Height)));
+        PerformLayout(); Stretch();
     }
+    protected override void OnLoad(EventArgs e) { base.OnLoad(e); Grow(); } // it has its place, so its screen, by now
+    protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); Limit(Area); } // also after a move
+    protected override void Dispose(bool disposing) { if (disposing) tip.Dispose(); base.Dispose(disposing); }
     // For --check: the dialog as it would be at z times this display's scale.
-    internal void Zoom(float z) { Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Scale(new SizeF(z, z)); }
+    internal void Zoom(float z) { k *= z; Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Scale(new SizeF(z, z)); }
     void Offer(string name) {
         busy = true; offered = zone.Offers(count.SelectedIndex + 1, old); kind.Items.Clear();
         foreach (GestureDef g in offered) kind.Items.Add(g.Label);
@@ -1266,7 +1495,7 @@ class SettingsForm : Form {
         host.Name = "padhost"; host.Dock = DockStyle.Fill; view.Name = "pad"; view.Pads = pads; view.Tip = tip; host.Controls.Add(view);
         host.SizeChanged += delegate { FitPad(); };
         live = Wrap("live", ""); live.AutoSize = false;
-        FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = "zonebuttons"; buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = "zonebuttons"; buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left;
         buttons.Controls.AddRange(new Control[] { Btn(add, "addzone", "Add zone"), Btn(dup, "copyzone", "Duplicate"), Btn(del, "deletezone", "Delete zone") });
         TableLayoutPanel sliders = Grid("sliders", 50, 50);
         swipeL = Wrap("swipecaption", ""); tapL = Wrap("tapcaption", ""); Wide(swipe, "swipe"); Wide(tap, "tap");
@@ -1455,12 +1684,10 @@ class SettingsForm : Form {
     }
     void EditGesture(string old) {
         Zone z = Cur;
-        if (old != null && z.Act[old].Type != DeedType.Key) return; // no editor for these yet
         using (ActionDialog d = new ActionDialog(z, old)) {
-            if (d.ShowDialog(this) != DialogResult.OK || d.Result.Length == 0) return;
-            try { KeySender.Parse(d.Result); } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; }
+            if (d.ShowDialog(this) != DialogResult.OK) return;
             if (old != null) z.Act.Remove(old);
-            z.Act[d.Id] = Deed.Key(d.Result);
+            z.Act[d.Id] = d.Result;
         }
         Fill(view.Sel); Dirty();
     }
@@ -2185,6 +2412,7 @@ class App : Form {
         CheckDeeds(s, outPath);
         CheckRunner(s);
         CheckPopup(s);
+        CheckEditor(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     static void CheckPopup(StringBuilder s) {
@@ -2362,9 +2590,11 @@ class App : Form {
                 Zone z = new Zone(); z.Name = j == 0 ? Filled("W") : Filled("Wide zone name "); z.R = .8f; z.B = 1; // short of the right edge
                 for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Valid(f + "-" + g.Name)) z.Act[f + "-" + g.Name] = Deed.Key(Keys);
                 z.Act["1-tap"] = Deed.Key(Filled("Ctrl+Alt+Shift+Win+") + Keys);
-                Deed text = Made(DeedType.Text, Filled("Long typed text ")), steps = Made(DeedType.Steps, "", text, Waits(500));
-                z.Act["1-double"] = Made(DeedType.Open, @"C:\" + Filled("averylongfoldername") + ".exe");
-                z.Act["1-hold"] = text; z.Act["1-left"] = steps; z.Act["1-right"] = Made(DeedType.Toggle, "", text, steps); z.Act["1-up"] = Made(DeedType.Popup, "", text, steps);
+                Deed open = Made(DeedType.Open, @"C:\" + Filled("averylongfoldername") + ".exe"); open.Args = Filled("--argument ");
+                Deed text = Made(DeedType.Text, Filled("Long typed text ")), steps = Made(DeedType.Steps, "", text, Waits(500), open, text);
+                Deed named = text.Clone(); named.Name = Filled("Long choice name ");
+                z.Act["1-double"] = open;
+                z.Act["1-hold"] = text; z.Act["1-left"] = steps; z.Act["1-right"] = Made(DeedType.Toggle, "", open, steps); z.Act["1-up"] = Made(DeedType.Popup, "", named, open, steps);
                 p.Zones.Add(z);
             }
             c.Profiles.Add(p);
@@ -2413,21 +2643,89 @@ class App : Form {
                 }
                 SettingsForm.big = was; Expect(s, "tooltips stay up" + at, f.tip.AutoPopDelay.ToString(), "30000");
             }
-            foreach (string id in new string[] { null, "1-tap", "1-edgeright" })
+            foreach (string id in new string[] { null, "1-tap", "1-edgeright", "1-double", "1-hold", "1-left", "1-right", "1-up" })
                 using (ActionDialog d = new ActionDialog(z, id))
                 using (Form host = Unshown(d)) {
-                    string what = id == null ? "add dialog" : "edit dialog for " + id;
-                    d.Zoom(t / dpi);
+                    d.Room = new Rectangle(0, 0, 4000, 3000); d.Zoom(t / dpi);
                     if (id == null) { // 4-double has the most notes
                         ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3; ((ComboBox)d.Controls.Find("gesture", true)[0]).SelectedIndex = 1;
                     }
-                    Size least = scaled(420, 380), open = scaled(480, 380);
-                    Resized(d, least); Expect(s, what + " at minimum size" + at, Laid(d, least), "");
-                    Resized(d, open); d.Grow(); d.PerformLayout();
-                    Expect(s, what + " at opening size" + at, Laid(d, new Size(open.Width, Math.Max(open.Height, d.Height))), "");
+                    EveryType(s, d, id == null ? "add dialog" : "edit dialog for " + id, t);
+                }
+            // Inside another action: a popup choice, a step (new, so empty) and a toggle side.
+            Deed[] inner = { z.Act["1-up"].Kids[0], null, z.Act["1-right"].Kids[1] };
+            string[] titles = { "Popup choice 2", "Step 3", "Toggle: Then" };
+            for (int i = 0; i < 3; i++)
+                using (ActionDialog d = new ActionDialog(inner[i], i == 1 ? Place.Step : Place.Choice, titles[i], i == 0))
+                using (Form host = Unshown(d)) {
+                    d.Room = new Rectangle(0, 0, 4000, 3000); d.Zoom(t / dpi);
+                    EveryType(s, d, titles[i], t);
                 }
         }
         Pad.MaxContacts = contacts;
+    }
+    // Each action type the dialog offers, at its minimum size and grown from its opening size.
+    static void EveryType(StringBuilder s, ActionDialog d, string what, float t) {
+        Size least = new Size((int)(420 * t), (int)(380 * t)), open = new Size((int)(480 * t), (int)(380 * t));
+        ComboBox types = (ComboBox)d.Controls.Find("type", true)[0];
+        for (int i = 0; i < types.Items.Count; i++) {
+            types.SelectedIndex = i;
+            string at = what + ", " + types.Items[i] + " at " + (int)(t * 100) + "%";
+            Resized(d, least); Expect(s, at + " at minimum size", Laid(d, least), "");
+            Resized(d, open); d.Grow(); d.PerformLayout();
+            Expect(s, at + " at opening size", Laid(d, new Size(open.Width, Math.Max(open.Height, d.Height))), "");
+            Expect(s, at + " grows instead of scrolling", Scrolls(d) + " " + InWindow(d, "ok"), "False True");
+        }
+    }
+    static bool Scrolls(ActionDialog d) { return d.Controls.Find("middle", true)[0].Height > d.Controls.Find("body", true)[0].ClientSize.Height; }
+    static void CheckEditor(StringBuilder s) {
+        Expect(s, "open target tidied", ActionDialog.Tidy(" \"C:\\a b\\x.exe\" ") + " | " + ActionDialog.Tidy("WWW.example.com") + " | " + ActionDialog.Tidy("\"www.example.com\"") + " | " + ActionDialog.Tidy("mailto:") + " | " + ActionDialog.Tidy("\""),
+            "C:\\a b\\x.exe | https://WWW.example.com | https://www.example.com | mailto: | \"");
+        Expect(s, "tabs become spaces", ActionDialog.Untab("a\tb\t\tc"), "a b  c");
+        Deed key = Deed.Key("a"), open = Made(DeedType.Open, "notepad"), text = Made(DeedType.Text, "hi");
+        Func<Deed, string> done = delegate(Deed d) { return ActionDialog.Complete(d) ? "y" : "n"; };
+        Expect(s, "complete single actions", done(key) + done(Deed.Key("")) + done(open) + done(Made(DeedType.Open, "")) + done(text) + done(Made(DeedType.Text, ""))
+            + done(Waits(50)) + done(Waits(60000)) + done(Waits(49)) + done(Waits(60001)), "ynynynyynn");
+        Deed full = Made(DeedType.Steps, ""), over = Made(DeedType.Popup, "");
+        for (int i = 0; i < Deed.MaxSteps; i++) full.Kids.Add(key);
+        for (int i = 0; i <= Deed.MaxChoices; i++) over.Kids.Add(key);
+        Expect(s, "complete lists", done(Made(DeedType.Steps, "")) + done(Made(DeedType.Steps, "", key)) + done(full) + done(Made(DeedType.Toggle, "", key)) + done(Made(DeedType.Toggle, "", key, text))
+            + done(Made(DeedType.Popup, "")) + done(Made(DeedType.Popup, "", key)) + done(over) + done(Made(DeedType.Popup, "", Made(DeedType.Text, ""))), "nyynynynn");
+        Func<Deed[], string> pause = delegate(Deed[] d) { return ActionDialog.Unpaused(new List<Deed>(d)).ToString(); };
+        Expect(s, "pause suggested", pause(new Deed[] { open, text }) + " " + pause(new Deed[] { key, open, open, key }) + " " + pause(new Deed[] { open, Waits(500), key }) + " " + pause(new Deed[] { text, open }), "1 3 -1 -1");
+
+        // What goes in comes out, also after looking at the other types.
+        Deed args = open.Clone(); args.Args = "--new \"My file\"";
+        Deed lines = Made(DeedType.Text, "one\ntwo"); lines.Enter = true;
+        Deed choice = lines.Clone(); choice.Name = "Thanks";
+        Deed[] all = { Deed.Key("Ctrl+c"), args, lines, Made(DeedType.Steps, "", args, Waits(55), lines), Made(DeedType.Toggle, "", key, text), Made(DeedType.Popup, "", choice, key) };
+        foreach (Deed d in all) {
+            Zone z = new Zone(); z.Act["1-tap"] = d;
+            using (ActionDialog e = new ActionDialog(z, "1-tap")) {
+                e.Room = new Rectangle(0, 0, 4000, 3000);
+                ComboBox types = (ComboBox)e.Controls.Find("type", true)[0]; int was = types.SelectedIndex;
+                for (int i = 0; i < types.Items.Count; i++) types.SelectedIndex = i;
+                types.SelectedIndex = was; Deed got = e.Entered();
+                Expect(s, "the editor keeps " + d.Type, Flat(got) + " " + e.Controls.Find("ok", true)[0].Enabled + " " + (got == d), Flat(d) + " True False");
+            }
+        }
+        using (ActionDialog e = new ActionDialog(choice, Place.Choice, "Popup choice 1", true))
+            Expect(s, "a choice keeps its name", e.Entered().Name + " " + ((ComboBox)e.Controls.Find("type", true)[0]).Items.Count, "Thanks 4");
+        using (ActionDialog e = new ActionDialog(null, Place.Step, "Step 1", false))
+            Expect(s, "a new step is not complete", e.Controls.Find("ok", true)[0].Enabled + " " + ((ComboBox)e.Controls.Find("type", true)[0]).Items.Count, "False 4");
+
+        // It grows with its content and stays on its screen, scrolling only when the screen is too small.
+        float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
+        Zone one = new Zone(); one.Act["1-tap"] = Made(DeedType.Popup, "", key);
+        using (ActionDialog e = new ActionDialog(one, "1-tap"))
+        using (Form host = Unshown(e)) {
+            e.Zoom(1 / dpi);
+            Rectangle area = new Rectangle(0, 0, 900, 700); e.Room = area;
+            Resized(e, new Size(480, 380)); e.Location = new Point(600, 500); e.Grow();
+            Expect(s, "the dialog is pushed back onto its screen", area.Contains(e.Bounds) ? "yes" : e.Bounds.ToString(), "yes");
+            e.Room = area = new Rectangle(0, 0, 500, 240); e.Location = new Point(100, 100); e.Grow(); e.PerformLayout();
+            Expect(s, "a small screen makes the middle scroll", area.Contains(e.Bounds) + " " + Scrolls(e) + " " + InWindow(e, "ok") + " " + InWindow(e, "cancel"), "True True True True");
+        }
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
@@ -2446,7 +2744,11 @@ class App : Form {
             Config c = Config.Load(ini);
             if (c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 2) { // a few more gestures, for the picture only
                 List<Zone> z = c.Profiles[0].Zones;
-                z[0].Act["1-double"] = Deed.Key("MediaPlayPause"); z[0].Act["1-edgeleft"] = Deed.Key("BrowserBack"); z[0].Act["2-hold"] = Deed.Key("VolumeMute");
+                Deed thanks = Made(DeedType.Text, "Thanks! Pat"); thanks.Name = "Thanks";
+                Deed mail = Made(DeedType.Open, "mailto:"); mail.Name = "Open email";
+                z[0].Act["1-double"] = Made(DeedType.Popup, "", thanks, mail);
+                z[0].Act["1-edgeleft"] = Made(DeedType.Toggle, "", Deed.Key("MediaPlayPause"), Deed.Key("VolumeMute"));
+                z[0].Act["2-hold"] = Made(DeedType.Steps, "", Made(DeedType.Open, "notepad"), Waits(1000), Made(DeedType.Text, "Hello"));
                 z[2].Act["1-up"] = Deed.Key("VolumeUp"); z[2].Act["1-down"] = Deed.Key("VolumeDown");
             }
             Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();

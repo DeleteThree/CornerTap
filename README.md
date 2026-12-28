@@ -10,7 +10,12 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 
 - **Zones:** draw areas on a picture of your trackpad, then move and resize them.
 - **Gestures:** with one to four fingers: tap, double tap, hold, and swipes left, right, up, down and diagonally. With one finger, also swipes in from the left, right, top or bottom edge.
-- **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause and switching tabs.
+- **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause, switching tabs and the F13 to F24 keys.
+- **Open:** a program, folder, file or web address. Tap a corner to open your email.
+- **Type text:** tap a corner to type your home address.
+- **Steps:** several keys, texts and openings in a row, with pauses between them.
+- **Toggle:** two actions taken in turn. Tap once for YouTube at 2x, tap again for normal speed.
+- **Popup:** a menu of your own choices. Tap for a menu of five saved replies, and pick one.
 - **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
 - **Live view:** see your fingers and the last gesture it detected in the settings window.
 - **Gesture warning:** Settings warns you when a gesture you use clashes with one of Windows' own.
@@ -61,7 +66,12 @@ If that profile has no action for a gesture in that spot, the next matching prof
 - **Holds:** a finger resting on the trackpad can trigger one.
 - **Edge swipes:** the zone has to reach that edge of the trackpad.
 - **Four fingers:** some trackpads cannot report four.
-- **Older versions:** an older CornerTap drops the newer gestures if it saves the settings.
+- **Older versions:** an older CornerTap drops the newer gestures and actions if it saves the settings.
+- **Administrator windows:** Windows blocks typing into windows that run as administrator.
+- **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
+- **Steps:** they stop when the active window changes, including when a step such as Alt+Tab changes it.
+- **Slow programs:** after opening one, you may need a longer pause before the next step.
+- **New lines in typed text:** they are sent as Shift+Enter, which doesn't send the message in most chat apps.
 - **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.
 - **Websites:** these are recognized by window title only, not by address.
 - **Text boxes:** if you're typing, an action that sends a letter will type that letter.
@@ -69,6 +79,8 @@ If that profile has no action for a gesture in that spot, the next matching prof
 ## Privacy
 
 CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. It doesn't record them, and it has no network code. Settings are stored in `CornerTap.ini` next to the app.
+
+Text you save to be typed is plain text in `CornerTap.ini`, its backups and `check.txt`, so don't save passwords. A settings file can make gestures open programs, so don't use one from someone you don't trust.
 
 ## Self-check
 
