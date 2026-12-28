@@ -579,7 +579,7 @@ class Pad {
 // The picture of the trackpad: drag zones to move them, drag edges to resize.
 class PadView : Control {
     public List<Zone> Zones; public int Sel = -1; public Dictionary<IntPtr, Pad> Pads; public ToolTip Tip;
-    List<Zone> cut = new List<Zone>(); Zone tipped; // the zones whose text did not all fit, and the one the tooltip is for
+    List<Zone> cut = new List<Zone>(); string hint = ""; // the zones whose text did not all fit, and the tooltip's text
     public event EventHandler Picked, Edited;
     const int EL = 1, ET = 2, ER = 4, EB = 8, MOVE = 16; const float MinSize = .08f;
     int drag; Point from; Zone orig;
@@ -634,9 +634,10 @@ class PadView : Control {
         foreach (string id in z.Ids()) t.Add(id.Substring(0, 1) + "\u00d7 " + GestureDef.All[GestureDef.Index(id)].Label.ToLowerInvariant() + "  " + KeySender.Show(z.Act[id]));
         return t;
     }
-    void Hint(Zone z) {
-        if (Tip == null || z == tipped) return;
-        tipped = z; Tip.SetToolTip(this, z == null ? "" : string.Join("\n", Lines(z).ToArray()));
+    internal void Hint(Zone z) {
+        string text = z == null ? "" : string.Join("\n", Lines(z).ToArray()); // by text: a zone can be edited
+        if (Tip == null || text == hint) return;
+        hint = text; Tip.SetToolTip(this, text);
     }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Hint(null); }
     protected override void OnPaint(PaintEventArgs e) {
@@ -897,14 +898,15 @@ static class Clipped {
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
-    static Size kept; static bool big; // the window as it was last closed, until the app exits
+    static Size kept; internal static bool big; // the window as it was last closed, until the app exits
+    Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), close = new Button(), gadd = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
     PadView view = new PadView(); TrackBar swipe = new TrackBar(), tap = new TrackBar(); WrapLabel swipeL, tapL, live, warning; CheckBox startup = new CheckBox();
-    ToolTip tip = new ToolTip();
+    internal ToolTip tip = new ToolTip();
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
 
     // A table that sizes to what is in it. A column is as wide as its content (0) or a share of the rest (percent).
@@ -937,7 +939,7 @@ class SettingsForm : Form {
     }
 
     public SettingsForm(Config c, string iniPath, Dictionary<IntPtr, Pad> pads, Action<Config> onSave) {
-        cfg = c.Clone(); ini = iniPath; saved = onSave;
+        cfg = c.Clone(); ini = iniPath; saved = onSave; tip.AutoPopDelay = 30000; // time to read a long list
         SuspendLayout(); Font = UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
@@ -1038,7 +1040,7 @@ class SettingsForm : Form {
         // Sizes from here on are in real pixels.
         using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
         Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
-        MinimumSize = Within(Scaled(960, 660), area);
+        Fit(area);
         Size = Within(kept.IsEmpty ? Scaled(1200, 800) : kept, area);
         if (big) WindowState = FormWindowState.Maximized;
         live.Height = live.GetPreferredSize(new Size(short.MaxValue - 1, 0)).Height; // empty text: one line
@@ -1049,13 +1051,22 @@ class SettingsForm : Form {
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
+    // The smallest size suits the screen the window is on, so Save and Close stay on it.
+    internal void Fit(Size area) {
+        if (area == fitted) return;
+        fitted = area; MinimumSize = Within(Scaled(960, 660), area);
+        if (WindowState == FormWindowState.Normal) Size = Within(Size, area);
+    }
+    protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); Fit(Screen.FromControl(this).WorkingArea.Size); } // also after a move
+    // Back from minimized, as it was before.
+    internal void Restore() { if (WindowState == FormWindowState.Minimized) WindowState = big ? FormWindowState.Maximized : FormWindowState.Normal; }
     // The pad keeps its shape and takes what room there is, in the middle.
     void FitPad() {
         Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
         view.SetBounds((s.Width - w) / 2, (s.Height - h) / 2, w, h);
     }
     // Below this the content scrolls.
-    void MinContent() { content.AutoScrollMinSize = Scaled(900, 460) + new Size(0, warning.Text.Length > 0 ? banner.Height : 0); }
+    void MinContent() { content.AutoScrollMinSize = Scaled(880, 460) + new Size(0, warning.Text.Length > 0 ? banner.Height : 0); }
     // For --check: the window as it would be at z times this display's scale.
     internal void Zoom(float z) {
         k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
@@ -1240,7 +1251,7 @@ class App : Form {
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
         if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { seq.Cancel(); cfg = seq.Cfg = c; }); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
-        ui.Show(); if (ui.WindowState == FormWindowState.Minimized) ui.WindowState = FormWindowState.Normal; ui.Activate();
+        ui.Show(); ui.Restore(); ui.Activate();
     }
     // Blocks the click, pointer movement or scrolling Windows would otherwise make from a zone gesture.
     IntPtr Hook(int code, IntPtr w, IntPtr l) {
@@ -1764,6 +1775,12 @@ class App : Form {
             KeyBox key = Child<KeyBox>(p, "key", Long, 0, 0, 60, 24);
             Expect(s, "a key box grows to show a long text", key.Height > 2 * key.Font.Height ? Faults(p) : key.Size.ToString(), "");
         }
+        using (ToolTip tip = new ToolTip())
+        using (PadView pad = new PadView()) {
+            Zone z = new Zone(); z.Name = "before"; pad.Tip = tip; pad.Hint(z); z.Name = "after"; pad.Hint(z);
+            Expect(s, "an edited zone gets a new tooltip", tip.GetToolTip(pad), "after");
+            pad.Hint(null); Expect(s, "no zone, no tooltip", tip.GetToolTip(pad), "");
+        }
         CheckWindows(s);
     }
     // 120 characters: the word over and over. A word with no space in it gives one unbroken run.
@@ -1813,6 +1830,18 @@ class App : Form {
                 }
                 Resized(f, new Size(900, 600));
                 Expect(s, "Save and Close in a 900x600 window" + at, f.Size.Width + " " + InWindow(f, "save") + " " + InWindow(f, "close"), "900 True True");
+                // 1366 wide, less a vertical scroll bar
+                if (t == 1.5f) Expect(s, "no sideways scrolling at 1366" + at, ((ScrollableControl)f.Controls.Find("content", true)[0]).AutoScrollMinSize.Width <= 1366 - 26 ? "yes" : "no", "yes");
+                Resized(f, new Size(2000, 1200)); f.Fit(new Size(800, 600));
+                Expect(s, "a smaller screen shrinks the window" + at, f.MinimumSize + " " + f.Size, new Size(800, 600) + " " + new Size(800, 600));
+                f.Fit(new Size(4000, 3000));
+                Expect(s, "a larger screen restores the minimum size" + at, f.MinimumSize.ToString(), scaled(960, 660).ToString());
+                bool was = SettingsForm.big;
+                foreach (bool max in new bool[] { true, false }) {
+                    SettingsForm.big = max; f.WindowState = FormWindowState.Minimized; f.Restore();
+                    Expect(s, "back from minimized" + at, f.WindowState.ToString(), max ? "Maximized" : "Normal");
+                }
+                SettingsForm.big = was; Expect(s, "tooltips stay up" + at, f.tip.AutoPopDelay.ToString(), "30000");
             }
             foreach (string id in new string[] { null, "1-tap", "1-edgeright" })
                 using (ActionDialog d = new ActionDialog(z, id))
