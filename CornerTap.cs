@@ -747,10 +747,12 @@ class ActionDialog : Form {
         PerformLayout(); ready = true; Grow();
     }
     // Taller, up to the working area, when the content needs it. Never shorter: that is the user's choice.
-    void Grow() {
+    internal void Grow() {
         int need = middle.Height + bar.Height + Height - ClientSize.Height;
         if (need > Height) Height = Math.Min(need, MaximumSize.Height);
     }
+    // For --check: the dialog as it would be at z times this display's scale.
+    internal void Zoom(float z) { Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Scale(new SizeF(z, z)); }
     void Offer(string name) {
         busy = true; offered = zone.Offers(count.SelectedIndex + 1, old); kind.Items.Clear();
         foreach (GestureDef g in offered) kind.Items.Add(g.Label);
@@ -1054,8 +1056,14 @@ class SettingsForm : Form {
     }
     // Below this the content scrolls.
     void MinContent() { content.AutoScrollMinSize = Scaled(900, 460) + new Size(0, warning.Text.Length > 0 ? banner.Height : 0); }
+    // For --check: the window as it would be at z times this display's scale.
+    internal void Zoom(float z) {
+        k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
+        live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height; TrimLive();
+        shown = null; Rows(); MinContent(); // rows are made at the new scale, as in the app
+    }
     // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
-    void Live(string text) { liveFull = text; TrimLive(); }
+    internal void Live(string text) { liveFull = text; TrimLive(); }
     void TrimLive() {
         if (liveFull == null) return;
         live.Text = liveFull; int n = liveFull.Length;
@@ -1752,22 +1760,75 @@ class App : Form {
             Size free = w.GetPreferredSize(new Size(int.MaxValue, int.MaxValue));
             Expect(s, "an unbounded width gives the text width", free.Width < 1000 && f.PreferredSize.Width < 1000 ? "yes" : free + " " + f.PreferredSize, "yes");
         }
-        using (SettingsForm f = new SettingsForm(Config.Load(""), "", null, delegate { })) // no file: the starter settings
-            Expect(s, "settings window has no layout faults", string.Join("; ", Clipped.Find(f).ToArray()), "");
         using (Panel p = Host(400, 300)) {
             KeyBox key = Child<KeyBox>(p, "key", Long, 0, 0, 60, 24);
             Expect(s, "a key box grows to show a long text", key.Height > 2 * key.Font.Height ? Faults(p) : key.Size.ToString(), "");
         }
-        Zone z = new Zone(); z.R = z.B = 1;
-        foreach (string id in new string[] { "4-tap", "1-edgebottom", "1-edgeleft" }) z.Act[id] = "Ctrl+Alt+Shift+Win+MediaPreviousTrack";
-        foreach (string id in new string[] { null, "4-tap", "1-edgebottom" })
-            using (ActionDialog d = new ActionDialog(z, id)) {
-                string what = id == null ? "add dialog" : "edit dialog for " + id;
-                if (id == null) ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3; // on to 4-tap, for the "Already set" note
-                Expect(s, what + " has no layout faults", string.Join("; ", Clipped.Find(d).ToArray()), "");
-                d.Size = d.MinimumSize; d.PerformLayout();
-                Expect(s, what + " has none at minimum size", string.Join("; ", Clipped.Find(d).ToArray()), "");
+        CheckWindows(s);
+    }
+    // 120 characters: the word over and over. A word with no space in it gives one unbroken run.
+    static string Filled(string word) { StringBuilder b = new StringBuilder(); while (b.Length < 120) b.Append(word); return b.ToString(0, 120); }
+    // The worst settings to lay out: long names everywhere, every gesture, long keys and more clashes than the warning names.
+    static Config Crowded() {
+        const string Keys = "Ctrl+Alt+Shift+Win+MediaPreviousTrack";
+        Config c = new Config();
+        for (int i = 0; i < 2; i++) {
+            Profile p = new Profile(); p.Name = Filled("Wide profile name "); p.InApps = true; p.Apps = Filled("somelongprogramname.exe; "); p.Title = Filled("Window title words ");
+            for (int j = 0; j < 2; j++) {
+                Zone z = new Zone(); z.Name = j == 0 ? Filled("W") : Filled("Wide zone name "); z.R = .8f; z.B = 1; // short of the right edge
+                for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Valid(f + "-" + g.Name)) z.Act[f + "-" + g.Name] = Keys;
+                z.Act["1-tap"] = Filled("Ctrl+Alt+Shift+Win+") + Keys;
+                p.Zones.Add(z);
             }
+            c.Profiles.Add(p);
+        }
+        return c;
+    }
+    // Lays a form out inside a form that is never shown, so the screen's size does not limit it.
+    static Form Unshown(Form f) {
+        Form host = new Form(); f.TopLevel = false; f.MinimumSize = Size.Empty; f.MaximumSize = new Size(8000, 8000); f.WindowState = FormWindowState.Normal;
+        host.Controls.Add(f); return host;
+    }
+    static void Resized(Form f, Size size) { f.Size = size; f.PerformLayout(); }
+    static string Laid(Form f, Size want) { return (f.Size == want ? "" : "size is " + f.Size + "; ") + string.Join("; ", Clipped.Find(f).ToArray()); }
+    static bool InWindow(Form f, string name) {
+        Control c = f.Controls.Find(name, true)[0]; Rectangle r = c.Bounds;
+        for (Control p = c.Parent; p != f; p = p.Parent) r.Offset(p.Location);
+        return f.ClientRectangle.Contains(r);
+    }
+    // Both windows with crowded settings, at each size and at 100%, 125% and 150%.
+    static void CheckWindows(StringBuilder s) {
+        float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
+        Config c = Crowded(); Zone z = c.Profiles[0].Zones[0]; int contacts = Pad.MaxContacts; Pad.MaxContacts = 3; // for the finger note
+        foreach (float t in new float[] { 1f, 1.25f, 1.5f }) {
+            string at = " at " + (int)(t * 100) + "%";
+            Func<int, int, Size> scaled = delegate(int w, int h) { return new Size((int)(w * t), (int)(h * t)); };
+            using (SettingsForm f = new SettingsForm(c, "", null, delegate { }))
+            using (Form host = Unshown(f)) {
+                f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
+                f.Zoom(t / dpi); f.Warn();
+                f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
+                foreach (Size size in new Size[] { scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                    Resized(f, size);                    Expect(s, "settings " + size.Width + "x" + size.Height + at, Laid(f, size), "");
+                }
+                Resized(f, new Size(900, 600));
+                Expect(s, "Save and Close in a 900x600 window" + at, f.Size.Width + " " + InWindow(f, "save") + " " + InWindow(f, "close"), "900 True True");
+            }
+            foreach (string id in new string[] { null, "1-tap", "1-edgeright" })
+                using (ActionDialog d = new ActionDialog(z, id))
+                using (Form host = Unshown(d)) {
+                    string what = id == null ? "add dialog" : "edit dialog for " + id;
+                    d.Zoom(t / dpi);
+                    if (id == null) { // 4-double has the most notes
+                        ((ComboBox)d.Controls.Find("fingers", true)[0]).SelectedIndex = 3; ((ComboBox)d.Controls.Find("gesture", true)[0]).SelectedIndex = 1;
+                    }
+                    Size least = scaled(420, 380), open = scaled(480, 380);
+                    Resized(d, least); Expect(s, what + " at minimum size" + at, Laid(d, least), "");
+                    Resized(d, open); d.Grow(); d.PerformLayout();
+                    Expect(s, what + " at opening size" + at, Laid(d, new Size(open.Width, Math.Max(open.Height, d.Height))), "");
+                }
+        }
+        Pad.MaxContacts = contacts;
     }
     static void Shot(Form f, string path) {
         f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-6000, -6000); f.ShowInTaskbar = false; f.Show(); Application.DoEvents();
