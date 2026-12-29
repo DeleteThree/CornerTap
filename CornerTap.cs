@@ -1934,6 +1934,21 @@ static class Clipped {
     }
 }
 
+// The sidebar's list. A heading row does not take the mouse, and neither does a drag: both would change the profile unasked.
+class SideList : ListBox {
+    internal Predicate<int> Heading;
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x200 && ((long)m.WParam & 1) != 0) return; // a move with the left button down
+        if (m.Msg == 0x201 || m.Msg == 0x203) { // the left button going down
+            long at = (long)m.LParam; int row = IndexFromPoint((short)(at & 0xFFFF), (short)((at >> 16) & 0xFFFF));
+            if (row >= 0 && row < Items.Count && Heading(row)) return;
+        }
+        base.WndProc(ref m);
+    }
+    // For --check: the message as the mouse would bring it.
+    internal void Mouse(int msg, Point at) { Message m = Message.Create(Handle, msg, (IntPtr)(msg == 0x202 ? 0 : 1), (IntPtr)((at.Y << 16) | (at.X & 0xFFFF))); WndProc(ref m); }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
@@ -1941,7 +1956,7 @@ class SettingsForm : Form {
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    ListBox profs = new ListBox(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), close = new Button(), gadd = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
@@ -2124,7 +2139,7 @@ class SettingsForm : Form {
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
         profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
         profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { if (e.Index >= 0 && e.Index < sideRows.Count) e.ItemHeight = Math.Min(255, sideRows[e.Index] < 0 ? Font.Height + 10 : Font.Height * 2 + 10); };
-        profs.DrawItem += DrawSide;
+        profs.DrawItem += DrawSide; profs.Heading = delegate(int row) { return sideRows[row] < 0; };
         Btn(padd, "newprofile", "+ Add");
         tunelink.Name = "tuninglink"; tunelink.Text = "Tuning && log"; tunelink.AutoSize = true; tunelink.Anchor = AnchorStyles.Left; tunelink.Margin = new Padding(3, 10, 3, 6);
         startup.Name = "startup"; startup.Text = "Start CornerTap when I\nsign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left | AnchorStyles.Right; startup.MaximumSize = new Size(200, 0);
@@ -2143,7 +2158,7 @@ class SettingsForm : Form {
         Colour();
 
         profs.SelectedIndexChanged += delegate { if (!loading) PickRow(); };
-        profs.MouseClick += delegate { if (profs.SelectedIndex >= 0 && sideRows[profs.SelectedIndex] >= 0) Page(false); }; // also the one already chosen
+        profs.MouseClick += delegate(object s, MouseEventArgs e) { SideClick(e.Location); };
         profs.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) Page(false); };
         profs.MouseMove += delegate(object s, MouseEventArgs e) { SideTip(profs.IndexFromPoint(e.Location)); };
         tunelink.LinkClicked += delegate { Page(true); };
@@ -2254,15 +2269,22 @@ class SettingsForm : Form {
                 sideRows.Add(i); profs.Items.Add(Nm(cfg.Profiles[i].Name)); if (i == pi) sideAt = sideRows.Count - 1;
             }
         }
-        profs.SelectedIndex = sideAt; if (top < profs.Items.Count) profs.TopIndex = top;
+        if (top < profs.Items.Count) profs.TopIndex = top; // first, so that choosing the row can still bring it into view
+        profs.SelectedIndex = sideAt;
         profs.EndUpdate(); loading = was;
     }
-    // A heading cannot be chosen: the choice goes on past it, or stays where it was.
+    // A click on a profile shows its page, also on the one already chosen.
+    internal void SideClick(Point at) {
+        int row = profs.IndexFromPoint(at);
+        if (row >= 0 && row < sideRows.Count && sideRows[row] >= 0 && profs.GetItemRectangle(row).Contains(at)) Page(false);
+    }
+    // The keys cannot choose a heading: the choice goes on past it, or stays where it was. The list keeps the mouse off headings.
     void PickRow() {
         int row = profs.SelectedIndex; if (row < 0) return;
         if (sideRows[row] < 0) {
             int next = row > sideAt ? row + 1 : row - 1;
-            if (next < 0 || next >= sideRows.Count) next = sideAt;
+            if (next < 0) next = 1; // Home or Page Up: the first profile, under the first heading
+            if (next >= sideRows.Count) next = sideAt;
             loading = true; profs.SelectedIndex = next; loading = false; row = next;
             if (row < 0) return;
         }
@@ -3897,7 +3919,20 @@ class App : Form {
             Expect(s, "profiles are grouped by kind", rows(), "All apps,B,D,Apps,A,C");
             string seen = "";
             foreach (int row in new int[] { 1, 2, 3, 4, 5, 3, 0 }) { side.SelectedIndex = row; seen += name.Text; } // 0 and 3 are headings
-            Expect(s, "headings are passed over", seen, "BDAACDD");
+            Expect(s, "headings are passed over", seen, "BDAACDB");
+            // The mouse: rows are B (1), D (2), heading (3), A (4).
+            SideList list = (SideList)side; list.Dock = DockStyle.None; list.Size = new Size(300, 600); f.Page(false);
+            Func<int, Point> middle = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Y + b.Height / 2); };
+            Func<int, string> click = delegate(int row) {
+                f.Page(true); list.Mouse(0x201, middle(row)); list.Mouse(0x202, middle(row)); f.SideClick(middle(row));
+                return name.Text + (Clipped.Shown(f.Controls.Find("content", true)[0]) ? " profile" : " tuning");
+            };
+            Expect(s, "a click picks a profile", click(2), "D profile");
+            Expect(s, "a click on the second heading changes nothing", click(3), "D tuning");
+            Expect(s, "a click on the first heading changes nothing", click(0), "D tuning");
+            f.Page(true); list.Mouse(0x201, middle(2)); list.Mouse(0x200, middle(4));
+            Expect(s, "a drag picks nothing more", name.Text + " " + side.SelectedIndex, "D 2");
+            list.Mouse(0x202, middle(4));
             f.Save();
             Expect(s, "grouping keeps the saved order", saved.Text() == c.Text() ? "same" : saved.Text(), "same");
             Expect(s, "profile settings start closed", Clipped.Shown(panel).ToString(), "False");
