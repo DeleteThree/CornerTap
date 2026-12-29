@@ -1411,7 +1411,13 @@ class ActionDialog : Form {
         zone = z; old = id; read = windows;
         string start = id;
         if (start == null) { GestureDef free = z.Offers(1, null).Find(delegate(GestureDef g) { return !z.Act.ContainsKey("1-" + g.Name) && Conflicts.Blocker("1-" + g.Name, read) == null; }); start = "1-" + (free == null ? "tap" : free.Name); }
-        Build(id == null ? null : z.Act[id], Place.Gesture, id == null ? "Add gesture" : "Edit gesture", start);
+        Deed had = null; if (id != null) z.Act.TryGetValue(id, out had); // id may have no action yet
+        Build(had, Place.Gesture, had == null ? "Add gesture" : "Edit gesture", start);
+    }
+    // Opens on this type. No effect if the action is of that type already.
+    internal void StartAt(DeedType t) {
+        int i = allowed.IndexOf(t); if (i < 0 || i == types.SelectedIndex) return;
+        types.SelectedIndex = i; ActiveControl = t == DeedType.Key ? box : t == DeedType.Open ? target : t == DeedType.Text ? typed : (Control)types;
     }
     // An action inside another. named: a popup choice, which has a name in the menu.
     public ActionDialog(Deed start, Place place, string title, bool named) { this.named = named; Build(start, place, title, null); }
@@ -1875,6 +1881,8 @@ class DarkCombo : ComboBox {
             catch (Exception) { return IntPtr.Zero; }
         }
     }
+    string shows; // the closed box's text, when it is not just the chosen entry's
+    internal string Shows { get { return shows; } set { if (shows == value) return; shows = value; Invalidate(); } }
     // What a confirmed pick does.
     internal void Confirm(int index) { SelectedIndex = index; Picked(); }
     void Picked() { if (Chosen != null) Chosen(this, EventArgs.Empty); }
@@ -1928,7 +1936,7 @@ class DarkCombo : ComboBox {
         Graphics g = e.Graphics; Color fore = Enabled ? Theme.Text : Theme.Greyed;
         g.Clear(Theme.Field);
         int arrow = SystemInformation.VerticalScrollBarWidth, x = Width - arrow / 2 - 3, y = Height / 2, s = Math.Max(3, arrow / 5);
-        Write(g, SelectedIndex >= 0 ? GetItemText(SelectedItem) : "", new Rectangle(4, 0, Math.Max(0, Width - arrow - 8), Height), fore);
+        Write(g, shows ?? (SelectedIndex >= 0 ? GetItemText(SelectedItem) : ""),new Rectangle(4, 0, Math.Max(0, Width - arrow - 8), Height), fore);
         using (Pen p = new Pen(fore, Math.Max(1f, arrow / 11f))) g.DrawLines(p, new Point[] { new Point(x - s, y - s / 2), new Point(x, y + s / 2), new Point(x + s, y - s / 2) });
         int ring = Focused ? 2 : 1;
         ControlPaint.DrawBorder(g, ClientRectangle, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid,
@@ -2084,6 +2092,58 @@ class SideList : ListBox {
     internal void Mouse(int msg, Point at) { Message m = Message.Create(Handle, msg, (IntPtr)(msg == 0x202 ? 0 : 1), (IntPtr)((at.Y << 16) | (at.X & 0xFFFF))); WndProc(ref m); }
 }
 
+// The gesture rows lay themselves out. Tables inside tables take seconds to lay out this many controls.
+// Its children one under the other, or side by side in equal shares. As high as they need.
+class Stack : Panel {
+    public bool Across;
+    public Stack(string name) { Name = name; Margin = Padding.Empty; Anchor = AnchorStyles.Left | AnchorStyles.Right; }
+    int Arrange(int width, bool place) {
+        int y = 0, i = 0, high = 0;
+        foreach (Control c in Controls) {
+            if (!Clipped.Shown(c)) continue;
+            int x = Across ? width * i / Controls.Count : 0, w = Math.Max(0, (Across ? width * (i + 1) / Controls.Count - x : width) - c.Margin.Horizontal); i++;
+            Size want = c.GetPreferredSize(new Size(Math.Max(1, w), 0));
+            if (place) c.SetBounds(x + c.Margin.Left, y + c.Margin.Top, (c.Anchor & AnchorStyles.Right) != 0 ? w : Math.Min(w, want.Width), want.Height);
+            if (Across) high = Math.Max(high, want.Height + c.Margin.Vertical); else y += want.Height + c.Margin.Vertical;
+        }
+        return Across ? high : y;
+    }
+    public override Size GetPreferredSize(Size proposed) {
+        int w = proposed.Width <= 1 || proposed.Width >= short.MaxValue ? Width : proposed.Width;
+        return new Size(w, Arrange(w, false));
+    }
+    protected override void OnLayout(LayoutEventArgs e) { int h = Arrange(ClientSize.Width, true); if (Height != h) Height = h; }
+}
+
+// One gesture's line in the settings window: diagram, name, drop-down and Edit, and under them why it is restricted.
+// Made once, then moved between the columns.
+class GestureRow : Panel {
+    public string Id, Items; // Items: what the drop-down was last filled for
+    public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
+    public DarkCombo Choice = new DarkCombo(); public Button Edit = new Button(); public Color Ink;
+    public int MarkRoom = 40, EditRoom = 50; // the first and last column
+    int Arrange(int width, bool place) {
+        int rest = Math.Max(0, width - MarkRoom - EditRoom), named = rest * 45 / 100, inner = Math.Max(1, named - Title.Margin.Horizontal);
+        Size title = new Size(inner, Title.GetPreferredSize(new Size(inner, 0)).Height), edit = Edit.GetPreferredSize(Size.Empty);
+        int high = Math.Max(Math.Max(Mark.Height + Mark.Margin.Vertical, title.Height + Title.Margin.Vertical), Math.Max(Choice.Height + Choice.Margin.Vertical, edit.Height + Edit.Margin.Vertical));
+        if (place) {
+            Mark.Location = new Point(0, (high - Mark.Height) / 2);
+            Title.SetBounds(MarkRoom + Title.Margin.Left, (high - title.Height) / 2, title.Width, title.Height);
+            Choice.SetBounds(MarkRoom + named + Choice.Margin.Left, (high - Choice.Height) / 2, Math.Max(0, rest - named - Choice.Margin.Horizontal), Choice.Height);
+            Edit.SetBounds(MarkRoom + rest + Edit.Margin.Left, (high - edit.Height) / 2, edit.Width, edit.Height);
+        }
+        if (!Clipped.Shown(Why)) return high;
+        int wide = Math.Max(1, width - MarkRoom - Why.Margin.Horizontal), why = Why.GetPreferredSize(new Size(wide, 0)).Height;
+        if (place) { Why.SetBounds(MarkRoom + Why.Margin.Left, high, wide, why); Warn.Location = new Point(Math.Max(0, MarkRoom - Warn.Width - Mark.Margin.Right), high); }
+        return high + Math.Max(why, Clipped.Shown(Warn) ? Warn.Height : 0) + Why.Margin.Vertical;
+    }
+    public override Size GetPreferredSize(Size proposed) {
+        int w = proposed.Width <= 1 || proposed.Width >= short.MaxValue ? Width : proposed.Width;
+        return new Size(w, Arrange(w, false));
+    }
+    protected override void OnLayout(LayoutEventArgs e) { int h = Arrange(ClientSize.Width, true); if (Height != h) Height = h; }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
@@ -2092,8 +2152,13 @@ class SettingsForm : Form {
     internal Func<string, object> Read = Conflicts.Read;
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ContextMenuStrip zonemenu; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), gadd = new Button();
-    Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
+    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
+    Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
+    // The gesture rows. placed: the zone they are arranged for. The columns: taps, swipes, then the same two under More gestures.
+    Dictionary<string, GestureRow> gestures = new Dictionary<string, GestureRow>(); Stack[] columns = new Stack[4]; Stack more = new Stack("more"), common, extra; Label reported;
+    RadioButton[] switches = new RadioButton[4]; Zone placed; bool moreOpen; int moreFingers = 1; string arranged;
+    internal Zone Selected { get { return placed; } } // for --check
+    internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     TableLayoutPanel main, first, zonebar, empty, gesturearea; Label emptytext; bool renaming; string oldName; bool dirtyBefore;
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
@@ -2253,10 +2318,10 @@ class SettingsForm : Form {
         Line(zonebar, 0, Caption("zonecaption", "Zone"), zones, name, add, zmenu);
 
         gesturearea = Filled("gesturearea", 2, 1, 100);
-        TableLayoutPanel head = Grid("gesturehead", 100, 0); Line(head, 0, Caption("gesturescaption", "Gestures in this zone"), Btn(gadd, "addgesture", "Add gesture"));
-        Across(gesturearea, 0, head);
+        Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
         rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
-        list = Grid("gesturelist", 100); list.Dock = DockStyle.Top; rows.Controls.Add(list);
+        list.Dock = DockStyle.Top; rows.Controls.Add(list);
+        MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
         Across(gesturearea, 1, rows);
 
         banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
@@ -2317,8 +2382,8 @@ class SettingsForm : Form {
         title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; FillSide(); Dirty(); };
         pick.Click += delegate { PickApp(); };
 
-        view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); Rows(); };
-        gadd.Click += delegate { EditGesture(null); };
+        view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
+        moregestures.Click += delegate { moreOpen = !moreOpen; MoreShown(); };
         zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
         name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; tip.SetToolTip(zones, Nm(Cur.Name)); Dirty(); };
         EventHandler newZone = delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
@@ -2359,7 +2424,7 @@ class SettingsForm : Form {
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height;
         live.SizeChanged += delegate { TrimLive(); };
         Live("Touch the trackpad to see your fingers here. No actions are sent while this window is in front.");
-        ready = true; Rows(); Warn(); MinContent();
+        ready = true; SizeRows(); Lay(true); Rows(); Warn(); MinContent();
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
@@ -2397,7 +2462,7 @@ class SettingsForm : Form {
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
         base.OnSystemColorsChanged(e); if (sidebar == null) return;
-        Colour(); shown = null; Rows(); Invalidate(true);
+        Colour(); Sync(); Invalidate(true);
     }
     static void Triangle(Graphics g, Size s) {
         float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -2475,7 +2540,7 @@ class SettingsForm : Form {
     internal void Zoom(float z) {
         k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height; TrimLive();
-        shown = null; Rows(); FillSide(); MinContent(); // rows are made at the new scale, as in the app
+        SizeRows(); FillSide(); MinContent(); // rows are sized at the new scale, as in the app
     }
     // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
     internal void Live(string text) { liveFull = text; TrimLive(); }
@@ -2494,6 +2559,7 @@ class SettingsForm : Form {
         warning.Text = text.Length == 0 || first == Conflicts.Unknown || first == Conflicts.Scroll ? first : "Windows also uses some of your gestures.";
         banner.Visible = text.Length > 0; fullWarning = full;
         tip.SetToolTip(warning, full);
+        Sync(); // the rows too: what Windows uses may have changed
         MinContent();
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
@@ -2534,48 +2600,184 @@ class SettingsForm : Form {
         if (restore && name.Text != oldName) { name.Text = oldName; dirty = dirtyBefore; save.Enabled = dirty; }
         zones.Visible = true; name.Visible = false;
     }
-    // The list of gestures in the selected zone. Made again only when what it shows has changed.
+    // The gesture rows. Every valid gesture has one, made once. The common ones, and those the zone already uses, are on show; the rest are under More gestures.
+    static readonly string[] CommonTaps = { "1-tap", "1-double", "1-hold", "2-tap", "3-tap", "4-tap" };
+    static readonly string[] CommonSwipes = { "1-left", "1-right", "1-up", "1-down", "1-edgeleft", "1-edgeright", "1-edgetop", "1-edgebottom" };
+    static readonly DeedType[] Kinds = { DeedType.Key, DeedType.Text, DeedType.Open, DeedType.Steps, DeedType.Toggle, DeedType.Popup };
+    static readonly string[] KindNames = { "Key or shortcut...", "Type text...", "Open...", "Steps...", "Toggle...", "Popup..." };
+    static readonly string[] HoldNames = { "Hold left button", "Hold right button", "Hold middle button" };
+    static readonly string[] HoldValues = { "left", "right", "middle" };
+    const string OpenSettings = "Open touchpad settings";
+    // Taps go in the first column; swipes and edges in the second.
+    internal static int Column(string id) { return GestureDef.KindOf(id) <= GKind.Roll ? 0 : 1; }
+    // Where each gesture's row goes for this zone: taps, swipes and edges, More gestures.
+    internal static List<string>[] Places(Zone z) {
+        List<string>[] p = { new List<string>(CommonTaps), new List<string>(CommonSwipes), new List<string>() };
+        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) {
+            string id = f + "-" + g.Name;
+            if (!GestureDef.Fits(g.Kind, f) || p[0].Contains(id) || p[1].Contains(id)) continue;
+            p[z != null && z.Act.ContainsKey(id) ? Column(id) : 2].Add(id);
+        }
+        return p;
+    }
+    void MakeRows() {
+        common = new Stack("gesturecolumns"); extra = new Stack("morecolumns"); common.Across = extra.Across = true;
+        for (int i = 0; i < 4; i++) { columns[i] = new Stack("column" + i); columns[i].TabIndex = i % 2; (i < 2 ? common : extra).Controls.Add(columns[i]); }
+        more.Visible = false;
+        TableLayoutPanel head = Grid("morehead", 0, 0, 0, 0, 100);
+        for (int i = 0; i < 4; i++) {
+            int n = i + 1; RadioButton r = switches[i] = new RadioButton(); r.Name = "morefingers" + n; r.Text = n == 1 ? "1 finger" : n + " fingers"; r.AutoSize = true; r.Anchor = AnchorStyles.Left; r.Checked = n == moreFingers;
+            r.CheckedChanged += delegate { if (r.Checked) { moreFingers = n; MoreShown(); } };
+            head.Controls.Add(r, i, 0);
+        }
+        reported = Wrap("fingersreported", ""); reported.AutoSize = false;
+        more.Controls.Add(head); more.Controls.Add(reported); more.Controls.Add(extra);
+        Btn(moregestures, "moregestures", "More gestures \u25be");
+        list.Controls.Add(common); list.Controls.Add(moregestures); list.Controls.Add(more);
+        common.TabIndex = 0; moregestures.TabIndex = 1; more.TabIndex = 2;
+        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, f)) MakeRow(f + "-" + g.Name);
+        Arrange(null);
+    }
+    void MakeRow(string id) {
+        GestureRow r =new GestureRow(); r.Id = id; gestures[id] = r;
+        r.Name = "gesture-" + id; r.Margin = Padding.Empty; r.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        r.Mark.Name = "mark-" + id;
+        r.Mark.Paint += delegate(object s, PaintEventArgs e) { PadView.DrawMark(e.Graphics, r.Mark.ClientRectangle, id, r.Ink); };
+        string label = GestureDef.All[GestureDef.Index(id)].Label;
+        r.Title = Wrap("gesturename-" + id, id[0] == '1' ? label : id[0] + "-finger " + label.ToLowerInvariant());
+        Names(r.Choice, "action-" + id); r.Choice.ConfirmOnly = true; r.Choice.TabIndex = 0;
+        r.Choice.Chosen += delegate { Choose(r); };
+        Btn(r.Edit, "edit-" + id, "Edit"); r.Edit.TabIndex = 1;
+        r.Edit.Click += delegate { Edit(r.Id, null); };
+        r.Warn.Name = "warn-" + id;
+        r.Warn.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, r.Warn.ClientSize); };
+        r.Why = Wrap("why-" + id, ""); r.Title.AutoSize = r.Why.AutoSize = false; // the row gives them their size
+        r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Edit, r.Warn, r.Why });
+        EventHandler picks = delegate { view.Gesture = id; };
+        r.Enter += picks; r.Click += picks; r.Mark.Click += picks; r.Title.Click += picks;
+    }
+    // Sizes that the form's own scaling does not give.
+    void SizeRows() {
+        Lay(false);
+        foreach (GestureRow r in gestures.Values) {
+            r.Mark.Size = new Size((int)(34 * k), (int)(24 * k)); r.Mark.Margin = new Padding(0, 0, (int)(6 * k), 0);
+            r.Warn.Size = new Size((int)(16 * k), (int)(16 * k));
+            r.MarkRoom = (int)(40 * k); r.EditRoom = r.Edit.GetPreferredSize(Size.Empty).Width + r.Edit.Margin.Horizontal;
+            r.Margin = new Padding(0, 0, (int)(8 * k), (int)(4 * k));
+        }
+        Sync(); Lay(true);
+    }
+    // Holds the rows' layout back while much changes, then lays them out once, from the inside out.
+    void Lay(bool on) {
+        List<Control> all = new List<Control>(); foreach (GestureRow r in gestures.Values) all.Add(r);
+        all.AddRange(columns); all.AddRange(new Control[] { common, extra, more, list });
+        foreach (Control c in all) if (on) c.ResumeLayout(false); else c.SuspendLayout();
+        if (on) foreach (Control c in all) c.PerformLayout();
+    }
+    // Puts each row in its column for this zone. Only when a zone is selected: no row moves while it is being edited.
+    void Arrange(Zone z) {
+        List<string>[] p = Places(z);
+        rows.AutoScrollPosition = Point.Empty;
+        string places = string.Join(",", p[0].ToArray()) + "|" + string.Join(",", p[1].ToArray());
+        if (places == arranged) return; // the same rows as before: nothing to move
+        arranged = places;
+        Lay(false);
+        for (int i = 0; i < 4; i++) {
+            columns[i].Controls.Clear();
+            if (i < 2) columns[i].Controls.Add(Caption("column-title" + i, i == 0 ? "Taps" : "Swipes and edges"));
+        }
+        for (int where = 0; where < 3; where++) foreach (string id in p[where]) {
+            Stack to = columns[where < 2 ? where : 2 + Column(id)];
+            GestureRow r = gestures[id]; r.Visible = true; r.TabIndex = to.Controls.Count; to.Controls.Add(r);
+        }
+        MoreShown(); Lay(true);
+    }
+    // More gestures: open or closed, and the rows of the chosen number of fingers.
+    void MoreShown() {
+        more.Visible = moreOpen; moregestures.Text = moreOpen ? "More gestures \u25b4" : "More gestures \u25be";
+        for (int i = 2; i < 4; i++) foreach (Control row in columns[i].Controls) row.Visible = row.Name[8] - '0' == moreFingers; // "gesture-" and the id
+    }
+    // The rows of the selected zone.
     void Rows() {
         if (!ready) return;
-        Zone z = view.Sel >= 0 ? Cur : null; gadd.Enabled = z != null;
-        List<string> ids = z == null ? new List<string>() : z.Ids();
-        StringBuilder now = new StringBuilder(z == null ? "-" : "+"); foreach (string id in ids) now.Append(id + "=" + z.Act[id].Details() + "|" + z.Warning(id) + "\n");
-        if (now.ToString() == shown) return;
-        shown = now.ToString();
-        int scroll = -rows.AutoScrollPosition.Y;
-        rows.AutoScrollPosition = Point.Empty;
-        rows.SuspendLayout(); list.SuspendLayout();
-        while (list.Controls.Count > 0) {
-            Control old = list.Controls[0];
-            foreach (Control part in old.Controls) tip.SetToolTip(part, null);
-            old.Dispose();
-        }
-        if (z != null && ids.Count == 0) list.Controls.Add(Wrap("nogestures", "No gestures yet."));
-        foreach (string each in ids) {
-            string id = each, warn = z.Warning(id), full = z.Act[id].Label();
-            TableLayoutPanel item = Grid("gesture-" + id, 0, 45, 55, 0, 0); item.Margin = new Padding(0, 0, 0, (int)(2 * k)); // one line each
-            Button edit = new Button(), remove = new Button();
-            // Later, because either one disposes the button that was clicked.
-            edit.Click += delegate { BeginInvoke(new MethodInvoker(delegate { EditGesture(id); })); };
-            remove.Click += delegate { BeginInvoke(new MethodInvoker(delegate { if (Cur.Act.Remove(id)) { Rows(); Dirty(); } })); };
-            WrapLabel action = Wrap("action-" + id, full); action.ForeColor = Theme.Accent;
-            if (full.Length > 120) { action.Text = Deed.Cut(full, 120); action.Tag = "ellipsis"; }
-            if (full.Length > 120 || z.Act[id].Type != DeedType.Key) tip.SetToolTip(action, z.Act[id].Details());
-            Line(item, 0, Caption("count-" + id, id.Substring(0, 1) + "\u00d7"), Wrap("gesturename-" + id, GestureDef.All[GestureDef.Index(id)].Label), action, Btn(edit, "edit-" + id, "Edit"), Btn(remove, "remove-" + id, "Remove"));
-            if (warn != null) { WrapLabel w = Wrap("edge-" + id, warn); w.ForeColor = Theme.Secondary; Across(item, 1, w); }
-            Theme.Apply(item); list.Controls.Add(item);
-        }
-        list.ResumeLayout(true); rows.ResumeLayout(true);
-        rows.AutoScrollPosition = new Point(0, scroll);
+        Zone z = view.Sel >= 0 ? Cur : null;
+        if (z != placed) { placed = z; view.Gesture = null; if (z != null) Arrange(z); }
+        Sync();
     }
-    void EditGesture(string old) {
-        Zone z = Cur;
-        using (ActionDialog d = new ActionDialog(z, old, Read)) {
-            if (d.ShowDialog(this) != DialogResult.OK) return;
-            if (old != null) z.Act.Remove(old);
+    // What each row shows. Nothing is made or moved here, so the focus stays where it is.
+    void Sync() {
+        if (!ready || placed == null) return;
+        Lay(false);
+        reported.Visible = Pad.MaxContacts > 0; reported.Text = "This trackpad reports up to " + Pad.MaxContacts + " fingers.";
+        foreach (GestureRow r in gestures.Values) {
+            Deed set; placed.Act.TryGetValue(r.Id, out set);
+            string blocker = Conflicts.Blocker(r.Id, Read), edge = placed.Warning(r.Id);
+            string why = blocker == null ? edge : edge == null ? "Used by Windows" : edge + ". Used by Windows";
+            bool off = set == null && why != null, blocked = set == null && blocker != null && edge == null;
+            r.Title.ForeColor = off ? Theme.Greyed : Theme.Text;
+            r.Choice.Enabled = set != null || edge == null;
+            Fill(r, blocked ? blocker : null);
+            int at = -1;
+            if (!blocked) {
+                if (set == null) at = 0;
+                else if (set.Type == DeedType.Key) { at = Preset(set.Value); at = at < 0 ? r.Choice.Items.IndexOf(KindNames[0]) : r.Choice.Items.IndexOf(KeySender.Presets[at, 0]); }
+                else if (set.Type == DeedType.HoldButton) { int h = Array.IndexOf(HoldValues, set.Value); if (h >= 0) at = r.Choice.Items.IndexOf(HoldNames[h]); }
+                else { int t = Array.IndexOf(Kinds, set.Type); if (t >= 0) at = r.Choice.Items.IndexOf(KindNames[t]); }
+            }
+            if (!r.Choice.DroppedDown) r.Choice.SelectedIndex = at;
+            r.Choice.Shows = set == null ? "Nothing" : set.Label();
+            tip.SetToolTip(r.Choice, set != null ? set.Details() : blocked ? "In Windows, turn off \"" + blocker + "\"." : "");
+            r.Choice.AccessibleName = GestureDef.Full(r.Id); r.Choice.AccessibleDescription = why ?? "";
+            r.Edit.Visible = set != null && !Listed(r.Id, set);
+            r.Why.Text = why ?? ""; r.Why.Visible = why != null; r.Why.ForeColor = Theme.Secondary;
+            r.Warn.Visible = set != null && why != null;
+            r.Ink = off ? Theme.Greyed : set != null ? Theme.Accent : Theme.Secondary; r.Mark.Invalidate(); r.Warn.Invalidate();
+        }
+        Lay(true);
+    }
+    // The preset that sends these keys, or -1. F13 to F24 are not listed.
+    static int Preset(string keys) {
+        for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { if (KeySender.Presets[i, 1] == keys) return i; if (KeySender.Presets[i, 0] == "Screenshot") break; }
+        return -1;
+    }
+    // True if the drop-down has this very action as an entry, so there is nothing to edit.
+    static bool Listed(string id, Deed d) {
+        if (d.Type == DeedType.Key) return Preset(d.Value) >= 0;
+        return d.Type == DeedType.HoldButton && GestureDef.KindOf(id) == GKind.Hold;
+    }
+    // The drop-down's entries. blocker: the Windows setting in the way of a row with no action.
+    void Fill(GestureRow r, string blocker) {
+        string what = blocker ?? "";
+        if (r.Items == what) return;
+        r.Items = what; r.Choice.Items.Clear();
+        if (blocker != null) { r.Choice.Items.Add("Turn off \"" + blocker + "\""); r.Choice.Items.Add(OpenSettings); return; }
+        r.Choice.Items.Add("Nothing"); r.Choice.Items.AddRange(KindNames);
+        if (GestureDef.KindOf(r.Id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
+        for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
+    }
+    // A drop-down entry was picked.
+    void Choose(GestureRow r) {
+        string pick = r.Choice.SelectedItem as string; Zone z = placed; if (pick == null || z == null) return;
+        if (r.Items != "") { if (pick == OpenSettings) OpenTouchpad(); Sync(); return; } // used by Windows: nothing to set
+        int type = Array.IndexOf(KindNames, pick), hold = Array.IndexOf(HoldNames, pick);
+        if (type >= 0) { Edit(r.Id, Kinds[type]); return; }
+        Deed had, now = null; z.Act.TryGetValue(r.Id, out had);
+        if (hold >= 0) { now = new Deed(); now.Type = DeedType.HoldButton; now.Value = HoldValues[hold]; }
+        else for (int i = 0; i < KeySender.Presets.GetLength(0); i++) if (KeySender.Presets[i, 0] == pick) now = Deed.Key(KeySender.Presets[i, 1]);
+        if (now == null) { if (z.Act.Remove(r.Id)) Dirty(); }
+        else if (had == null || had.Type != now.Type || had.Value != now.Value) { z.Act[r.Id] = now; Dirty(); }
+        Sync();
+    }
+    // The action dialog for one gesture. Cancel changes nothing.
+    void Edit(string id, DeedType? start) {
+        Zone z = placed; if (z == null) return;
+        using (ActionDialog d = new ActionDialog(z, id, Read)) {
+            if (start != null) d.StartAt(start.Value);
+            if (Editor(d) != DialogResult.OK) { Sync(); return; } // the drop-down goes back
+            if (d.Id != id) z.Act.Remove(id);
             z.Act[d.Id] = d.Result;
         }
-        Fill(view.Sel); Dirty();
+        Dirty();
     }
     void PickApp() {
         ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> running = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -3801,6 +4003,7 @@ class App : Form {
         CheckMouseSettings(s, outPath);
         CheckTheme(s);
         CheckPicture(s);
+        CheckRows(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -3809,6 +4012,109 @@ class App : Form {
         return 0.2126 * part(c.R) + 0.7152 * part(c.G) + 0.0722 * part(c.B);
     }
     static double Contrast(Color a, Color b) { double x = Light(a), y = Light(b); return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05); }
+    // The gesture rows: one for every gesture, what each drop-down does, and what Windows or the zone's edges take away.
+    static void CheckRows(StringBuilder s) {
+        Zone none = new Zone(), some = new Zone(); some.Act["2-double"] = Deed.Key("A"); some.Act["3-left"] = Deed.Key("B"); some.Act["1-tap"] = Deed.Key("C");
+        List<string>[] p = SettingsForm.Places(none), q = SettingsForm.Places(some);
+        Expect(s, "rows in an empty zone", p[0].Count + " " + p[1].Count + " " + p[2].Count, "6 8 40");
+        Expect(s, "set uncommon gestures join the common rows", q[0].Count + " " + q[1].Count + " " + q[2].Count + " " + q[0][6] + " " + q[1][8], "7 9 38 2-double 3-left");
+        List<string> all = new List<string>(); foreach (List<string> l in q) all.AddRange(l);
+        Expect(s, "no gesture is placed twice", all.Count + " " + new HashSet<string>(all).Count, "54 54");
+
+        Config c = new Config(); Profile pr = new Profile(); pr.Name = "P"; Zone z = new Zone(); z.R = .8f; z.B = 1; // short of the right edge
+        z.Act["2-double"] = Deed.Key("A"); z.Act["2-tap"] = Deed.Key("Ctrl+F24"); pr.Zones.Add(z); c.Profiles.Add(pr);
+        Func<Control, bool> open = delegate(Control x) { for (; !(x is SettingsForm); x = x.Parent) if (!Clipped.Shown(x)) return false; return true; };
+        Action<Action<SettingsForm, Func<string, Control>>> with = delegate(Action<SettingsForm, Func<string, Control>> act) {
+            using (SettingsForm f = new SettingsForm(c, "", null, delegate { }))
+            using (Form host = Unshown(f)) {
+                f.Read = Only(); f.Warn();
+                act(f, delegate(string n) { return f.Controls.Find(n, true)[0]; });
+            }
+        };
+        Func<Func<string, Control>, string, DarkCombo> box = delegate(Func<string, Control> get, string id) { return (DarkCombo)get("action-" + id); };
+        Action<DarkCombo, string> pick = delegate(DarkCombo d, string item) { d.Confirm(d.Items.IndexOf(item)); };
+        Func<SettingsForm, string, string> has = delegate(SettingsForm f, string id) { Deed d; return f.Selected.Act.TryGetValue(id, out d) ? d.Type + " " + d.Value : "none"; };
+
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            int once = 0; for (int n = 1; n <= 4; n++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n) && f.Controls.Find("action-" + n + "-" + g.Name, true).Length == 1) once++;
+            Expect(s, "every gesture has one row", once.ToString(), "54");
+            Expect(s, "a set uncommon gesture shows with More closed", open(get("action-2-double")) + " " + open(get("action-2-hold")), "True False");
+            Expect(s, "the closed box names the action", box(get, "2-double").Shows + "|" + box(get, "1-tap").Shows, "A|Nothing");
+            Expect(s, "Edit is for what the list does not have", Clipped.Shown(get("edit-2-double")) + " " + Clipped.Shown(get("edit-2-tap")) + " " + Clipped.Shown(get("edit-1-tap")), "True True False");
+            DarkCombo hold = box(get, "1-hold");
+            Expect(s, "mouse holds are for holds only", hold.Items.Contains("Hold left button") + " " + box(get, "1-tap").Items.Contains("Hold left button") + " " + hold.Items[hold.Items.Count - 1], "True False Screenshot");
+            Expect(s, "a row's screen reader name", box(get, "2-double").AccessibleName, "Two fingers, double tap");
+            Expect(s, "nothing to save yet", get("save").Enabled.ToString(), "False");
+            foreach (string id in new string[] { "1-tap", "2-double" }) {
+                DarkCombo d = box(get, id); IntPtr h = d.Handle; int at = d.SelectedIndex; string before = has(f, id);
+                Send(h, 0x100, (IntPtr)(int)Keys.Down, IntPtr.Zero); Send(h, 0x20A, (IntPtr)(-120 << 16), IntPtr.Zero);
+                Expect(s, "arrows and wheel leave the closed " + id + " alone", (d.SelectedIndex == at) + " " + (has(f, id) == before), "True True");
+            }
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            Control row = get("gesture-1-tap").Parent; pick(box(get, "1-tap"), "Left click");
+            Expect(s, "a preset sets the gesture", has(f, "1-tap") + " " + get("save").Enabled + " " + (get("gesture-1-tap").Parent == row) + " " + Clipped.Shown(get("edit-1-tap")), "Key LButton True True False");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            pick(box(get, "2-double"), "Nothing");
+            Expect(s, "Nothing removes, and the row stays", has(f, "2-double") + " " + get("save").Enabled + " " + open(get("action-2-double")), "none True True");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            pick(box(get, "1-hold"), "Hold right button");
+            Expect(s, "a mouse hold sets the gesture", has(f, "1-hold") + " " + get("save").Enabled + " " + Clipped.Shown(get("edit-1-hold")), "HoldButton right True False");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            string started = ""; f.Editor = delegate(ActionDialog d) { ComboBox types = (ComboBox)d.Controls.Find("type", true)[0]; started = types.GetItemText(types.SelectedItem); return DialogResult.Cancel; };
+            DarkCombo d1 = box(get, "1-tap"); pick(d1, "Toggle...");
+            Expect(s, "the editor opens on the picked type", started.StartsWith("Toggle").ToString(), "True");
+            Expect(s, "cancel changes nothing", has(f, "1-tap") + " " + get("save").Enabled + " " + d1.SelectedItem, "none False Nothing");
+            f.Editor = delegate(ActionDialog d) { return DialogResult.Cancel; };
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("edit-2-tap"), new object[] { EventArgs.Empty });
+            Expect(s, "cancelling Edit changes nothing", has(f, "2-tap") + " " + get("save").Enabled, "Key Ctrl+F24 False");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            f.Read = Only("TwoFingerTapEnabled", "TapsEnabled"); f.Warn();
+            DarkCombo set = box(get, "2-tap"), free = box(get, "3-tap");
+            f.Read = Only("TwoFingerTapEnabled", "ThreeFingerTapEnabled", "TapsEnabled"); f.Warn();
+            Expect(s, "a blocked unset row offers no action", free.Items.Count + " " + free.Enabled + " " + Clipped.Shown(get("why-3-tap")) + " " + Clipped.Shown(get("warn-3-tap")) + " " + get("why-3-tap").Text, "2 True True False Used by Windows");
+            free.Confirm(0);
+            Expect(s, "turning a setting off is not done here", has(f, "3-tap") + " " + get("save").Enabled + " " + free.SelectedIndex, "none False -1");
+            Expect(s, "a blocked set row stays editable, with a warning", (set.Items.Count > 2) + " " + Clipped.Shown(get("warn-2-tap")) + " " + get("why-2-tap").Text + " " + set.AccessibleDescription, "True True Used by Windows Used by Windows");
+            f.Read = Only(); f.Warn();
+            Expect(s, "a row is usable again once Windows lets go", (free.Items.Count > 2) + " " + free.SelectedItem + " " + Clipped.Shown(get("why-3-tap")), "True Nothing False");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            Expect(s, "an edge out of reach cannot be set", box(get, "1-edgeright").Enabled + " " + get("why-1-edgeright").Text, "False Zone must touch the right edge");
+            Expect(s, "an edge in reach can", box(get, "1-edgeleft").Enabled + " " + Clipped.Shown(get("why-1-edgeleft")), "True False");
+        });
+        z.Act["1-edgeright"] = Deed.Key("A");
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            Expect(s, "a set edge out of reach stays editable", box(get, "1-edgeright").Enabled + " " + Clipped.Shown(get("warn-1-edgeright")) + " " + get("why-1-edgeright").Text, "True True Zone must touch the right edge");
+        });
+
+        // More gestures open, with everything set and long values.
+        int contacts = Pad.MaxContacts; Pad.MaxContacts = 3; c = Crowded(); c.Profiles[0].Zones[0].Act.Remove("3-upleft");
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("moregestures"), new object[] { EventArgs.Empty });
+            Expect(s, "the finger note", get("fingersreported").Text, "This trackpad reports up to 3 fingers.");
+            Expect(s, "More gestures opens in place", Clipped.Shown(get("more")).ToString(), "True");
+            for (int n = 1; n <= 4; n++) {
+                ((RadioButton)get("morefingers" + n)).Checked = true;
+                Resized(f, new Size(960, 660)); Expect(s, "More gestures, " + n + " fingers", Laid(f, new Size(960, 660)), "");
+            }
+        });
+        Zone bare = c.Profiles[0].Zones[0]; bare.Act.Clear();
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("moregestures"), new object[] { EventArgs.Empty });
+            ((RadioButton)get("morefingers3")).Checked = true;
+            Expect(s, "the switch picks the rows", open(get("action-3-upleft")) + " " + open(get("action-2-upleft")), "True False");
+            for (int n = 1; n <= 4; n++) {
+                ((RadioButton)get("morefingers" + n)).Checked = true;
+                Resized(f, new Size(960, 660)); Expect(s, "unset More gestures, " + n + " fingers", Laid(f, new Size(960, 660)), "");
+            }
+        });
+        Pad.MaxContacts = contacts;
+    }
     // The picture's keys and clicks, its marks, the empty states, renaming and its least height.
     static void CheckPicture(StringBuilder s) {
         using (PadView pad = new PadView()) {
