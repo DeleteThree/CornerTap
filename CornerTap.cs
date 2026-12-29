@@ -394,9 +394,10 @@ class Config {
         if (File.Exists(path)) {
             string v = "";
             foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
-            if (v != "7") File.Copy(path, Path.ChangeExtension(path, v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" :v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
+            if (v != "7") File.Copy(path, Path.ChangeExtension(path, v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
         }
-        string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); File.Copy(tmp, path, true); File.Delete(tmp);
+        // Swapped in whole: a crash on the way leaves the old file, not half a new one.
+        string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
     }
 }
 
@@ -1108,9 +1109,11 @@ class PadView : Control {
         int h, i = Find(p, out h); if (i < 0) return;
         again = left && i == Sel; moved = false;
         if (i != Sel) Pick(i);
-        drag = h; from = pressed = p; orig = Zones[i].Clone(); Invalidate();
+        drag = left ? h : 0; from = pressed = p; orig = Zones[i].Clone(); Invalidate(); // other buttons only pick
     }
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(); }
+    // Another window can take the mouse mid-drag, and then no button-up comes.
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); drag = 0; }
     // A click without a drag on the chosen zone goes on to the next zone under the pointer, or picks it again.
     internal void Up() {
         bool next = drag != 0 && again && !moved; drag = 0;
@@ -1289,7 +1292,7 @@ class PadView : Control {
 
 class KeyBox : TextBox {
     public string Keys0 = ""; public event EventHandler Captured;
-    public KeyBox() { ReadOnly = true; BackColor = Theme.Field; ForeColor = Theme.Text;TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
+    public KeyBox() { ReadOnly = true; BackColor = Theme.Field; ForeColor = Theme.Text; TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
     // Grows to show all of a long key text.
     void Fit() {
         int w = ClientSize.Width - 6; if (w < 1) return; // the box keeps a margin inside
@@ -1300,6 +1303,8 @@ class KeyBox : TextBox {
     protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); Fit(); }
     protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Fit(); }
     protected override bool ProcessCmdKey(ref Message m, Keys data) {
+        // Tab and Esc are captured too, so Alt+N is the keyboard's way out.
+        if (data == (Keys.Alt | Keys.N)) { Form f = FindForm(); if (f != null) f.SelectNextControl(this, true, true, true, true); return true; }
         string s = KeySender.FromPress(data);
         if (s != null) { Keys0 = s; Text = KeySender.Show(s); if (Captured != null) Captured(this, EventArgs.Empty); }
         return true;
@@ -1488,8 +1493,7 @@ class ActionDialog : Form {
             kind.SelectedIndexChanged += delegate { if (!busy) Choose(); };
         }
         Controls.Add(body); Controls.Add(bar); // the bar is docked first, so it stays in view
-        Theme.Apply(this); Theme.DarkTitle(this); // every type's fields are made by now
-        foreach (Control c in new Control[] { body, typed, steps == null ? null : steps.Box, choices == null ? null : choices.Box }) if (c != null) Theme.DarkScroll(c);
+        Colour(); // every type's fields are made by now
         ActiveControl = Type == DeedType.Key ? box : Type == DeedType.Open ? target : Type == DeedType.Text ? typed : (Control)types;
         ResumeLayout(false); PerformLayout();
 
@@ -1498,6 +1502,11 @@ class ActionDialog : Form {
         Size = Scaled(480, 380); body.SizeChanged += delegate { Stretch(); };
         ready = true; Check();
     }
+    void Colour() {
+        Theme.Apply(this); Theme.DarkTitle(this);
+        foreach (Control c in new Control[] { body, typed, steps == null ? null : steps.Box, choices == null ? null : choices.Box }) if (c != null) Theme.DarkScroll(c);
+    }
+    protected override void OnSystemColorsChanged(EventArgs e) { base.OnSystemColorsChanged(e); if (!ready) return; Colour(); Invalidate(true); }
     // The fields for one type, filled from d if that is its type.
     Control PanelFor(DeedType t, Deed d) {
         bool mine = d.Type == t;
@@ -1510,7 +1519,7 @@ class ActionDialog : Form {
             for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
             list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); Changed(); };
             box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; Changed(); };
-            Control[] c = { SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut:"), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
+            Control[] c = { SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut. Alt+N leaves the box."), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
             for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
             return p;
         }
@@ -1834,22 +1843,23 @@ static class Theme {
         using (Pen edge = new Pen(Border)) e.Graphics.DrawRectangle(edge, r);
         TextRenderer.DrawText(e.Graphics, b.Text, b.Font, b.ClientRectangle, Greyed, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
     }
-    public static void DarkTitle(Form f) {
-        WhenMade(f, delegate {
-            try { int on = 1; if (DwmSetWindowAttribute(f.Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(f.Handle, 19, ref on, 4); }
-            catch (Exception) { } // the title bar stays as it is
-        });
+    // In high contrast both put the system's own look back, as it can be switched on while a window is open.
+    public static void DarkTitle(Form f) { WhenMade(f, Title); }
+    static void Title(object sender, EventArgs e) {
+        IntPtr h = ((Control)sender).Handle;
+        try { int on = SystemInformation.HighContrast ? 0 : 1; if (DwmSetWindowAttribute(h, 20, ref on, 4) != 0) DwmSetWindowAttribute(h, 19, ref on, 4); }
+        catch (Exception) { } // the title bar stays as it is
     }
-    public static void DarkScroll(Control c) { WhenMade(c, delegate { DarkScroll(c.Handle); }); }
+    public static void DarkScroll(Control c) { WhenMade(c, Scrollbar); }
+    static void Scrollbar(object sender, EventArgs e) { DarkScroll(((Control)sender).Handle); }
     internal static void DarkScroll(IntPtr h) {
-        if (SystemInformation.HighContrast || h == IntPtr.Zero) return;
-        try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch (Exception) { } // the native scroll bar
+        if (h == IntPtr.Zero) return;
+        try { SetWindowTheme(h, SystemInformation.HighContrast ? null : "DarkMode_Explorer", null); } catch (Exception) { } // the native scroll bar
     }
-    // Now if there is a window already, and again for every new one.
-    static void WhenMade(Control c, MethodInvoker act) {
-        if (SystemInformation.HighContrast) return;
-        c.HandleCreated += delegate { act(); };
-        if (c.IsHandleCreated) act();
+    // Now if there is a window already, and again for every new one. Subscribed once, however often the colours are set.
+    static void WhenMade(Control c, EventHandler act) {
+        c.HandleCreated -= act; c.HandleCreated += act;
+        if (c.IsHandleCreated) act(c, EventArgs.Empty);
     }
     public static void Menu(ContextMenuStrip m) { if (!SystemInformation.HighContrast) m.Renderer = new DarkMenu(); }
 
@@ -1895,8 +1905,9 @@ class DarkCombo : ComboBox {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); // DrawToBitmap shows it too
         Measure();
     }
-    // A long list scrolls after 16 entries instead of running down the screen.
-    void Measure() { ItemHeight = Font.Height + 4; DropDownHeight = ItemHeight * 16 + 2; }
+    // As tall as its entries. A long list scrolls after 16 of them instead of running down the screen.
+    void Measure() { ItemHeight = Font.Height + 4; DropDownHeight = ItemHeight * Math.Max(1, Math.Min(16, Items.Count)) + 2; }
+    protected override void OnDropDown(EventArgs e) { Measure(); base.OnDropDown(e); }
     // Zero where Windows does not tell.
     internal IntPtr ListHandle {
         get {
@@ -1959,7 +1970,7 @@ class DarkCombo : ComboBox {
         Graphics g = e.Graphics; Color fore = Enabled ? Theme.Text : Theme.Greyed;
         g.Clear(Theme.Field);
         int arrow = SystemInformation.VerticalScrollBarWidth, x = Width - arrow / 2 - 3, y = Height / 2, s = Math.Max(3, arrow / 5);
-        Write(g, shows ?? (SelectedIndex >= 0 ? GetItemText(SelectedItem) : ""),new Rectangle(4, 0, Math.Max(0, Width - arrow - 8), Height), fore);
+        Write(g, shows ?? (SelectedIndex >= 0 ? GetItemText(SelectedItem) : ""), new Rectangle(4, 0, Math.Max(0, Width - arrow - 8), Height), fore);
         using (Pen p = new Pen(fore, Math.Max(1f, arrow / 11f))) g.DrawLines(p, new Point[] { new Point(x - s, y - s / 2), new Point(x, y + s / 2), new Point(x + s, y - s / 2) });
         int ring = Focused ? 2 : 1;
         ControlPaint.DrawBorder(g, ClientRectangle, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid,
@@ -1977,7 +1988,7 @@ class WrapLabel : Label {
         bool free = w >= short.MaxValue; // unbounded: int.MaxValue and the like
         Size t = TextRenderer.MeasureText(Text, Font, new Size(!free && w > Padding.Horizontal ? w - Padding.Horizontal : int.MaxValue, int.MaxValue), Flags);
         bool fills = Dock == DockStyle.Top || Dock == DockStyle.Bottom || (Anchor & (AnchorStyles.Left | AnchorStyles.Right)) == (AnchorStyles.Left | AnchorStyles.Right);
-        return new Size(fills && !free && w > 1 ?w : t.Width + Padding.Horizontal, t.Height + Padding.Vertical);
+        return new Size(fills && !free && w > 1 ? w : t.Width + Padding.Horizontal, t.Height + Padding.Vertical);
     }
     protected override void OnPaint(PaintEventArgs e) {
         Rectangle r = new Rectangle(Padding.Left, Padding.Top, Width - Padding.Horizontal, Height - Padding.Vertical);
@@ -2753,7 +2764,7 @@ class SettingsForm : Form {
         Arrange(null);
     }
     void MakeRow(string id) {
-        GestureRow r =new GestureRow(); r.Id = id; gestures[id] = r;
+        GestureRow r = new GestureRow(); r.Id = id; gestures[id] = r;
         r.Name = "gesture-" + id; r.Margin = Padding.Empty; r.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         r.Mark.Name = "mark-" + id;
         r.Mark.Paint += delegate(object s, PaintEventArgs e) { PadView.DrawMark(e.Graphics, r.Mark.ClientRectangle, id, r.Ink); };
@@ -2796,6 +2807,7 @@ class SettingsForm : Form {
         arranged = places;
         Lay(false);
         for (int i = 0; i < 4; i++) {
+            for (int n = columns[i].Controls.Count - 1; n >= 0; n--) { Control gone = columns[i].Controls[n]; if (!(gone is GestureRow)) gone.Dispose(); } // the old caption
             columns[i].Controls.Clear();
             if (i < 2) columns[i].Controls.Add(Caption("column-title" + i, i == 0 ? "Taps" : "Swipes and edges"));
         }
@@ -2939,13 +2951,16 @@ class SettingsForm : Form {
         take();
         Profile lacks = NeedsApp();
         if (lacks != null) { Msg.Show(this, "\"" + Nm(lacks.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap", MessageBoxButtons.OK); return false; }
+        try { cfg.Save(ini); }
+        catch (Exception x) { Msg.Show(this, "Could not save: " + x.Message, "CornerTap", MessageBoxButtons.OK); return false; }
+        saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now.");
+        // The settings are saved and in use by now, so a failure here is told on its own.
         try {
-            cfg.Save(ini);
             if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
                 if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
             }
-        } catch (Exception x) { Msg.Show(this, "Could not save: " + x.Message, "CornerTap", MessageBoxButtons.OK); return false; }
-        saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now."); return true;
+        } catch (Exception x) { Msg.Show(this, "Your settings are saved, but starting at sign-in could not be changed: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
+        return true;
     }
     public void Touch() { view.Invalidate(); }
     // The live line has its own sequencer for the profile being edited, so it waits as the app does.
@@ -2961,7 +2976,7 @@ class SettingsForm : Form {
     public void TouchEnd(Recognizer q, long now) {
         Last(q, now);
         bool hold = cfg.Find(q.MaxFingers + "-hold", q.SX, q.SY, Edited) != null;
-        string[] g = q.Finish(now, cfg, hold,delegate(string id) { return cfg.Find(id, q.SX, q.SY, Edited) != null; });
+        string[] g = q.Finish(now, cfg, hold, delegate(string id) { return cfg.Find(id, q.SX, q.SY, Edited) != null; });
         seq.Result(g, q.SX, q.SY, q.Cursor0, now, IntPtr.Zero);
         wait.Enabled = seq.Waiting;
     }
@@ -3047,7 +3062,7 @@ class App : Form {
         seq.Cfg = cfg; seq.Ok = active; seq.Run = Ran; seq.Send = SendClick;
         runner.Window = delegate { return Front.Window; }; runner.Chunk = KeySender.Type; runner.Open = OpenTarget; runner.Sleep = Thread.Sleep;
         runner.Keys = delegate(string keys, Point p) { if (KeySender.Clicks(keys)) SendAt(p, keys); else KeySender.Send(keys); };
-        on.CheckedChanged += delegate { if (!on.Checked) { LetGoHeld("switched off"); ClosePopup();runner.Stop(); seq.Cancel(); } };
+        on.CheckedChanged += delegate { if (!on.Checked) { LetGoHeld("switched off"); ClosePopup(); runner.Stop(); seq.Cancel(); } };
         timer.Interval = 15; timer.Tick += delegate { try { Waits(); } catch (Exception) { } };
     }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
@@ -3426,7 +3441,7 @@ class App : Form {
     // What the touch counts as with these actions set.
     static string Judged(Config c, Recognizer q, long now) {
         Func<Profile, bool> any = delegate { return true; };
-        string[] g = q.Finish(now, c, false,delegate(string id) { return c.Find(id, q.SX, q.SY, any) != null; });
+        string[] g = q.Finish(now, c, false, delegate(string id) { return c.Find(id, q.SX, q.SY, any) != null; });
         return g == null ? "none" : string.Join(" ", g);
     }
     static void CheckRolls(StringBuilder s) {
@@ -4000,6 +4015,8 @@ class App : Form {
         c = new Config();
         for (int f = 1; f <= 4; f++) { Limits l = c.Of(f); l.Tap = 200 + f * 10; l.Swipe = (5 + f) / 100f; if (f > 1) { l.Roll = 20 + f; l.Spacing = (10 + f) / 100f; } }
         c.Log = false; c.LogDays = 30; c.Save(tmp);
+        Expect(s, "a save over a file leaves no temporary file", File.Exists(tmp + ".tmp") ? "left" : "gone", "gone");
+        File.Delete(tmp); c.Save(tmp); Expect(s, "a first save makes the file", File.Exists(tmp) && !File.Exists(tmp + ".tmp") ? "made" : "wrong", "made");
         Expect(s, "limits survive save and load", Kept(Config.Load(tmp)), "210/0/0/6 220/22/12/7 230/23/13/8 240/24/14/9 log False 30");
         Expect(s, "out of range limits are clamped", Kept(Loaded(tmp, "version=7\r\ntapms1=1\r\ntapms2=9999\r\ntapms3=abc\r\nrollms2=1\r\nrollms3=999\r\nrollms4=\r\nspacing2=-5\r\nspacing3=90\r\nspacing4=NaN\r\nswipemin1=1\r\nswipemin2=99\r\nlog=yes\r\nlogdays=0\r\n")),
             "150/0/0/5 600/10/0/25 350/200/40/7 350/70/0/7 log True 1");
@@ -4345,6 +4362,12 @@ class App : Form {
             edited = 0; pad.ClickAt(both, true, delegate { pad.Top -= 60; });
             pad.MoveTo(new Point(both.X, both.Y + 60)); pad.Up(); pad.Top += 60;
             Expect(s, "a click that scrolls moves nothing", at(a) + " " + edited, "30 20 70 60 0");
+            edited = 0; pad.Down(both, false); pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up();
+            Expect(s, "a right button drag moves nothing", at(a) + " " + edited, "30 20 70 60 0");
+            edited = 0; pad.Down(both, true);
+            typeof(Control).GetMethod("OnMouseCaptureChanged", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(pad, new object[] { EventArgs.Empty });
+            pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up();
+            Expect(s, "a lost mouse capture ends the drag", at(a) + " " + edited, "30 20 70 60 0");
         }
         Config kept = new Config(); Profile one1 = new Profile(); Zone zone = new Zone(); zone.Name = "Z"; zone.R = zone.B = .5f; one1.Zones.Add(zone); kept.Profiles.Add(one1);
         using (SettingsForm f = new SettingsForm(kept, "", null, delegate { }))
@@ -4404,6 +4427,11 @@ class App : Form {
             Send(h, 0x102, (IntPtr)'g', IntPtr.Zero); Expect(s, "a closed list ignores typing", c.SelectedIndex + " " + chosen, "1 0");
             Send(h, 0x20A, (IntPtr)(-120 << 16), IntPtr.Zero); Expect(s, "a closed list ignores the wheel", c.SelectedIndex + " " + chosen, "1 0");
             c.Confirm(2); Expect(s, "a confirmed pick is told once", c.SelectedIndex + " " + chosen, "2 1");
+            System.Reflection.MethodInfo drop = typeof(ComboBox).GetMethod("OnDropDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            drop.Invoke(c, new object[] { EventArgs.Empty }); string rows = (c.DropDownHeight - 2) / c.ItemHeight + " ";
+            for (int i = 0; i < 20; i++) c.Items.Add("more");
+            drop.Invoke(c, new object[] { EventArgs.Empty });
+            Expect(s, "a list is as tall as its entries, 16 at most", rows + (c.DropDownHeight - 2) / c.ItemHeight, "3 16");
             if (!SystemInformation.HighContrast) using (Bitmap b = new Bitmap(c.Width, c.Height)) {
                 c.DrawToBitmap(b, new Rectangle(Point.Empty, c.Size));
                 Expect(s, "the dark box shows in a bitmap", b.GetPixel(2, c.Height / 2).ToArgb().ToString("x8"), Theme.Field.ToArgb().ToString("x8"));
@@ -4973,7 +5001,7 @@ class App : Form {
             }
             Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();
             Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png"));
-            SettingsForm second = new SettingsForm(c, ini, null, delegate { });second.Page(true); Shot(second, Path.Combine(dir, "shot3.png")); return;
+            SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png")); return;
         }
         bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
             if (!first) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
