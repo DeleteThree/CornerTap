@@ -1070,7 +1070,7 @@ class PadView : Control {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
         TabStop = true; AccessibleDescription = "Page Up and Page Down pick a zone. Arrows move it, Shift and arrows move its right or bottom edge."; Describe();
     }
-    RectangleF Box(Zone z) { return new RectangleF(z.L * (Width - 1), z.T * (Height - 1), (z.R - z.L) * (Width - 1), (z.B - z.T) * (Height - 1)); }
+    internal RectangleF Box(Zone z) { return new RectangleF(z.L * (Width - 1), z.T * (Height - 1), (z.R - z.L) * (Width - 1), (z.B - z.T) * (Height - 1)); }
     int Hit(Zone z, Point p) {
         RectangleF r = Box(z); int e = Math.Max(6, Width / 80);
         if (p.X < r.Left - e || p.X > r.Right + e || p.Y < r.Top - e || p.Y > r.Bottom + e) return 0;
@@ -1111,11 +1111,11 @@ class PadView : Control {
         drag = h; from = pressed = p; orig = Zones[i].Clone(); Invalidate();
     }
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(); }
-    // A click without a drag on the chosen zone goes on to the next zone under the pointer.
+    // A click without a drag on the chosen zone goes on to the next zone under the pointer, or picks it again.
     internal void Up() {
         bool next = drag != 0 && again && !moved; drag = 0;
         if (!next || !Chosen) return;
-        for (int n = 1; n < Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(pressed)) { Pick(i); return; } }
+        for (int n = 1; n <= Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(pressed)) { Pick(i); return; } }
     }
     static float Snap(float v) { return (float)Math.Round(v * 100) / 100f; }
     static float Lim(float v, float a, float b) { return Math.Max(a, Math.Min(b, v)); }
@@ -1716,6 +1716,13 @@ static class Conflicts {
         foreach (Rule rule in Rules) if (rule.Warn && Covers(rule, id) && On(rule, read) == true) r.Add(rule.Setting);
         return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
     }
+    // What to do in Windows about a blocked gesture, worded as the banner does.
+    public static string Fix(string id, Func<string, object> read) {
+        List<string> r = new List<string>();
+        foreach (Rule rule in Rules) if (rule.Warn && Covers(rule, id) && On(rule, read) == true)
+            r.Add(rule.Fingers == 3 || rule.Fingers == 4 ? "set " + (rule.Fingers == 3 ? "three" : "four") + "-finger " + (rule.Swipe ? "swipes" : "taps") + " to \"Nothing\"" : "turn off \"" + rule.Setting + "\"");
+        return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
+    }
     // The zones and gestures that clash with a two-finger tap or pinch to zoom.
     class Clash { public List<string> Gestures = new List<string>(), Where = new List<string>(); public int More; }
     static string Places(List<string> where, int more) { return string.Join(", ", where.ToArray()) + (more > 0 ? ", and " + more + " more" : ""); }
@@ -2119,6 +2126,7 @@ class Stack : Panel {
 // Made once, then moved between the columns.
 class GestureRow : Panel {
     public string Id, Items; // Items: what the drop-down was last filled for
+    public string State; // what the row was last drawn for; null: draw it again
     public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
     public DarkCombo Choice = new DarkCombo(); public Button Edit = new Button(); public Color Ink;
     public int MarkRoom = 40, EditRoom = 50; // the first and last column
@@ -2150,6 +2158,7 @@ class SettingsForm : Form {
     static Size kept; internal static bool big; // the window as it was last closed, until the app exits
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
+    internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ContextMenuStrip zonemenu; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
@@ -2383,8 +2392,9 @@ class SettingsForm : Form {
         pick.Click += delegate { PickApp(); };
 
         view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
-        moregestures.Click += delegate { moreOpen = !moreOpen; MoreShown(); };
+        moregestures.Click += delegate { moreOpen = !moreOpen; Repick(); MoreShown(); };
         zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
+        zones.Chosen += delegate { if (!loading) Fill(zones.SelectedIndex); }; // the same zone picked again
         name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; tip.SetToolTip(zones, Nm(Cur.Name)); Dirty(); };
         EventHandler newZone = delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
         add.Click += newZone; addfirst.Click += newZone;
@@ -2462,7 +2472,7 @@ class SettingsForm : Form {
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
         base.OnSystemColorsChanged(e); if (sidebar == null) return;
-        Colour(); Sync(); Invalidate(true);
+        Colour(); foreach (GestureRow r in gestures.Values) r.State = null; Sync(); Invalidate(true);
     }
     static void Triangle(Graphics g, Size s) {
         float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -2627,7 +2637,7 @@ class SettingsForm : Form {
         TableLayoutPanel head = Grid("morehead", 0, 0, 0, 0, 100);
         for (int i = 0; i < 4; i++) {
             int n = i + 1; RadioButton r = switches[i] = new RadioButton(); r.Name = "morefingers" + n; r.Text = n == 1 ? "1 finger" : n + " fingers"; r.AutoSize = true; r.Anchor = AnchorStyles.Left; r.Checked = n == moreFingers;
-            r.CheckedChanged += delegate { if (r.Checked) { moreFingers = n; MoreShown(); } };
+            r.CheckedChanged += delegate { if (r.Checked && moreFingers != n) { moreFingers = n; Repick(); MoreShown(); } };
             head.Controls.Add(r, i, 0);
         }
         reported = Wrap("fingersreported", ""); reported.AutoSize = false;
@@ -2647,7 +2657,7 @@ class SettingsForm : Form {
         r.Title = Wrap("gesturename-" + id, id[0] == '1' ? label : id[0] + "-finger " + label.ToLowerInvariant());
         Names(r.Choice, "action-" + id); r.Choice.ConfirmOnly = true; r.Choice.TabIndex = 0;
         r.Choice.Chosen += delegate { Choose(r); };
-        Btn(r.Edit, "edit-" + id, "Edit"); r.Edit.TabIndex = 1;
+        Btn(r.Edit, "edit-" + id, "Edit"); r.Edit.TabIndex = 1; r.Edit.AccessibleName = "Edit: " + GestureDef.Full(id);
         r.Edit.Click += delegate { Edit(r.Id, null); };
         r.Warn.Name = "warn-" + id;
         r.Warn.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, r.Warn.ClientSize); };
@@ -2674,10 +2684,9 @@ class SettingsForm : Form {
         foreach (Control c in all) if (on) c.ResumeLayout(false); else c.SuspendLayout();
         if (on) foreach (Control c in all) c.PerformLayout();
     }
-    // Puts each row in its column for this zone. Only when a zone is selected: no row moves while it is being edited.
+    // Puts each row in its column for this zone. Only when a zone is picked or More gestures is used: no row moves while it is being edited.
     void Arrange(Zone z) {
         List<string>[] p = Places(z);
-        rows.AutoScrollPosition = Point.Empty;
         string places = string.Join(",", p[0].ToArray()) + "|" + string.Join(",", p[1].ToArray());
         if (places == arranged) return; // the same rows as before: nothing to move
         arranged = places;
@@ -2692,6 +2701,8 @@ class SettingsForm : Form {
         }
         MoreShown(); Lay(true);
     }
+    // A row with an action must not be left out of sight, so the rows are arranged again when More gestures changes.
+    void Repick() { if (placed != null) Arrange(placed); }
     // More gestures: open or closed, and the rows of the chosen number of fingers.
     void MoreShown() {
         more.Visible = moreOpen; moregestures.Text = moreOpen ? "More gestures \u25b4" : "More gestures \u25be";
@@ -2701,22 +2712,30 @@ class SettingsForm : Form {
     void Rows() {
         if (!ready) return;
         Zone z = view.Sel >= 0 ? Cur : null;
-        if (z != placed) { placed = z; view.Gesture = null; if (z != null) Arrange(z); }
-        Sync();
+        Lay(false); // one layout for both
+        if (z != placed) { placed = z; view.Gesture = null; rows.AutoScrollPosition = Point.Empty; }
+        Sync(); Repick();
+        Lay(true);
     }
     // What each row shows. Nothing is made or moved here, so the focus stays where it is.
     void Sync() {
         if (!ready || placed == null) return;
-        Lay(false);
+        bool held = false; Dictionary<string, object> known = new Dictionary<string, object>();
+        Func<string, object> read = delegate(string name) { object v; if (!known.TryGetValue(name, out v)) known[name] = v = Read(name); return v; };
         reported.Visible = Pad.MaxContacts > 0; reported.Text = "This trackpad reports up to " + Pad.MaxContacts + " fingers.";
         foreach (GestureRow r in gestures.Values) {
             Deed set; placed.Act.TryGetValue(r.Id, out set);
-            string blocker = Conflicts.Blocker(r.Id, Read), edge = placed.Warning(r.Id);
+            string blocker = Conflicts.Blocker(r.Id, read), edge = placed.Warning(r.Id);
+            string state = (set == null ? "" : set.Type + "\n" + set.Value + "\n" + set.Label() + "\n" + set.Details()) + "\n\n" + blocker + "\n" + edge;
+            if (state == r.State) continue;
+            if (!held) { held = true; Lay(false); }
+            r.State = r.Choice.DroppedDown ? null : state; Updated++;
+            string fix = blocker == null ? null : Conflicts.Fix(r.Id, read);
             string why = blocker == null ? edge : edge == null ? "Used by Windows" : edge + ". Used by Windows";
             bool off = set == null && why != null, blocked = set == null && blocker != null && edge == null;
             r.Title.ForeColor = off ? Theme.Greyed : Theme.Text;
             r.Choice.Enabled = set != null || edge == null;
-            Fill(r, blocked ? blocker : null);
+            Fill(r, blocked ? fix : null);
             int at = -1;
             if (!blocked) {
                 if (set == null) at = 0;
@@ -2726,14 +2745,16 @@ class SettingsForm : Form {
             }
             if (!r.Choice.DroppedDown) r.Choice.SelectedIndex = at;
             r.Choice.Shows = set == null ? "Nothing" : set.Label();
-            tip.SetToolTip(r.Choice, set != null ? set.Details() : blocked ? "In Windows, turn off \"" + blocker + "\"." : "");
-            r.Choice.AccessibleName = GestureDef.Full(r.Id); r.Choice.AccessibleDescription = why ?? "";
+            tip.SetToolTip(r.Choice, set != null ? set.Details() : blocked ? "In Windows, " + fix + "." : "");
+            r.Choice.AccessibleName = GestureDef.Full(r.Id); 
+            string painted = r.Choice.Shows; // read out too, when the chosen entry does not say it
+            r.Choice.AccessibleDescription = at >= 0 && (string)r.Choice.Items[at] == painted ? why ?? "" : why == null ? painted : painted + ". " + why;
             r.Edit.Visible = set != null && !Listed(r.Id, set);
             r.Why.Text = why ?? ""; r.Why.Visible = why != null; r.Why.ForeColor = Theme.Secondary;
             r.Warn.Visible = set != null && why != null;
             r.Ink = off ? Theme.Greyed : set != null ? Theme.Accent : Theme.Secondary; r.Mark.Invalidate(); r.Warn.Invalidate();
         }
-        Lay(true);
+        if (held) Lay(true);
     }
     // The preset that sends these keys, or -1. F13 to F24 are not listed.
     static int Preset(string keys) {
@@ -2745,12 +2766,12 @@ class SettingsForm : Form {
         if (d.Type == DeedType.Key) return Preset(d.Value) >= 0;
         return d.Type == DeedType.HoldButton && GestureDef.KindOf(id) == GKind.Hold;
     }
-    // The drop-down's entries. blocker: the Windows setting in the way of a row with no action.
-    void Fill(GestureRow r, string blocker) {
-        string what = blocker ?? "";
+    // The drop-down's entries. fix: what to do in Windows about a row with no action that it blocks.
+    void Fill(GestureRow r, string fix) {
+        string what = fix ?? "";
         if (r.Items == what) return;
         r.Items = what; r.Choice.Items.Clear();
-        if (blocker != null) { r.Choice.Items.Add("Turn off \"" + blocker + "\""); r.Choice.Items.Add(OpenSettings); return; }
+        if (fix != null) { r.Choice.Items.Add(char.ToUpperInvariant(fix[0]) + fix.Substring(1)); r.Choice.Items.Add(OpenSettings); return; }
         r.Choice.Items.Add("Nothing"); r.Choice.Items.AddRange(KindNames);
         if (GestureDef.KindOf(r.Id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
@@ -2758,6 +2779,7 @@ class SettingsForm : Form {
     // A drop-down entry was picked.
     void Choose(GestureRow r) {
         string pick = r.Choice.SelectedItem as string; Zone z = placed; if (pick == null || z == null) return;
+        r.State = null; // the drop-down now shows the pick, so the row is drawn again whatever comes of it
         if (r.Items != "") { if (pick == OpenSettings) OpenTouchpad(); Sync(); return; } // used by Windows: nothing to set
         int type = Array.IndexOf(KindNames, pick), hold = Array.IndexOf(HoldNames, pick);
         if (type >= 0) { Edit(r.Id, Kinds[type]); return; }
@@ -2771,13 +2793,23 @@ class SettingsForm : Form {
     // The action dialog for one gesture. Cancel changes nothing.
     void Edit(string id, DeedType? start) {
         Zone z = placed; if (z == null) return;
+        string moved = null;
         using (ActionDialog d = new ActionDialog(z, id, Read)) {
             if (start != null) d.StartAt(start.Value);
             if (Editor(d) != DialogResult.OK) { Sync(); return; } // the drop-down goes back
-            if (d.Id != id) z.Act.Remove(id);
+            if (d.Id != id) { z.Act.Remove(id); moved = d.Id; }
             z.Act[d.Id] = d.Result;
         }
         Dirty();
+        if (moved != null) Reveal(moved);
+    }
+    // Goes to the row the editor moved the action to, opening More gestures if it is in there.
+    void Reveal(string id) {
+        GestureRow r = gestures[id];
+        if (r.Parent == columns[2] || r.Parent == columns[3]) {
+            moreOpen = true; moreFingers = id[0] - '0'; switches[moreFingers - 1].Checked = true; MoreShown();
+        }
+        view.Gesture = id; rows.ScrollControlIntoView(r); r.Choice.Focus();
     }
     void PickApp() {
         ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> running = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -4079,7 +4111,9 @@ class App : Form {
             Expect(s, "a blocked unset row offers no action", free.Items.Count + " " + free.Enabled + " " + Clipped.Shown(get("why-3-tap")) + " " + Clipped.Shown(get("warn-3-tap")) + " " + get("why-3-tap").Text, "2 True True False Used by Windows");
             free.Confirm(0);
             Expect(s, "turning a setting off is not done here", has(f, "3-tap") + " " + get("save").Enabled + " " + free.SelectedIndex, "none False -1");
-            Expect(s, "a blocked set row stays editable, with a warning", (set.Items.Count > 2) + " " + Clipped.Shown(get("warn-2-tap")) + " " + get("why-2-tap").Text + " " + set.AccessibleDescription, "True True Used by Windows Used by Windows");
+            Expect(s, "a blocked set row stays editable, with a warning", (set.Items.Count > 2) + " " + Clipped.Shown(get("warn-2-tap")) + " " + get("why-2-tap").Text + " " + set.AccessibleDescription, "True True Used by Windows Ctrl+F24. Used by Windows");
+            Expect(s, "an unset blocked row is read as painted", free.Shows + "|" + free.AccessibleDescription, "Nothing|Nothing. Used by Windows");
+            Expect(s, "three fingers are set to Nothing, not turned off", (string)free.Items[0], "Set three-finger taps to \"Nothing\"");
             f.Read = Only(); f.Warn();
             Expect(s, "a row is usable again once Windows lets go", (free.Items.Count > 2) + " " + free.SelectedItem + " " + Clipped.Shown(get("why-3-tap")), "True Nothing False");
         });
@@ -4090,6 +4124,43 @@ class App : Form {
         z.Act["1-edgeright"] = Deed.Key("A");
         with(delegate(SettingsForm f, Func<string, Control> get) {
             Expect(s, "a set edge out of reach stays editable", box(get, "1-edgeright").Enabled + " " + Clipped.Shown(get("warn-1-edgeright")) + " " + get("why-1-edgeright").Text, "True True Zone must touch the right edge");
+        });
+
+        Action<Control> press = delegate(Control b) { typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(b, new object[] { EventArgs.Empty }); };
+        Action<ActionDialog> move = delegate(ActionDialog d) { // to a 3-finger swipe up
+            ComboBox n = (ComboBox)d.Controls.Find("fingers", true)[0], g = (ComboBox)d.Controls.Find("gesture", true)[0];
+            n.SelectedIndex = 2; for (int i = 0; i < g.Items.Count; i++) if (g.GetItemText(g.Items[i]).StartsWith("Swipe up")) { g.SelectedIndex = i; break; }
+        };
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            f.Editor = delegate(ActionDialog d) { move(d); press(d.Controls.Find("ok", true)[0]); return d.DialogResult; };
+            press(get("edit-2-tap"));
+            Expect(s, "a moved action opens More at its row", has(f, "2-tap") + " " + has(f, "3-up") + " " + open(get("action-3-up")) + " " + ((RadioButton)get("morefingers3")).Checked, "none Key Ctrl+F24 True True");
+            Expect(s, "the moved action is read out", box(get, "3-up").AccessibleDescription, "Ctrl+F24");
+            press(get("moregestures"));
+            Expect(s, "closing More leaves a set row in sight", open(get("action-3-up")) + " " + Clipped.Shown(get("more")), "True False");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            press(get("moregestures")); ((RadioButton)get("morefingers3")).Checked = true;
+            Control was = get("gesture-3-up").Parent;
+            pick(box(get, "3-up"), "Copy");
+            Expect(s, "a row does not move while it is edited", (get("gesture-3-up").Parent == was).ToString(), "True");
+            ((RadioButton)get("morefingers4")).Checked = true;
+            Expect(s, "another finger count leaves a set row in sight", open(get("action-3-up")).ToString(), "True");
+        });
+        foreach (string how in new string[] { "list", "picture" }) with(delegate(SettingsForm f, Func<string, Control> get) {
+            press(get("moregestures")); ((RadioButton)get("morefingers3")).Checked = true;
+            pick(box(get, "3-down"), "Copy"); Control was = get("gesture-3-down").Parent;
+            if (how == "list") { DarkCombo zz = (DarkCombo)get("zone"); zz.Confirm(zz.SelectedIndex); }
+            else { PadView pad = (PadView)get("pad"); RectangleF at = pad.Box(f.Selected); Point mid = new Point((int)(at.X + at.Width / 2), (int)(at.Y + at.Height / 2)); pad.Down(mid, true); pad.Up(); }
+            Expect(s, "picking the zone again in the " + how + " arranges the rows", (get("gesture-3-down").Parent != was).ToString(), "True");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            f.Updated = 0; f.Warn(); f.Warn();
+            Expect(s, "unchanged rows are left alone", f.Updated.ToString(), "0");
+            pick(box(get, "1-tap"), "Copy");
+            Expect(s, "only the changed row is drawn again", f.Updated.ToString(), "1");
+            Expect(s, "Edit says which gesture", get("edit-2-tap").AccessibleName, "Edit: " + GestureDef.Full("2-tap"));
+            Expect(s, "a custom action is read out", box(get, "2-tap").AccessibleDescription + "|" + box(get, "2-double").AccessibleDescription + "|" + box(get, "1-hold").AccessibleDescription, "Ctrl+F24|A|");
         });
 
         // More gestures open, with everything set and long values.
