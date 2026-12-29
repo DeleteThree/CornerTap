@@ -1808,6 +1808,7 @@ static class Theme {
             bool main = b.Tag as string == "accent";
             b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = main ? Accent : Border;
             b.BackColor = main ? Accent : Field; b.ForeColor = main ? OnAccent : Text;
+            b.Paint -= Disabled; b.Paint += Disabled; // once, however often the colours are set
         } else if (b != null) { b.FlatStyle = FlatStyle.Standard; b.BackColor = b.ForeColor = Color.Empty; b.UseVisualStyleBackColor = true; } // high contrast switched on while open
         else if (link != null) { link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = Accent; }
         else if (root is TextBoxBase || root is UpDownBase || root is ListBox || root is ComboBox) {
@@ -1817,6 +1818,14 @@ static class Theme {
             if (number != null) { if (!SystemInformation.HighContrast) number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
         }
         foreach (Control c in root.Controls) Apply(c);
+    }
+    // A flat button's own disabled text cannot be read on a dark fill, and the accent one looks ready to press.
+    static void Disabled(object sender, PaintEventArgs e) {
+        Button b = (Button)sender; if (b.Enabled || SystemInformation.HighContrast) return;
+        Rectangle r = new Rectangle(0, 0, b.Width - 1, b.Height - 1);
+        using (SolidBrush fill = new SolidBrush(Field)) e.Graphics.FillRectangle(fill, b.ClientRectangle);
+        using (Pen edge = new Pen(Border)) e.Graphics.DrawRectangle(edge, r);
+        TextRenderer.DrawText(e.Graphics, b.Text, b.Font, b.ClientRectangle, Greyed, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
     }
     public static void DarkTitle(Form f) {
         WhenMade(f, delegate {
@@ -2065,6 +2074,15 @@ static class Clipped {
     // "needs WxH, has WxH" when the text does not fit, else null.
     static string Cut(Control c) {
         Label l = c as Label; ButtonBase b = c as ButtonBase; ComboBox list = c as ComboBox; TextBox box = c as TextBox;
+        SideList side = c as SideList;
+        if (side != null) { // drawn by hand: a row holds its lines; names and paths end in dots, with a tooltip, headings must fit
+            for (int i = 0; i < side.Items.Count; i++) {
+                bool head = side.Heading(i); Rectangle row = side.GetItemRectangle(i);
+                Size want = new Size(head ? TextRenderer.MeasureText((string)side.Items[i], side.Font).Width : 0, head ? side.Font.Height : side.Font.Height * 2 + 4);
+                if (want.Width > row.Width || want.Height > row.Height) return "row " + i + " needs " + want.Width + "x" + want.Height + ", has " + row.Width + "x" + row.Height;
+            }
+            return null;
+        }
         bool dots = (l != null && l.AutoEllipsis) || (b != null && b.AutoEllipsis) || list != null;
         if (dots && c.Tag as string == "ellipsis") return null;
         Size need = Size.Empty, has = c.Size;
@@ -2345,6 +2363,7 @@ class SettingsForm : Form {
         main.RowStyles[3] = new RowStyle(SizeType.Absolute, PadLeast);
         foreach (Control part in new Control[] { first, settings, banner, live, zonebar }) part.SizeChanged += delegate { MinContent(); };
         main.Layout += delegate { FitPad(); }; // before the rows are placed
+        content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
 
         TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
@@ -2434,7 +2453,13 @@ class SettingsForm : Form {
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height;
         live.SizeChanged += delegate { TrimLive(); };
         Live("Touch the trackpad to see your fingers here. No actions are sent while this window is in front.");
-        ready = true; SizeRows(); Lay(true); Rows(); Warn(); MinContent();
+        ready = true; SizeRows(); Lay(true); Columns(); Rows(); Warn(); MinContent();
+    }
+    // Under 720 wide right of the sidebar, before scaling, the gesture columns go one under the other.
+    void Columns() {
+        bool side = content.Width >= (int)(720 * k);
+        if (side == common.Across) return;
+        Lay(false); common.Across = extra.Across = side; Lay(true);
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
@@ -2550,7 +2575,7 @@ class SettingsForm : Form {
     internal void Zoom(float z) {
         k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height; TrimLive();
-        SizeRows(); FillSide(); MinContent(); // rows are sized at the new scale, as in the app
+        SizeRows(); FillSide(); Columns(); MinContent(); // rows are sized at the new scale, as in the app
     }
     // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
     internal void Live(string text) { liveFull = text; TrimLive(); }
@@ -4484,6 +4509,17 @@ class App : Form {
         for (Control p = c.Parent; p != f; p = p.Parent) r.Offset(p.Location);
         return f.ClientRectangle.Contains(r);
     }
+    // What would bring a horizontal scroll bar: a scrolling panel's child or least size wider than the panel.
+    static string Sideways(Control p) {
+        ScrollableControl sc = p as ScrollableControl; bool scrolls = sc != null && sc.AutoScroll; string r = "";
+        if (scrolls && sc.AutoScrollMinSize.Width > sc.ClientSize.Width) r += p.Name + " least width; ";
+        foreach (Control c in p.Controls) {
+            if (!Clipped.Shown(c) || c is ScrollBar) continue;
+            if (scrolls && c.Right > p.ClientSize.Width) r += c.Name + " in " + p.Name + " (" + c.Right + " in " + p.ClientSize.Width + "); ";
+            r += Sideways(c);
+        }
+        return r;
+    }
     // Both windows with crowded settings, at each size and at 100%, 125% and 150%.
     static void CheckWindows(StringBuilder s) {
         float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
@@ -4496,12 +4532,18 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
-                // The two pages, and the first one again with the profile's settings open.
-                for (int view = 0; view < 3; view++) {
-                    bool second = view == 1; f.Settings(view == 2); f.Page(!second); f.Page(second);
-                    string on = (view == 0 ? " profile page" : second ? " tuning page" : " profile settings") + at;
-                    foreach (Size size in new Size[] { scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
-                        Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
+                // The two pages, then More gestures open, without and with the profile's settings, then those alone. A form never shown
+                // keeps the room of a part hidden again, so the settings are opened once and left open.
+                string[] views = { " profile page", " tuning page", " more gestures", " more gestures and profile settings", " profile settings" };
+                for (int view = 0; view < views.Length; view++) {
+                    bool second = view == 1; f.Settings(view >= 3); f.Page(!second); f.Page(second);
+                    if (view == 2 || view == 4) typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
+                    string on = views[view] + at;
+                    foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                        Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");                        Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
+                        if (second) continue;
+                        Control left = f.Controls.Find("column0", true)[0], right = f.Controls.Find("column1", true)[0];
+                        Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
                     }
                     Expect(s, "only the chosen" + on, Clipped.Shown(f.Controls.Find("content", true)[0]) + " " + Clipped.Shown(f.Controls.Find("tuning", true)[0]), second ? "False True" : "True False");
                     Resized(f, new Size(900, 600));
@@ -4524,6 +4566,19 @@ class App : Form {
                     Expect(s, "back from minimized" + at, f.WindowState.ToString(), max ? "Maximized" : "Normal");
                 }
                 SettingsForm.big = was; Expect(s, "tooltips stay up" + at, f.tip.AutoPopDelay.ToString(), "30000");
+            }
+            // Nothing to show: no profile, then a profile with no zone.
+            Config bare = new Config();
+            for (int empty = 0; empty < 2; empty++) {
+                if (empty == 1) bare.Profiles.Add(new Profile());
+                using (SettingsForm f = new SettingsForm(bare, "", null, delegate { }))
+                using (Form host = Unshown(f)) {
+                    f.Read = delegate(string n) { return 0; };
+                    f.Zoom(t / dpi); f.Warn();
+                    foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                        Resized(f, size); Expect(s, (empty == 0 ? "no profile " : "no zone ") + size.Width + "x" + size.Height + at, Laid(f, size) + Sideways(f), "");
+                    }
+                }
             }
             foreach (string id in new string[] { null, "1-tap", "1-edgeright", "1-double", "1-hold", "1-left", "1-right", "1-up", "4-rollleft" })
                 using (ActionDialog d = new ActionDialog(z, id, Only()))
@@ -4764,7 +4819,8 @@ class App : Form {
                 z[2].Act["1-up"] = Deed.Key("VolumeUp"); z[2].Act["1-down"] = Deed.Key("VolumeDown");
             }
             Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();
-            Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png")); return;
+            Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png"));
+            SettingsForm second = new SettingsForm(c, ini, null, delegate { });second.Page(true); Shot(second, Path.Combine(dir, "shot3.png")); return;
         }
         bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
             if (!first) { MessageBox.Show("CornerTap is already running. Look for its icon near the clock.", "CornerTap"); return; }
