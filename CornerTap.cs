@@ -1059,11 +1059,17 @@ class Pad {
 // The picture of the trackpad: drag zones to move them, drag edges to resize.
 class PadView : Control {
     public List<Zone> Zones; public int Sel = -1; public Dictionary<IntPtr, Pad> Pads; public ToolTip Tip;
-    List<Zone> cut = new List<Zone>(); string hint = ""; // the zones whose text did not all fit, and the tooltip's text
+    List<Zone> cut = new List<Zone>(); string hint = ""; // the zones whose name did not fit, and the tooltip's text
     public event EventHandler Picked, Edited;
     const int EL = 1, ET = 2, ER = 4, EB = 8, MOVE = 16; const float MinSize = .08f;
-    int drag; Point from; Zone orig;
-    public PadView() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); }
+    int drag; Point from; Zone orig; bool again, moved; // again: the press was on the zone already chosen
+    string gesture;
+    // The gesture id drawn in the chosen zone, or null.
+    public string Gesture { get { return gesture; } set { gesture = value; Invalidate(); } }
+    public PadView() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true; AccessibleDescription = "Page Up and Page Down pick a zone. Arrows move it, Shift and arrows move its right or bottom edge."; Describe();
+    }
     RectangleF Box(Zone z) { return new RectangleF(z.L * (Width - 1), z.T * (Height - 1), (z.R - z.L) * (Width - 1), (z.B - z.T) * (Height - 1)); }
     int Hit(Zone z, Point p) {
         RectangleF r = Box(z); int e = Math.Max(6, Width / 80);
@@ -1074,40 +1080,90 @@ class PadView : Control {
         return h != 0 ? h : r.Contains(p) ? MOVE : 0;
     }
     int Find(Point p, out int hit) {
-        hit = 0;
+        hit = 0; if (Zones == null) return -1;
         if (Sel >= 0 && Sel < Zones.Count && (hit = Hit(Zones[Sel], p)) != 0) return Sel;
         for (int i = 0; i < Zones.Count; i++) if (Box(Zones[i]).Contains(p)) { hit = Hit(Zones[i], p); return i; }
         return -1;
     }
-    protected override void OnMouseDown(MouseEventArgs e) {
-        int h, i = Find(e.Location, out h); if (i < 0) return;
-        if (i != Sel) { Sel = i; if (Picked != null) Picked(this, EventArgs.Empty); }
-        drag = h; from = e.Location; orig = Zones[i].Clone(); Invalidate();
+    bool Chosen { get { return Zones != null && Sel >= 0 && Sel < Zones.Count; } }
+    // What a screen reader is told: the chosen zone and where it is.
+    internal void Describe() {
+        string text = "Trackpad, no zone";
+        if (Chosen) {
+            Zone z = Zones[Sel];
+            text = "Trackpad, zone " + SettingsForm.Nm(z.Name) + ", left " + Percent(z.L) + ", top " + Percent(z.T) + ", width " + Percent(z.R - z.L) + ", height " + Percent(z.B - z.T);
+        }
+        if (text == AccessibleName) return;
+        AccessibleName = text; if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
     }
-    protected override void OnMouseUp(MouseEventArgs e) { drag = 0; }
+    static string Percent(float v) { return (int)Math.Round(v * 100) + "%"; }
+    void Pick(int i) { Sel = i; if (Picked != null) Picked(this, EventArgs.Empty); Describe(); Invalidate(); }
+    void Changed() { Describe(); if (Edited != null) Edited(this, EventArgs.Empty); Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Focus(); Down(e.Location, e.Button == MouseButtons.Left); }
+    internal void Down(Point p, bool left) {
+        int h, i = Find(p, out h); if (i < 0) return;
+        again = left && i == Sel; moved = false;
+        if (i != Sel) Pick(i);
+        drag = h; from = p; orig = Zones[i].Clone(); Invalidate();
+    }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(e.Location); }
+    // A click without a drag on the chosen zone goes on to the next zone under the pointer.
+    internal void Up(Point p) {
+        bool next = drag != 0 && again && !moved; drag = 0;
+        if (!next || !Chosen) return;
+        for (int n = 1; n < Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(p)) { Pick(i); return; } }
+    }
     static float Snap(float v) { return (float)Math.Round(v * 100) / 100f; }
     static float Lim(float v, float a, float b) { return Math.Max(a, Math.Min(b, v)); }
-    protected override void OnMouseMove(MouseEventArgs e) {
+    // The limits for dragging and for the keys: a zone stays on the pad and keeps the minimum size.
+    static void Shift(Zone z, Zone o, int side, float dx, float dy) {
+        if (side == MOVE) {
+            float w = o.R - o.L, h = o.B - o.T;
+            z.L = Snap(Lim(o.L + dx, 0, 1 - w)); z.R = Math.Min(1, z.L + w); z.T = Snap(Lim(o.T + dy, 0, 1 - h)); z.B = Math.Min(1, z.T + h);
+        } else {
+            if ((side & EL) != 0) z.L = Snap(Lim(o.L + dx, 0, o.R - MinSize));
+            if ((side & ER) != 0) z.R = Snap(Lim(o.R + dx, o.L + MinSize, 1));
+            if ((side & ET) != 0) z.T = Snap(Lim(o.T + dy, 0, o.B - MinSize));
+            if ((side & EB) != 0) z.B = Snap(Lim(o.B + dy, o.T + MinSize, 1));
+        }
+    }
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); MoveTo(e.Location); }
+    internal void MoveTo(Point p) {
         if (Zones == null) return;
         if (drag == 0) {
-            int h, i = Find(e.Location, out h); Hint(i >= 0 && cut.Contains(Zones[i]) ? Zones[i] : null);
+            int h, i = Find(p, out h); Hint(i >= 0 && cut.Contains(Zones[i]) ? Zones[i] : null);
             Cursor = h == MOVE ? Cursors.SizeAll : h == (EL | ET) || h == (ER | EB) ? Cursors.SizeNWSE : h == (ER | ET) || h == (EL | EB) ? Cursors.SizeNESW
                 : (h & (EL | ER)) != 0 ? Cursors.SizeWE : h != 0 ? Cursors.SizeNS : Cursors.Default;
             return;
         }
-        Zone z = Zones[Sel]; float dx = (e.X - from.X) / (float)Width, dy = (e.Y - from.Y) / (float)Height;
-        if (drag == MOVE) {
-            float w = orig.R - orig.L, h = orig.B - orig.T;
-            z.L = Snap(Lim(orig.L + dx, 0, 1 - w)); z.R = Math.Min(1, z.L + w); z.T = Snap(Lim(orig.T + dy, 0, 1 - h)); z.B = Math.Min(1, z.T + h);
-        } else {
-            if ((drag & EL) != 0) z.L = Snap(Lim(orig.L + dx, 0, orig.R - MinSize));
-            if ((drag & ER) != 0) z.R = Snap(Lim(orig.R + dx, orig.L + MinSize, 1));
-            if ((drag & ET) != 0) z.T = Snap(Lim(orig.T + dy, 0, orig.B - MinSize));
-            if ((drag & EB) != 0) z.B = Snap(Lim(orig.B + dy, orig.T + MinSize, 1));
-        }
-        if (Edited != null) Edited(this, EventArgs.Empty);
-        Invalidate();
+        // A shaking click is not a drag.
+        if (!moved && Math.Abs(p.X - from.X) <= SystemInformation.DragSize.Width / 2 && Math.Abs(p.Y - from.Y) <= SystemInformation.DragSize.Height / 2) return;
+        moved = true;
+        Shift(Zones[Sel], orig, drag, (p.X - from.X) / (float)Width, (p.Y - from.Y) / (float)Height);
+        Changed();
     }
+    static bool Ours(Keys data) {
+        Keys key = data & Keys.KeyCode;
+        return (data & (Keys.Control | Keys.Alt)) == 0 && (key == Keys.PageUp || key == Keys.PageDown || key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down);
+    }
+    protected override bool IsInputKey(Keys data) { return Ours(data) || base.IsInputKey(data); }
+    protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (Press(e.KeyData)) e.Handled = true; }
+    // PageUp and PageDown pick a zone; arrows move it 1%, with Shift its right or bottom edge.
+    internal bool Press(Keys data) {
+        if (!Ours(data) || !Chosen) return false;
+        Keys key = data & Keys.KeyCode; drag = 0;
+        if (key == Keys.PageUp || key == Keys.PageDown) { Pick((Sel + (key == Keys.PageDown ? 1 : Zones.Count - 1)) % Zones.Count); return true; }
+        float dx = key == Keys.Left ? -.01f : key == Keys.Right ? .01f : 0, dy = key == Keys.Up ? -.01f : key == Keys.Down ? .01f : 0;
+        Zone z = Zones[Sel], now = z.Clone();
+        if ((data & Keys.Shift) != 0) Shift(now, z, dx != 0 ? ER : EB, dx, dy); else Shift(now, z, MOVE, dx, dy);
+        // Only the axis of the arrow: the other one is not snapped on the way.
+        bool across = dx != 0;
+        if (across ? now.L == z.L && now.R == z.R : now.T == z.T && now.B == z.B) return true;
+        if (across) { z.L = now.L; z.R = now.R; } else { z.T = now.T; z.B = now.B; }
+        Changed(); return true;
+    }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     // What a zone says in the picture: its name, then a line for each gesture.
     static List<string> Lines(Zone z) {
         List<string> t = new List<string>(); t.Add(z.Name);
@@ -1124,31 +1180,106 @@ class PadView : Control {
     }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Hint(null); }
     protected override void OnPaint(PaintEventArgs e) {
-        Graphics g = e.Graphics; g.Clear(Color.FromArgb(244, 245, 247)); g.SmoothingMode = SmoothingMode.AntiAlias;
+        Graphics g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Window); g.SmoothingMode = SmoothingMode.AntiAlias;
+        float u = g.DpiX / 96;
+        using (GraphicsPath surface = Rounded(new RectangleF(1, 1, Width - 3, Height - 3), 10 * u)) {
+            using (Brush b = new SolidBrush(Theme.Panel)) g.FillPath(b, surface);
+            using (Pen p = new Pen(Focused ? Theme.Accent : Theme.Border, Focused ? 2 : 1)) g.DrawPath(p, surface); // focus always shows
+        }
         if (Zones == null) return;
+        bool touching = false;
+        if (Pads != null) foreach (Pad p in Pads.Values) touching |= p.Rec.Active.Count > 0;
         cut.Clear();
         for (int pass = 0; pass < 2; pass++) for (int i = Zones.Count - 1; i >= 0; i--) {
             bool s = i == Sel; if (s != (pass == 1)) continue;
             Zone z = Zones[i]; RectangleF r = Box(z);
-            using (Brush b = new SolidBrush(s ? Color.FromArgb(90, 0, 103, 192) : Color.FromArgb(70, 100, 116, 139))) g.FillRectangle(b, r);
-            using (Pen p = new Pen(s ? Color.FromArgb(0, 103, 192) : Color.FromArgb(130, 140, 155), s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
-            List<string> t = Lines(z);
-            RectangleF q = RectangleF.Inflate(r, -6, -6); float line = Font.GetHeight(g); int fit = Math.Max(1, (int)(q.Height / line));
-            using (StringFormat f = new StringFormat(StringFormatFlags.NoWrap)) {
+            using (Brush b = new SolidBrush(s ? Color.FromArgb(45, Theme.Accent) : Color.FromArgb(150, Theme.Field))) g.FillRectangle(b, r);
+            using (Pen p = new Pen(s ? Theme.Accent : Theme.Border, s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+            RectangleF q = RectangleF.Inflate(r, -6, -4); float line = Font.GetHeight(g);
+            // The name keeps clear of an arrow from the top edge.
+            bool low = s && gesture != null && gesture.EndsWith("edgetop");
+            using (StringFormat f = new StringFormat(StringFormatFlags.NoWrap))
+            using (Brush ink = new SolidBrush(Theme.Text)) {
                 f.Trimming = StringTrimming.EllipsisCharacter;
-                bool over = t.Count > fit;
-                for (int n = 0; n < Math.Min(t.Count, fit); n++) {
-                    over |= g.MeasureString(t[n], Font, PointF.Empty, f).Width > q.Width;
-                    g.DrawString(n > 0 && n == fit - 1 && t.Count > fit ? "..." : t[n], Font, Brushes.Black, new RectangleF(q.X, q.Y + n * line, q.Width, line + 1), f);
-                }
-                if (over) cut.Add(z);
+                if (g.MeasureString(z.Name, Font, PointF.Empty, f).Width > q.Width) cut.Add(z);
+                g.DrawString(z.Name, Font, ink, new RectangleF(q.X, low ? q.Bottom - line : q.Y, q.Width, line + 1), f);
             }
-            if (s) foreach (PointF c in new PointF[] { new PointF(r.Left, r.Top), new PointF(r.Right, r.Top), new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Bottom) })
-                using (Brush b = new SolidBrush(Color.FromArgb(0, 103, 192))) g.FillRectangle(b, c.X - 4, c.Y - 4, 8, 8);
+            if (!s) continue;
+            if (gesture != null && !touching) {
+                RectangleF m = r; // an edge arrow starts at the zone's own rim
+                if (GestureDef.KindOf(gesture) != GKind.Edge) { m = RectangleF.Inflate(r, -4, -4); if (m.Height > 3 * line) { m.Y += line; m.Height -= line; } }
+                DrawMark(g, m, gesture, Theme.Accent);
+            }
+            foreach (PointF c in new PointF[] { new PointF(r.Left, r.Top), new PointF(r.Right, r.Top), new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Bottom) })
+                using (Brush b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, c.X - 4, c.Y - 4, 8, 8);
         }
-        using (Pen p = new Pen(Color.FromArgb(150, 155, 165))) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
         int d = Width / 24;
-        if (Pads != null) foreach (Pad p in Pads.Values) foreach (Pt t in p.Rec.Active.Values) g.FillEllipse(Brushes.OrangeRed, t.X * Width - d / 2, t.Y * Height - d / 2, d, d);
+        if (Pads != null) using (Brush b = new SolidBrush(Theme.Accent)) foreach (Pad p in Pads.Values) foreach (Pt t in p.Rec.Active.Values) g.FillEllipse(b, t.X * Width - d / 2, t.Y * Height - d / 2, d, d);
+    }
+    static GraphicsPath Rounded(RectangleF r, float radius) {
+        GraphicsPath p = new GraphicsPath(); float d = Math.Max(1, Math.Min(2 * radius, Math.Min(r.Width, r.Height)));
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90); p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure(); return p;
+    }
+    // A gesture's picture inside r: the zone here, a small diagram in a row.
+    internal static void DrawMark(Graphics g, RectangleF r, string id, Color color) {
+        if (!GestureDef.Valid(id) || r.Width < 4 || r.Height < 4) return;
+        int n = id[0] - '0'; string name = id.Substring(2); GKind kind = GestureDef.KindOf(id);
+        float side = Math.Min(r.Width, r.Height), cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+        GraphicsState was = g.Save(); g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (SolidBrush fill = new SolidBrush(color)) {
+            if (kind <= GKind.Roll) {
+                float step = Math.Min(r.Width / n, side * .7f), d = Math.Max(3, Math.Min(step * .75f, Math.Min(side * .6f, 40)));
+                using (Pen ring = new Pen(color, Math.Max(1, d / 10)))
+                for (int i = 0; i < n; i++) {
+                    float x = cx + (i - (n - 1) / 2f) * step;
+                    if (kind == GKind.Tap) Disc(g, fill, x, cy, d * .7f);
+                    else if (kind == GKind.Double) { Circle(g, ring, x, cy, d); Circle(g, ring, x, cy, d * .5f); }
+                    else if (kind == GKind.Hold) { Circle(g, ring, x, cy, d); Disc(g, fill, x, cy, d * .6f); }
+                    else {
+                        int order = name == "rollright" ? i + 1 : n - i;
+                        if (d < 9) { Disc(g, fill, x, cy, d * (1 - .15f * (order - 1))); continue; } // too small for figures: the first is the largest
+                        Disc(g, fill, x, cy, d);
+                        using (Font f = new Font("Segoe UI", d * .6f, FontStyle.Bold, GraphicsUnit.Pixel))
+                        using (SolidBrush ink = new SolidBrush(color.GetBrightness() > .5f ? Color.Black : Color.White))
+                        using (StringFormat mid = new StringFormat()) {
+                            mid.Alignment = mid.LineAlignment = StringAlignment.Center;
+                            g.DrawString(order.ToString(), f, ink, new RectangleF(x - d, cy - d, 2 * d, 2 * d), mid);
+                        }
+                    }
+                }
+            } else {
+                float wide = Math.Max(1.2f, Math.Min(side / 14, 4));
+                using (Pen p = new Pen(color, wide)) {
+                    p.StartCap = p.EndCap = LineCap.Round;
+                    if (kind == GKind.Edge) {
+                        bool across = name == "edgeleft" || name == "edgeright";
+                        float sx = name == "edgeleft" ? r.X : name == "edgeright" ? r.Right : cx, sy = name == "edgetop" ? r.Y : name == "edgebottom" ? r.Bottom : cy;
+                        float dx = name == "edgeleft" ? 1 : name == "edgeright" ? -1 : 0, dy = name == "edgetop" ? 1 : name == "edgebottom" ? -1 : 0;
+                        float length = (across ? r.Width : r.Height) * .6f, rim = side * .25f;
+                        g.DrawLine(p, sx - dy * rim, sy - dx * rim, sx + dy * rim, sy + dx * rim);
+                        Arrow(g, p, sx, sy, sx + dx * length, sy + dy * length, Math.Min(length * .5f, side * .2f));
+                    } else {
+                        float dx = name.EndsWith("left") ? -1 : name.EndsWith("right") ? 1 : 0, dy = name.StartsWith("up") ? -1 : name.StartsWith("down") ? 1 : 0;
+                        float length = side * (dx != 0 && dy != 0 ? .55f : .7f), gap = Math.Min(side * .8f / n, side * .25f);
+                        float norm = (float)Math.Sqrt(dx * dx + dy * dy); float ux = dx / norm, uy = dy / norm;
+                        for (int i = 0; i < n; i++) {
+                            float off = (i - (n - 1) / 2f) * gap, x = cx - uy * off, y = cy + ux * off;
+                            Arrow(g, p, x - ux * length / 2, y - uy * length / 2, x + ux * length / 2, y + uy * length / 2, Math.Min(gap * .7f, length * .3f));
+                        }
+                    }
+                }
+            }
+        }
+        g.Restore(was);
+    }
+    static void Disc(Graphics g, Brush b, float x, float y, float d) { g.FillEllipse(b, x - d / 2, y - d / 2, d, d); }
+    static void Circle(Graphics g, Pen p, float x, float y, float d) { g.DrawEllipse(p, x - d / 2, y - d / 2, d, d); }
+    static void Arrow(Graphics g, Pen p, float x0, float y0, float x1, float y1, float head) {
+        float dx = x1 - x0, dy = y1 - y0, len = (float)Math.Sqrt(dx * dx + dy * dy); if (len <= 0) return;
+        float ux = dx / len, uy = dy / len;
+        g.DrawLine(p, x0, y0, x1, y1);
+        g.DrawLines(p, new PointF[] { new PointF(x1 - (ux - uy) * head, y1 - (uy + ux) * head), new PointF(x1, y1), new PointF(x1 - (ux + uy) * head, y1 - (uy - ux) * head) });
     }
 }
 
@@ -1956,9 +2087,11 @@ class SettingsForm : Form {
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), close = new Button(), gadd = new Button();
+    ContextMenuStrip zonemenu; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), gadd = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
+    TableLayoutPanel main, first, zonebar, empty, gesturearea; Label emptytext; bool renaming; string oldName;
+    const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Label heading; Button toggle = new Button(), details = new Button(); LinkLabel tunelink = new LinkLabel();
     List<int> sideRows = new List<int>(); int sideAt = -1; string sideTip = "", fullWarning = ""; bool settingsOpen; // sideRows: each sidebar row's profile, -1 for a heading
@@ -2083,9 +2216,9 @@ class SettingsForm : Form {
         Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
         content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true; // only ever downwards
-        TableLayoutPanel main = Filled("main", 4, 3, 100); main.Padding = new Padding(10, 8, 10, 4);
+        main = Filled("main", 7, 6, 100); main.Padding = new Padding(10, 8, 10, 4);
 
-        TableLayoutPanel first = Grid("profilerow", 100, 0); heading = Wrap("profiletitle", "");
+        first = Grid("profilerow", 100, 0); heading = Wrap("profiletitle", "");
         Line(first, 0, heading, Btn(toggle, "profilesettingsbutton", "Profile settings \u25be"));
         settings = Grid("profilesettings", 100); settings.Padding = new Padding(4); settings.Margin = new Padding(0, 4, 0, 0); settings.Visible = false;
         TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
@@ -2099,36 +2232,41 @@ class SettingsForm : Form {
         Across(settings, 3, Wrap("help", "If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
             "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps."));
 
-        TableLayoutPanel columns = Filled("columns", 1, 0, 57, 43);
-        TableLayoutPanel left = Filled("left", 4, 1, 100); left.Margin = new Padding(0, 0, 12, 0);
-        host.Name = "padhost"; host.Dock = DockStyle.Fill; view.Name = "pad"; view.Pads = pads; view.Tip = tip; host.Controls.Add(view);
-        host.SizeChanged += delegate { FitPad(); };
+        // The picture, with a message in its place while there is nothing to show.
+        host.Name = "padhost"; host.Dock = DockStyle.Fill; host.Margin = new Padding(0, 4, 0, 2); view.Name = "pad"; view.Pads = pads; view.Tip = tip;
+        empty = Grid("empty", 100); empty.AutoSize = false; empty.Dock = DockStyle.Fill; empty.RowCount = 4;
+        foreach (RowStyle row in new RowStyle[] { new RowStyle(SizeType.Percent, 50), new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.Percent, 50) }) empty.RowStyles.Add(row);
+        emptytext = Caption("emptytext", ""); emptytext.Anchor = AnchorStyles.None; Btn(addfirst, "addfirstzone", "Add zone"); addfirst.Anchor = AnchorStyles.None;
+        empty.Controls.Add(emptytext, 0, 1); empty.Controls.Add(addfirst, 0, 2);
+        host.Controls.Add(view); host.Controls.Add(empty);
+        host.SizeChanged += delegate { PlacePad(); };
         live = Wrap("live", ""); live.AutoSize = false;
-        FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = "zonebuttons"; buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left;
-        buttons.Controls.AddRange(new Control[] { Btn(add, "addzone", "Add zone"), Btn(dup, "copyzone", "Duplicate"), Btn(del, "deletezone", "Delete zone") });
-        Across(left, 0, Wrap("padhelp", "Zones in this profile. Drag a zone to move it. Drag its edges or corners to resize it."));
-        Across(left, 1, host); Across(left, 2, live); Across(left, 3, buttons);
 
-        TableLayoutPanel right = Filled("right", 4, 3, 0, 100);
-        Names(zones, "zone"); Wide(name, "zonename");
-        Line(right, 0, Caption("zonecaption", "Zone"), zones); Line(right, 1, Caption("zonenamecaption", "Name"), name);
+        zonebar = Grid("zonebar", 0, 0, 0, 0, 0, 100);
+        Names(zones, "zone"); zones.Anchor = AnchorStyles.Left; zones.Width = 220;
+        name.Name = "zonename"; name.AccessibleName = "Zone name"; name.Anchor = AnchorStyles.Left; name.Width = 220; name.Visible = false;
+        Btn(add, "addzone", "Add zone"); Btn(zmenu, "zonemenu", "..."); zmenu.AccessibleName = "Rename, duplicate or delete the zone";
+        Line(zonebar, 0, Caption("zonecaption", "Zone"), zones, name, add, zmenu);
+
+        gesturearea = Filled("gesturearea", 2, 1, 100);
         TableLayoutPanel head = Grid("gesturehead", 100, 0); Line(head, 0, Caption("gesturescaption", "Gestures in this zone"), Btn(gadd, "addgesture", "Add gesture"));
-        Across(right, 2, head);
+        Across(gesturearea, 0, head);
         rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
         list = Grid("gesturelist", 100); list.Dock = DockStyle.Top; rows.Controls.Add(list);
-        Across(right, 3, rows);
-        Line(columns, 0, left, right);
+        Across(gesturearea, 1, rows);
 
         banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
         icon.Name = "warnicon"; icon.Size = new Size(16, 16); icon.Anchor = AnchorStyles.Left; icon.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, icon.ClientSize); };
         warning = new Label(); warning.Name = "warning"; warning.UseMnemonic = false; warning.AutoSize = false; warning.AutoEllipsis = true; warning.Tag = "ellipsis";
         warning.Height = 18; warning.TextAlign = ContentAlignment.MiddleLeft; warning.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         Line(banner, 0, icon, warning, Btn(details, "details", "Details"), Btn(open, "touchpad", "Open touchpad settings"));
-        banner.SizeChanged += delegate { MinContent(); }; settings.SizeChanged += delegate { MinContent(); };
         details.Click += delegate { MessageBox.Show(this, fullWarning, "CornerTap"); };
         open.Click += delegate { OpenTouchpad(); };
 
-        Across(main, 0, first); Across(main, 1, settings); Across(main, 2, banner); Across(main, 3, columns);
+        Across(main, 0, first); Across(main, 1, settings); Across(main, 2, banner); Across(main, 3, host); Across(main, 4, live); Across(main, 5, zonebar); Across(main, 6, gesturearea);
+        main.RowStyles[3] = new RowStyle(SizeType.Absolute, PadLeast);
+        foreach (Control part in new Control[] { first, settings, banner, live, zonebar }) part.SizeChanged += delegate { MinContent(); };
+        main.Layout += delegate { FitPad(); }; // before the rows are placed
         content.Controls.Add(main);
 
         TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
@@ -2179,12 +2317,20 @@ class SettingsForm : Form {
         gadd.Click += delegate { EditGesture(null); };
         zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
         name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; tip.SetToolTip(zones, Nm(Cur.Name)); Dirty(); };
-        add.Click += delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
-        dup.Click += delegate {
-            Zone z = Cur.Clone(); z.Name += " copy"; float w = z.R - z.L, h = z.B - z.T; z.L = Math.Min(1 - w, z.L + .05f); z.R = z.L + w; z.T = Math.Max(0, z.T - .1f); z.B = z.T + h;
-            Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty();
+        EventHandler newZone = delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
+        add.Click += newZone; addfirst.Click += newZone;
+        zonemenu = new ContextMenuStrip();
+        // Later, so that the menu has given the focus back before the name box takes it.
+        zonemenu.Items.Add("Rename", null, delegate { BeginInvoke(new MethodInvoker(RenameZone)); });
+        zonemenu.Items.Add("Duplicate", null, delegate { CopyZone(); });
+        zonemenu.Items.Add("Delete", null, delegate { DeleteZone(); });
+        Theme.Menu(zonemenu);
+        zmenu.Click += delegate { zonemenu.Show(zmenu, new Point(0, zmenu.Height)); };
+        name.LostFocus += delegate { EndRename(false); };
+        name.KeyDown += delegate(object s, KeyEventArgs e) {
+            if (e.KeyCode != Keys.Enter && e.KeyCode != Keys.Escape) return;
+            e.Handled = e.SuppressKeyPress = true; EndRename(e.KeyCode == Keys.Escape); zones.Focus();
         };
-        del.Click += delegate { int i = view.Sel; Pr.Zones.RemoveAt(i); Fill(Math.Min(i, Pr.Zones.Count - 1)); Dirty(); };
         startup.CheckedChanged += delegate { Dirty(); };
         save.Click += delegate { Save(); }; close.Click += delegate { Close(); };
         FormClosing += delegate(object s, FormClosingEventArgs e) {
@@ -2196,7 +2342,7 @@ class SettingsForm : Form {
         };
         // Followed as it changes: a window closed while minimized still comes back maximized if it was.
         Resize += delegate { if (ready && WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized; };
-        FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); };
+        FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); zonemenu.Dispose(); };
         save.Enabled = false; Listen(); ResumeLayout(false); PerformLayout();
 
         // Sizes from here on are in real pixels.
@@ -2209,7 +2355,7 @@ class SettingsForm : Form {
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height;
         live.SizeChanged += delegate { TrimLive(); };
         Live("Touch the trackpad to see your fingers here. No actions are sent while this window is in front.");
-        ready = true; Rows(); Warn(); FitPad();
+        ready = true; Rows(); Warn(); MinContent();
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
@@ -2222,16 +2368,27 @@ class SettingsForm : Form {
     protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); Fit(Screen.FromControl(this).WorkingArea.Size); } // also after a move
     // Back from minimized, as it was before.
     internal void Restore() { if (WindowState == FormWindowState.Minimized) WindowState = big ? FormWindowState.Maximized : FormWindowState.Normal; }
-    // The pad keeps its shape and takes what room there is, in the middle.
+    static int Tall(Control c) { return c.Height + c.Margin.Vertical; }
+    // The height of everything but the picture and the rows.
+    int Around() {
+        return main.Padding.Vertical + host.Margin.Vertical + Tall(first) + (settingsOpen ? Tall(settings) : 0) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live) + Tall(zonebar);
+    }
+    // The picture is as high as its shape and the rows allow, but not under its least height.
     void FitPad() {
+        int h = Math.Min(main.ClientSize.Height - Around() - (int)(RowsLeast * k), Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal) * 328 / 560));
+        float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
+        if (main.RowStyles[3].Height != high) main.RowStyles[3].Height = high;
+    }
+    // The pad keeps its shape, in the middle.
+    void PlacePad() {
         Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
         view.SetBounds((s.Width - w) / 2, (s.Height - h) / 2, w, h);
     }
     // Below this height the content scrolls. Never sideways.
-    void MinContent() { content.AutoScrollMinSize = new Size(0, Scaled(0, 400).Height + (settingsOpen ? settings.Height : 0) + (warning.Text.Length > 0 ? banner.Height : 0)); }
+    void MinContent() { content.AutoScrollMinSize = new Size(0, Around() + (int)((PadLeast + RowsLeast) * k)); FitPad(); }
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this);
-        sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = Theme.Panel;
+        sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = Theme.Panel;
         foreach (Control c in new Control[] { content, tuning, rows, profs }) Theme.DarkScroll(c);
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
@@ -2338,7 +2495,7 @@ class SettingsForm : Form {
     Profile Pr { get { return cfg.Profiles[pi]; } }
     Zone Cur { get { return Pr.Zones[view.Sel]; } }
     public static string Nm(string s) { return s.Length == 0 ? "(no name)" : s; }
-    void Dirty() { dirty = true; save.Enabled = true; view.Invalidate(); Warn(); }
+    void Dirty() { dirty = true; save.Enabled = true; view.Describe(); view.Invalidate(); Warn(); }
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
         FillSide(); heading.Text = on ? Nm(p.Name) : "No profile"; if (!on) Settings(false);
@@ -2347,10 +2504,29 @@ class SettingsForm : Form {
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
     }
     void Fill(int i) {
+        EndRename(false);
         loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
-        bool on = i >= 0; name.Enabled = zones.Enabled = del.Enabled = dup.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
+        bool on = i >= 0; name.Enabled = zones.Enabled = zmenu.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
         tip.SetToolTip(zones, on ? Nm(c.Name) : "");
-        loading = false; view.Invalidate(); Rows();
+        bool none = pi < 0, bare = view.Zones.Count == 0; // no profile has no zones either
+        emptytext.Text = none ? "Add a profile to start" : "Add a zone to start";
+        view.Visible = gesturearea.Visible = !bare; empty.Visible = bare; addfirst.Visible = !none;
+        loading = false; view.Describe(); view.Invalidate(); Rows();
+    }
+    void CopyZone() {
+        Zone z = Cur.Clone(); z.Name += " copy"; float w = z.R - z.L, h = z.B - z.T; z.L = Math.Min(1 - w, z.L + .05f); z.R = z.L + w; z.T = Math.Max(0, z.T - .1f); z.B = z.T + h;
+        Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty();
+    }
+    void DeleteZone() { int i = view.Sel; Pr.Zones.RemoveAt(i); Fill(Math.Min(i, Pr.Zones.Count - 1)); Dirty(); }
+    // The name box takes the drop-down's place until Enter or until the focus leaves; Esc brings the old name back.
+    internal void RenameZone() {
+        if (renaming || view.Sel < 0) return;
+        renaming = true; oldName = Cur.Name; name.Visible = true; zones.Visible = false; name.Focus(); name.SelectAll();
+    }
+    void EndRename(bool restore) {
+        if (!renaming) return;
+        renaming = false; if (restore && name.Text != oldName) name.Text = oldName; // the box writes it back
+        zones.Visible = true; name.Visible = false;
     }
     // The list of gestures in the selected zone. Made again only when what it shows has changed.
     void Rows() {
@@ -3606,6 +3782,7 @@ class App : Form {
         CheckEditor(s);
         CheckMouseSettings(s, outPath);
         CheckTheme(s);
+        CheckPicture(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -3614,6 +3791,67 @@ class App : Form {
         return 0.2126 * part(c.R) + 0.7152 * part(c.G) + 0.0722 * part(c.B);
     }
     static double Contrast(Color a, Color b) { double x = Light(a), y = Light(b); return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05); }
+    // The picture's keys and clicks, its marks, the empty states, renaming and its least height.
+    static void CheckPicture(StringBuilder s) {
+        using (PadView pad = new PadView()) {
+            pad.Size = new Size(561, 329);
+            Zone a = new Zone(), b = new Zone(); a.Name = "A"; a.L = .2f; a.R = .6f; a.T = .2f; a.B = .6f; b.Name = "B"; b.L = .4f; b.R = .8f; b.T = .4f; b.B = .8f;
+            List<Zone> zones = new List<Zone>(); zones.Add(a); zones.Add(b); pad.Zones = zones; pad.Sel = 0;
+            int picked = 0, edited = 0; pad.Picked += delegate { picked++; }; pad.Edited += delegate { edited++; };
+            Func<Zone, string> at = delegate(Zone z) { return Math.Round(z.L * 100) + " " + Math.Round(z.T * 100) + " " + Math.Round(z.R * 100) + " " + Math.Round(z.B * 100); };
+            pad.Press(Keys.PageDown); string seen = pad.Sel + " "; pad.Press(Keys.PageDown); seen += pad.Sel + " "; pad.Press(Keys.PageUp);
+            Expect(s, "PageDown and PageUp pick a zone", seen + pad.Sel + " " + picked, "1 0 1 3");
+            pad.Sel = 0; pad.Press(Keys.Right);
+            Expect(s, "Right moves 1%", at(a) + " " + edited, "21 20 61 60 1");
+            pad.Press(Keys.Shift | Keys.Right); pad.Press(Keys.Shift | Keys.Down);
+            Expect(s, "Shift and arrows move the right and bottom edge", at(a) + " " + edited, "21 20 62 61 3");
+            Expect(s, "the picture reports the zone", pad.AccessibleName, "Trackpad, zone A, left 21%, top 20%, width 41%, height 41%");
+            a.L = .6f; a.R = 1; a.T = 0; a.B = .08f; edited = 0;
+            pad.Press(Keys.Right); pad.Press(Keys.Up); pad.Press(Keys.Shift | Keys.Right); pad.Press(Keys.Shift | Keys.Up);
+            Expect(s, "keys stop at the pad's edge and the minimum size", at(a) + " " + edited, "60 0 100 8 0");
+            a.L = .2f; a.R = .6f; a.T = .2f; a.B = .6f; pad.Sel = -1;
+            Point both = new Point(280, 164); seen = "";
+            for (int i = 0; i < 3; i++) { pad.Down(both, true); pad.Up(both); seen += pad.Sel; }
+            Expect(s, "a second click goes to the zone under", seen, "010");
+            edited = 0; pad.Down(both, true); pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up(new Point(both.X + 56, both.Y));
+            Expect(s, "a drag moves and picks nothing else", pad.Sel + " " + at(a) + " " + edited, "0 30 20 70 60 1");
+        }
+        string blank = "";
+        using (Bitmap b = new Bitmap(40, 28))
+        using (Graphics g = Graphics.FromImage(b))
+            for (int f = 1; f <= 4; f++) foreach (GestureDef def in GestureDef.All) {
+                string id = f + "-" + def.Name; if (!GestureDef.Valid(id)) continue;
+                g.Clear(Color.Black); PadView.DrawMark(g, new RectangleF(0, 0, 40, 28), id, Color.White);
+                bool any = false; for (int x = 0; x < 40 && !any; x++) for (int y = 0; y < 28 && !any; y++) any = b.GetPixel(x, y).R > 100;
+                if (!any) blank += id + " ";
+            }
+        Expect(s, "every gesture has a mark", blank, "");
+
+        using (SettingsForm f = new SettingsForm(new Config(), "", null, delegate { })) {
+            Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            Func<string> state = delegate { return one("emptytext").Text + " " + Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("addfirstzone")) + " " + Clipped.Shown(one("pad")); };
+            Expect(s, "no profiles", state(), "Add a profile to start False False False");
+        }
+        Config c = new Config(); c.Profiles.Add(new Profile());
+        using (SettingsForm f = new SettingsForm(c, "", null, delegate { }))
+        using (Form host = Unshown(f)) {
+            Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            Expect(s, "no zones", one("emptytext").Text + " " + Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("addfirstzone")) + " " + Clipped.Shown(one("pad")), "Add a zone to start False True False");
+            Resized(f, new Size(1200, 800)); Expect(s, "the empty picture fits", Laid(f, new Size(1200, 800)), "");
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("addfirstzone"), new object[] { EventArgs.Empty });
+            Expect(s, "the first zone shows the rows", Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("pad")) + " " + Clipped.Shown(one("empty")), "True True False");
+
+            f.RenameZone();
+            Expect(s, "Rename shows the name box", Clipped.Shown(one("zonename")) + " " + Clipped.Shown(one("zone")) + " " + one("zonename").Text, "True False Zone 1");
+            one("zonename").Text = "Corner";
+            typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Escape) });
+            Expect(s, "Esc restores the name", Clipped.Shown(one("zonename")) + " " + Clipped.Shown(one("zone")) + " " + ((ComboBox)one("zone")).Text, "False True Zone 1");
+
+            float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+            Size small = new Size((int)(960 * k), (int)(660 * k)); Resized(f, small);
+            Expect(s, "the picture and the rows keep a least height", (one("pad").Height >= (int)(155 * k)) + " " + (one("gesturearea").Height >= (int)(160 * k)), "True True");
+        }
+    }
     static void CheckTheme(StringBuilder s) {
         using (Panel host = Host(300, 100))
         using (DarkCombo c = new DarkCombo()) {
