@@ -12,6 +12,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 - **Gestures:** with one to four fingers: tap, double tap, hold, and swipes left, right, up, down and diagonally. With one finger, also swipes in from the left, right, top or bottom edge.
 - **Directional taps:** with two to four fingers, put them down one after another for **Tap left to right** or **Tap right to left**.
 - **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause, switching tabs and the F13 to F24 keys.
+- **Hold mouse button:** rest, then drag with one finger while the left, right or middle button stays down.
 - **Open:** a program, folder, file or web address. Tap a corner to open your email.
 - **Type text:** tap a corner to type your home address.
 - **Steps:** several keys, texts and openings in a row, with pauses between them.
@@ -46,6 +47,60 @@ CornerTap runs in the notification area near the clock. Double-click its icon to
 
 To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
 
+The settings window has two tabs. **Gestures** is where you set up profiles, zones and actions. **Tuning & log** sets how touches are judged and whether they are logged. **Save** applies both.
+
+### Holding a mouse button
+
+The **Hold mouse button** action keeps the left, right or middle button down while you drag. It only works on a **Hold** gesture.
+
+1. Rest your fingers in the zone for half a second. The button goes down.
+2. Drag with one finger. If you rested two or three fingers, lift all but one first: the pointer only moves with one finger. Holds with four fingers have not been tested.
+3. Lift the last finger. The button is released. A right-drag shows its menu then. A middle-drag scrolls where the program supports it.
+
+While the button is held, scrolling is blocked and no other gesture runs. Pressing any mouse button releases it, and that press does nothing else. It is also released when you lock the PC or it sleeps, when you turn CornerTap off or exit it, when you save settings, and after 10 seconds without any report from the trackpad.
+
+If you have swapped the mouse buttons in Windows, **left** and **right** mean the physical buttons, as they do for the **Left click** and **Right click** actions.
+
+### Tuning
+
+Each limit has its own value for one, two, three and four fingers. A touch uses the values for the most fingers it had down at once.
+
+| Limit | What it means | 1 finger | 2 fingers | 3 fingers | 4 fingers | Range |
+|---|---|---|---|---|---|---|
+| **Tap max (ms)** | A touch that lasts longer than this is not a tap. | 350 | 350 | 350 | 350 | 150 to 600 |
+| **Roll min (ms)** | For **Tap left to right** and **Tap right to left**: the least time from the first finger landing to the last. | - | 25 | 40 | 70 | 10 to 200 |
+| **Spacing min (%)** | For the same two gestures: the smallest sideways gap between neighbouring fingers, as a share of the trackpad's width. 0 turns it off. | - | 0 | 0 | 0 | 0 to 40 |
+| **Swipe distance (%)** | How far the fingers must move for a swipe, as a share of the trackpad's width. | 7 | 7 | 7 | 7 | 5 to 25 |
+
+A touch that is under **Roll min** or **Spacing min** counts as a plain tap. A tap from one side to the other can last up to 700 ms, whatever **Tap max** says.
+
+**Reset limits** puts the defaults back in the boxes. Click **Save** to apply them.
+
+**Last touch** shows what your latest touch measured and what it counts as. It uses the values in the boxes, so you can try a change before you save it.
+
+## The log
+
+CornerTap writes a log to `CornerTap.log`, next to the app. It is on by default and keeps 7 days; you can choose 1 to 90, or turn it off, on the **Tuning & log** tab. Turning it off stops new lines, and the old ones are still removed as they age. If the file passes 10 MB, the oldest half is dropped. **Open log** opens it.
+
+Every touch with two or more fingers is logged. A one-finger touch is logged only if it starts in a zone that has a one-finger gesture in a profile that applies to the active window.
+
+Each touch gets a line when the fingers lift:
+
+```
+2026-12-29 14:03:07.412  2 fingers  120 ms  roll 31 ms  spacing 20%  moved 1%  landed 0@.41,.60 31@.61,.58  -> 2-rollright, profile Default, ran Key
+```
+
+- The date and time.
+- The number of fingers and how long the touch lasted.
+- `roll`: the time from the first finger landing to the last. `spacing`: the smallest sideways gap between neighbouring fingers. Neither is shown for one finger.
+- `moved`: how far the touch moved.
+- `landed`: for each finger, milliseconds after the first one, then `@` and where it landed: across and down, from 0 (left or top) to 1.
+- After `->`: the gesture, the profile and the type of action that ran, or why nothing ran, such as `400 ms is over Tap max 350` or `no action set here`.
+
+A double tap, a hold, or a tap that waited to see whether a second one followed can add a second line, starting with `->`, when it runs.
+
+When a held mouse button is released, a line says why, such as `-> released left button: fingers lifted`.
+
 ## Which profile is used
 
 If more than one profile fits the active window, the most specific one goes first:
@@ -64,12 +119,13 @@ If that profile has no action for a gesture in that spot, the next matching prof
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
-- **Clicks near a double tap:** where both a tap and a double tap are set, a press within the **Longest tap** time of touching is blocked, like any click in a tap zone, so it cannot drag. Rest a little longer before pressing. Where only a double tap is set, a click made during a touch or while a tap waits is held for a moment and delivered afterwards. Press-and-drag still works: the press goes through once the finger moves or stays down. Ctrl or Shift clicks may lose the modifier.
+- **Clicks near a double tap:** where both a tap and a double tap are set, a press within the **Tap max** time of touching is blocked, like any click in a tap zone, so it cannot drag. Rest a little longer before pressing. Where only a double tap is set, a click made during a touch or while a tap waits is held for a moment and delivered afterwards. Press-and-drag still works: the press goes through once the finger moves or stays down. Ctrl or Shift clicks may lose the modifier.
 - **Holds:** a finger resting on the trackpad can trigger one.
 - **Edge swipes:** the zone has to reach that edge of the trackpad.
 - **Four fingers:** some trackpads cannot report four.
-- **Older versions:** an older CornerTap drops the newer gestures and actions if it saves the settings.
-- **Administrator windows:** Windows blocks typing into windows that run as administrator.
+- **Older versions:** an older CornerTap drops the newer gestures, actions and settings if it saves the settings. The first time this version saves over the previous format, it keeps a copy as `CornerTap.v6.ini`.
+- **Administrator windows:** Windows blocks typing into windows that run as administrator. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
+- **Ending CornerTap from Task Manager:** while it holds a mouse button, this can leave the button down. Click that button to clear it.
 - **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
 - **Steps:** they stop when the active window changes, including when a step such as Alt+Tab changes it.
 - **Slow programs:** after opening one, you may need a longer pause before the next step.
@@ -80,7 +136,9 @@ If that profile has no action for a gesture in that spot, the next matching prof
 
 ## Privacy
 
-CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. It doesn't record them, and it has no network code. Settings are stored in `CornerTap.ini` next to the app.
+CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. Settings are stored in `CornerTap.ini` next to the app.
+
+The [log](#the-log) is on by default. It holds touch timings and positions, gesture names, profile names and action types, plus the reason when nothing ran. It never holds window titles, app names, keys, typed text or what **Open** opens. It stays on this PC: CornerTap has no network code.
 
 Text you save to be typed is plain text in `CornerTap.ini`, its backups and `check.txt`, so don't save passwords. A settings file can make gestures open programs, so don't use one from someone you don't trust.
 

@@ -2,3 +2,6 @@
 CornerTap*.ini
 check.txt
 shot*.png
+logbuild-hold/
+logbuild/
+CornerTap.log
