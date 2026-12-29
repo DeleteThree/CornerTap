@@ -47,11 +47,35 @@ CornerTap runs in the notification area near the clock. Double-click its icon to
 
 To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete its folder. To remove your settings and log too, delete `%LOCALAPPDATA%\CornerTap`.
 
-The settings window has two tabs. **Gestures** is where you set up profiles, zones and actions. **Tuning & log** sets how touches are judged and whether they are logged. **Save** applies both.
+### The settings window
+
+The sidebar on the left lists your profiles under **All apps** and **Apps**. Click a profile to set it up. **+ Add** makes a new one. Below the list are **Tuning & log**, **Start CornerTap when I sign in to Windows** and a link to Windows' touchpad settings. **Save** applies everything.
+
+**Profile settings**, at the top of a profile, opens its name, where it is active, its apps and its window title. **Pick an app** lists the apps that have a window open. **Duplicate** and **Delete profile** are there too.
+
+### Zones
+
+The picture shows your trackpad. Click a zone to pick it. Drag it to move it, or drag an edge or corner to resize it. Where zones overlap, click again to pick the next one.
+
+In the bar under the picture, choose a zone or click **Add zone**. The **...** button renames, duplicates or deletes the zone.
+
+To use the keys, click the picture or Tab to it:
+
+- **PageUp** and **PageDown** pick a zone.
+- The arrows move it by 1% of the trackpad.
+- **Shift** and the arrows move its right or bottom edge.
+
+### Gestures and actions
+
+Each gesture in the zone has a row: **Taps** in one column, **Swipes and edges** in the other. Choose what it does from the drop-down. **Nothing** clears it.
+
+Choices ending in **...** open the action editor. When a row has an **Edit** button, it opens the editor again. At the bottom of the editor, **Use for** moves the action to another gesture.
+
+**More gestures** shows the rest. Pick 1 to 4 fingers there. A gesture that has an action in the zone moves up to the main rows.
 
 ### Holding a mouse button
 
-The **Hold mouse button** action keeps the left, right or middle button down while you drag. It only works on a **Hold** gesture.
+**Hold left button**, **Hold right button** and **Hold middle button** keep that button down while you drag. They only work on a **Hold** gesture.
 
 1. Rest your fingers in the zone for half a second. The button goes down.
 2. Drag with one finger. If you rested two or three fingers, lift all but one first: the pointer only moves with one finger. Holds with four fingers have not been tested.
@@ -62,6 +86,8 @@ While the button is held, scrolling is blocked and no other gesture runs. Pressi
 If you have swapped the mouse buttons in Windows, **left** and **right** mean the physical buttons, as they do for the **Left click** and **Right click** actions.
 
 ### Tuning
+
+Click **Tuning & log** in the sidebar. It sets how touches are judged and whether they are logged. Click a profile to go back.
 
 Each limit has its own value for one, two, three and four fingers. A touch uses the values for the most fingers it had down at once.
 
@@ -80,7 +106,7 @@ A touch that is under **Roll min** or **Spacing min** counts as a plain tap. A t
 
 ## The log
 
-CornerTap writes a log to `CornerTap.log`, in `%LOCALAPPDATA%\CornerTap` with the settings. It is on by default and keeps 7 days; you can choose 1 to 90, or turn it off, on the **Tuning & log** tab. Turning it off stops new lines, and the old ones are still removed as they age. If the file passes 10 MB, the oldest half is dropped. **Open log** opens it.
+CornerTap writes a log to `CornerTap.log`, in `%LOCALAPPDATA%\CornerTap` with the settings. It is on by default and keeps 7 days; you can choose 1 to 90, or turn it off, on the **Tuning & log** page. Turning it off stops new lines, and the old ones are still removed as they age. If the file passes 10 MB, the oldest half is dropped. **Open log** opens it.
 
 Every touch with two or more fingers is logged. A one-finger touch is logged only if it starts in a zone that has a one-finger gesture in a profile that applies to the active window.
 
@@ -115,7 +141,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 ## Known limits
 
 - **Three- and four-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
-- **Taps and roll taps:** while Windows' **Tap with two fingers to right-click** or **Pinch to zoom** is on, the gestures they clash with are greyed out in the gesture dialog, as are three- and four-finger gestures Windows uses. The dialog says what to turn off. Gestures you already saved are kept, and Settings warns you about them.
+- **Taps and roll taps:** while Windows' **Tap with two fingers to right-click** or **Pinch to zoom** is on, the gestures they clash with are greyed out, as are three- and four-finger gestures Windows uses. A greyed row's drop-down says what to do in Windows, and so does the action editor. Gestures you already saved are kept, and Settings warns you about them.
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
