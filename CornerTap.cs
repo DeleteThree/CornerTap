@@ -2480,7 +2480,7 @@ class SettingsForm : Form {
         padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Page(false); Settings(true); Dirty(); };
         pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
         pdel.Click += delegate {
-            if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile\"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
         };
         pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; heading.Text = Nm(Pr.Name); FillSide(); Dirty(); };
@@ -4175,7 +4175,7 @@ class App : Form {
                 }
         }
     }
-    // The gesture rows: one for every gesture,what each drop-down does, and what Windows or the zone's edges take away.
+    // The gesture rows: one for every gesture, what each drop-down does, and what Windows or the zone's edges take away.
     static void CheckRows(StringBuilder s) {
         Zone none = new Zone(), some = new Zone(); some.Act["2-double"] = Deed.Key("A"); some.Act["3-left"] = Deed.Key("B"); some.Act["1-tap"] = Deed.Key("C");
         List<string>[] p = SettingsForm.Places(none), q = SettingsForm.Places(some);
