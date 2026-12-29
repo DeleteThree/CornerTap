@@ -3639,6 +3639,17 @@ class App : Form {
         return string.Join(" ", r.ToArray()) + " log " + c.Log + " " + c.LogDays;
     }
     static Config Loaded(string path, string text) { File.WriteAllText(path, text); return Config.Load(path); }
+    static void CheckSharedIni(StringBuilder s) {
+        string root = Path.Combine(Path.GetTempPath(), "cornertap-shared-" + Guid.NewGuid().ToString("N")), exe = Path.Combine(root, "exe"), shared = Path.Combine(root, "shared");
+        string beside = Path.Combine(exe, "CornerTap.ini"); Directory.CreateDirectory(exe);
+        string ini = SharedIni(exe, shared);
+        Expect(s, "no settings anywhere: the folder is made and no file", ini == Path.Combine(shared, "CornerTap.ini") && Directory.Exists(shared) && !File.Exists(ini) ? "none" : "wrong", "none");
+        File.WriteAllText(beside, "beside"); SharedIni(exe, shared);
+        Expect(s, "settings beside the exe are copied to a new shared file", File.Exists(ini) ? File.ReadAllText(ini) : "none", "beside");
+        File.WriteAllText(ini, "shared"); SharedIni(exe, shared);
+        Expect(s, "an existing shared file is kept", File.ReadAllText(ini) + " " + File.ReadAllText(beside), "shared beside");
+        Directory.Delete(root, true);
+    }
     static void CheckLimitFiles(StringBuilder s, string tmp) {
         string v6 = Path.ChangeExtension(tmp, ".v6.ini"), old = "version=6\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=P\r\n"; File.Delete(v6);
         Config c = Loaded(tmp, old); byte[] before = File.ReadAllBytes(tmp);
@@ -3782,6 +3793,7 @@ class App : Form {
         CheckList(s);
         CheckClipped(s);
         CheckFiles(s, outPath);
+        CheckSharedIni(s);
         CheckDeeds(s, outPath);
         CheckRunner(s);
         CheckPopup(s);
@@ -4348,6 +4360,13 @@ class App : Form {
         using (Bitmap b = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height)); b.Save(path, System.Drawing.Imaging.ImageFormat.Png); }
         f.Dispose();
     }
+    // Every copy shares one settings file, so a new build keeps them. One beside the exe is taken over only while there is none.
+    static string SharedIni(string exeDir, string sharedDir) {
+        Directory.CreateDirectory(sharedDir);
+        string ini = Path.Combine(sharedDir, "CornerTap.ini"), beside = Path.Combine(exeDir, "CornerTap.ini");
+        if (!File.Exists(ini) && File.Exists(beside)) File.Copy(beside, ini);
+        return ini;
+    }
     [STAThread] static void Main(string[] a) {
         string dir = AppDomain.CurrentDomain.BaseDirectory, ini = Path.Combine(dir, "CornerTap.ini"), arg = a.Length > 0 ? a[0] : "";
         SetProcessDPIAware(); Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); // tests measure as the app does
@@ -4380,7 +4399,7 @@ class App : Form {
             };
             AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); };
             AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); };
-            try { App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
+            try { ini = SharedIni(dir, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap")); App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
             catch (Exception x) { LetGoHeld("error"); MessageBox.Show(x.Message, "CornerTap"); }
         }
     }

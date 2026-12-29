@@ -32,7 +32,7 @@ So far it has only been used on one Windows 10 PC, with a trackpad that identifi
 
 ## Install
 
-1. Download [CornerTap.exe](https://github.com/DeleteThree/CornerTap/releases/latest/download/CornerTap.exe) and put it in a folder you want to keep. It saves its settings next to itself.
+1. Download [CornerTap.exe](https://github.com/DeleteThree/CornerTap/releases/latest/download/CornerTap.exe) and put it in a folder you want to keep. It saves its settings in `%LOCALAPPDATA%\CornerTap`, so every copy and every new version uses the same ones. If there are none there yet, it first copies a `CornerTap.ini` found next to itself.
 2. Run it. The settings window opens the first time, with a sample YouTube profile.
 
 Windows may warn that the app is from an unknown publisher, because it isn't signed.
@@ -45,7 +45,7 @@ If you'd rather not run a downloaded app, choose **Code > Download ZIP**, unzip 
 
 CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
 
-To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete the folder.
+To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete its folder. To remove your settings and log too, delete `%LOCALAPPDATA%\CornerTap`.
 
 The settings window has two tabs. **Gestures** is where you set up profiles, zones and actions. **Tuning & log** sets how touches are judged and whether they are logged. **Save** applies both.
 
@@ -80,7 +80,7 @@ A touch that is under **Roll min** or **Spacing min** counts as a plain tap. A t
 
 ## The log
 
-CornerTap writes a log to `CornerTap.log`, next to the app. It is on by default and keeps 7 days; you can choose 1 to 90, or turn it off, on the **Tuning & log** tab. Turning it off stops new lines, and the old ones are still removed as they age. If the file passes 10 MB, the oldest half is dropped. **Open log** opens it.
+CornerTap writes a log to `CornerTap.log`, in `%LOCALAPPDATA%\CornerTap` with the settings. It is on by default and keeps 7 days; you can choose 1 to 90, or turn it off, on the **Tuning & log** tab. Turning it off stops new lines, and the old ones are still removed as they age. If the file passes 10 MB, the oldest half is dropped. **Open log** opens it.
 
 Every touch with two or more fingers is logged. A one-finger touch is logged only if it starts in a zone that has a one-finger gesture in a profile that applies to the active window.
 
@@ -136,7 +136,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 
 ## Privacy
 
-CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. Settings are stored in `CornerTap.ini` next to the app.
+CornerTap reads touch positions, the active window's title and app name, and system-wide mouse events, which it uses to block unwanted clicks, scrolling and pointer movement. Settings are stored in `%LOCALAPPDATA%\CornerTap\CornerTap.ini`.
 
 The [log](#the-log) is on by default. It holds touch timings and positions, gesture names, profile names and action types, plus the reason when nothing ran. It never holds window titles, app names, keys, typed text or what **Open** opens. It stays on this PC: CornerTap has no network code.
 
@@ -144,7 +144,7 @@ Text you save to be typed is plain text in `CornerTap.ini`, its backups and `che
 
 ## Self-check
 
-Run `CornerTap.exe --check` to test gesture detection, profiles and settings with simulated touches. The results are written to `check.txt`, which also includes a copy of your settings.
+Run `CornerTap.exe --check` to test gesture detection, profiles and settings with simulated touches. The results are written to `check.txt`, which also includes a copy of the settings in the `CornerTap.ini` next to the app, or the sample ones if there is none. It does not read or change your saved settings in `%LOCALAPPDATA%`.
 
 ## License
 
