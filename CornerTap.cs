@@ -1062,7 +1062,7 @@ class PadView : Control {
     List<Zone> cut = new List<Zone>(); string hint = ""; // the zones whose name did not fit, and the tooltip's text
     public event EventHandler Picked, Edited;
     const int EL = 1, ET = 2, ER = 4, EB = 8, MOVE = 16; const float MinSize = .08f;
-    int drag; Point from; Zone orig; bool again, moved; // again: the press was on the zone already chosen
+    int drag; Point from; Zone orig; bool again, moved; Point pressed; // again: the press was on the zone already chosen
     string gesture;
     // The gesture id drawn in the chosen zone, or null.
     public string Gesture { get { return gesture; } set { gesture = value; Invalidate(); } }
@@ -1099,19 +1099,23 @@ class PadView : Control {
     static string Percent(float v) { return (int)Math.Round(v * 100) + "%"; }
     void Pick(int i) { Sel = i; if (Picked != null) Picked(this, EventArgs.Empty); Describe(); Invalidate(); }
     void Changed() { Describe(); if (Edited != null) Edited(this, EventArgs.Empty); Invalidate(); }
-    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Focus(); Down(e.Location, e.Button == MouseButtons.Left); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); ClickAt(e.Location, e.Button == MouseButtons.Left, delegate { Focus(); }); }
+    // Taking the focus can scroll the parent, which moves the pad under the pointer: the drag is measured from where the pointer then is.
+    internal void ClickAt(Point p, bool left, MethodInvoker focus) {
+        Point screen = PointToScreen(p); focus(); Down(p, left); from = PointToClient(screen);
+    }
     internal void Down(Point p, bool left) {
         int h, i = Find(p, out h); if (i < 0) return;
         again = left && i == Sel; moved = false;
         if (i != Sel) Pick(i);
-        drag = h; from = p; orig = Zones[i].Clone(); Invalidate();
+        drag = h; from = pressed = p; orig = Zones[i].Clone(); Invalidate();
     }
-    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(e.Location); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(); }
     // A click without a drag on the chosen zone goes on to the next zone under the pointer.
-    internal void Up(Point p) {
+    internal void Up() {
         bool next = drag != 0 && again && !moved; drag = 0;
         if (!next || !Chosen) return;
-        for (int n = 1; n < Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(p)) { Pick(i); return; } }
+        for (int n = 1; n < Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(pressed)) { Pick(i); return; } }
     }
     static float Snap(float v) { return (float)Math.Round(v * 100) / 100f; }
     static float Lim(float v, float a, float b) { return Math.Max(a, Math.Min(b, v)); }
@@ -1241,7 +1245,7 @@ class PadView : Control {
                         if (d < 9) { Disc(g, fill, x, cy, d * (1 - .15f * (order - 1))); continue; } // too small for figures: the first is the largest
                         Disc(g, fill, x, cy, d);
                         using (Font f = new Font("Segoe UI", d * .6f, FontStyle.Bold, GraphicsUnit.Pixel))
-                        using (SolidBrush ink = new SolidBrush(color.GetBrightness() > .5f ? Color.Black : Color.White))
+                        using (SolidBrush ink = new SolidBrush(color.ToArgb() == Theme.Accent.ToArgb() ? Theme.OnAccent : Theme.Window))
                         using (StringFormat mid = new StringFormat()) {
                             mid.Alignment = mid.LineAlignment = StringAlignment.Center;
                             g.DrawString(order.ToString(), f, ink, new RectangleF(x - d, cy - d, 2 * d, 2 * d), mid);
@@ -2090,7 +2094,7 @@ class SettingsForm : Form {
     ContextMenuStrip zonemenu; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), gadd = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
-    TableLayoutPanel main, first, zonebar, empty, gesturearea; Label emptytext; bool renaming; string oldName;
+    TableLayoutPanel main, first, zonebar, empty, gesturearea; Label emptytext; bool renaming; string oldName; bool dirtyBefore;
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Label heading; Button toggle = new Button(), details = new Button(); LinkLabel tunelink = new LinkLabel();
@@ -2521,11 +2525,13 @@ class SettingsForm : Form {
     // The name box takes the drop-down's place until Enter or until the focus leaves; Esc brings the old name back.
     internal void RenameZone() {
         if (renaming || view.Sel < 0) return;
-        renaming = true; oldName = Cur.Name; name.Visible = true; zones.Visible = false; name.Focus(); name.SelectAll();
+        renaming = true; oldName = Cur.Name; dirtyBefore = dirty; name.Visible = true; zones.Visible = false; name.Focus(); name.SelectAll();
     }
     void EndRename(bool restore) {
         if (!renaming) return;
-        renaming = false; if (restore && name.Text != oldName) name.Text = oldName; // the box writes it back
+        renaming = false;
+        // The box writes the old name back, which is not a change.
+        if (restore && name.Text != oldName) { name.Text = oldName; dirty = dirtyBefore; save.Enabled = dirty; }
         zones.Visible = true; name.Visible = false;
     }
     // The list of gestures in the selected zone. Made again only when what it shows has changed.
@@ -3811,10 +3817,21 @@ class App : Form {
             Expect(s, "keys stop at the pad's edge and the minimum size", at(a) + " " + edited, "60 0 100 8 0");
             a.L = .2f; a.R = .6f; a.T = .2f; a.B = .6f; pad.Sel = -1;
             Point both = new Point(280, 164); seen = "";
-            for (int i = 0; i < 3; i++) { pad.Down(both, true); pad.Up(both); seen += pad.Sel; }
+            for (int i = 0; i < 3; i++) { pad.Down(both, true); pad.Up(); seen += pad.Sel; }
             Expect(s, "a second click goes to the zone under", seen, "010");
-            edited = 0; pad.Down(both, true); pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up(new Point(both.X + 56, both.Y));
+            edited = 0; pad.Down(both, true); pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up();
             Expect(s, "a drag moves and picks nothing else", pad.Sel + " " + at(a) + " " + edited, "0 30 20 70 60 1");
+            // The focus scrolls the parent 60 up: the same spot on the screen is then 60 further down the pad.
+            edited = 0; pad.ClickAt(both, true, delegate { pad.Top -= 60; });
+            pad.MoveTo(new Point(both.X, both.Y + 60)); pad.Up(); pad.Top += 60;
+            Expect(s, "a click that scrolls moves nothing", at(a) + " " + edited, "30 20 70 60 0");
+        }
+        Config kept = new Config(); Profile one1 = new Profile(); Zone zone = new Zone(); zone.Name = "Z"; zone.R = zone.B = .5f; one1.Zones.Add(zone); kept.Profiles.Add(one1);
+        using (SettingsForm f = new SettingsForm(kept, "", null, delegate { }))
+        using (Form host = Unshown(f)) {
+            f.RenameZone(); f.Controls.Find("zonename", true)[0].Text = "Other";
+            typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("zonename", true)[0], new object[] { new KeyEventArgs(Keys.Escape) });
+            Expect(s, "Esc leaves an unchanged profile clean", f.Controls.Find("save", true)[0].Enabled.ToString(), "False");
         }
         string blank = "";
         using (Bitmap b = new Bitmap(40, 28))
@@ -3846,6 +3863,11 @@ class App : Form {
             one("zonename").Text = "Corner";
             typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Escape) });
             Expect(s, "Esc restores the name", Clipped.Shown(one("zonename")) + " " + Clipped.Shown(one("zone")) + " " + ((ComboBox)one("zone")).Text, "False True Zone 1");
+
+            Func<bool> changed = delegate { return one("save").Enabled; };
+            f.RenameZone(); one("zonename").Text = "Other";
+            typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Escape) });
+            Expect(s, "Esc keeps earlier changes unsaved", changed().ToString(), "True");
 
             float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
             Size small = new Size((int)(960 * k), (int)(660 * k)); Resized(f, small);
