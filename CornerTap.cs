@@ -1601,7 +1601,7 @@ class ActionDialog : Form {
     }
     void Accept() {
         Deed d = Entered();
-        if (d.Type == DeedType.Key) try { KeySender.Parse(d.Value); } catch (Exception) { MessageBox.Show(this, "That key can't be used.", "CornerTap"); return; }
+        if (d.Type == DeedType.Key) try { KeySender.Parse(d.Value); } catch (Exception) { Msg.Show(this, "That key can't be used.", "CornerTap", MessageBoxButtons.OK); return; }
         Result = d; DialogResult = DialogResult.OK;
     }
     void Check() {
@@ -1985,6 +1985,78 @@ class WrapLabel : Label {
     }
 }
 
+// A message box in the app's colours. Windows' own is shown if ours cannot be made.
+static class Msg {
+    public static DialogResult Show(IWin32Window owner, string text, string caption, MessageBoxButtons buttons) {
+        try { using (MsgBox f = new MsgBox(owner as Form, text, caption, buttons)) return f.ShowDialog(owner); }
+        catch (Exception) { return MessageBox.Show(owner, text, caption, buttons); }
+    }
+}
+
+// The form behind Msg, with MessageBox's default, Esc and close box: OK alone closes as OK, Yes and No have no way out
+// but an answer. Ctrl+C copies the caption and text. Text too tall for the screen scrolls.
+class MsgBox : Form {
+    readonly MessageBoxButtons buttons; readonly Form over;
+    readonly Panel body = new Panel(), bar = new Panel(); readonly WrapLabel say = new WrapLabel(); readonly List<Button> row = new List<Button>();
+    float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it
+
+    public MsgBox(Form owner, string text, string caption, MessageBoxButtons set) {
+        buttons = set; over = owner;
+        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+        SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleMode = AutoScaleMode.None; Text = caption;
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowIcon = false; ShowInTaskbar = owner == null; StartPosition = FormStartPosition.Manual;
+        body.Name = "body"; bar.Name = "bar"; say.Name = "say"; say.AutoSize = false; say.Text = text;
+        body.Controls.Add(say); Controls.Add(bar); Controls.Add(body);
+        if (set == MessageBoxButtons.YesNo || set == MessageBoxButtons.YesNoCancel) { Add("yes", "&Yes", DialogResult.Yes); Add("no", "&No", DialogResult.No); }
+        else Add("ok", "OK", DialogResult.OK);
+        if (set == MessageBoxButtons.OKCancel || set == MessageBoxButtons.YesNoCancel) Add("cancel", "Cancel", DialogResult.Cancel);
+        row[0].Tag = "accent"; AcceptButton = row[0];
+        if (set != MessageBoxButtons.YesNo) CancelButton = row[row.Count - 1];
+        Theme.Apply(this); bar.BackColor = Theme.Panel; Theme.DarkTitle(this); Theme.DarkScroll(body);
+        ResumeLayout(false); Lay();
+    }
+    void Add(string name, string text, DialogResult result) {
+        Button b = new Button(); b.Name = name; b.Text = text; b.DialogResult = result; row.Add(b); bar.Controls.Add(b);
+    }
+    bool Seen { get { return over != null && over.Visible && over.WindowState != FormWindowState.Minimized; } }
+    Rectangle Area { get { return !Room.IsEmpty ? Room : (Seen ? Screen.FromControl(over) : Screen.FromPoint(Cursor.Position)).WorkingArea; } }
+    int Px(int v) { return (int)Math.Round(v * k); }
+    Size Measured(int width) { return say.GetPreferredSize(new Size(width, 0)); }
+    void Lay() {
+        Rectangle area = Area; Size frame = SizeFromClientSize(Size.Empty);
+        int pad = Px(16), gap = Px(8), bw = Px(88), bh = Math.Max(Px(28), Font.Height + Px(10)), barH = bh + 2 * Px(12);
+        foreach (Button b in row) bw = Math.Max(bw, TextRenderer.MeasureText(b.Text, Font).Width + Px(24));
+        int most = area.Width - frame.Width - 2 * pad, buttonsW = row.Count * bw + (row.Count - 1) * gap;
+        int wide = Math.Min(most, Math.Max(Math.Max(Measured(Math.Min(most, Px(420))).Width, buttonsW), Px(260) - 2 * pad));
+        int tall = Measured(wide).Height, high = Math.Min(tall, area.Height - frame.Height - barH - 2 * pad), text = wide;
+        if (tall > high) { text = wide - SystemInformation.VerticalScrollBarWidth; tall = Measured(text).Height; }
+        body.AutoScroll = false; body.SetBounds(pad, pad, wide, high); say.SetBounds(0, 0, text, tall); body.AutoScroll = tall > high;
+        ClientSize = new Size(wide + 2 * pad, high + 2 * pad + barH); bar.SetBounds(0, high + 2 * pad, ClientSize.Width, barH);
+        int x = ClientSize.Width - pad - buttonsW;
+        foreach (Button b in row) { b.SetBounds(x, Px(12), bw, bh); x += bw + gap; }
+    }
+    // For --check: the box as it would be at z times this display's scale.
+    internal void Zoom(float z) { k *= z; Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Lay(); }
+    protected override CreateParams CreateParams {
+        get { CreateParams p = base.CreateParams; if (buttons == MessageBoxButtons.YesNo) p.ClassStyle |= 0x200; return p; } // CS_NOCLOSE
+    }
+    protected override void OnLoad(EventArgs e) {
+        base.OnLoad(e);
+        Rectangle area = Area, on = Seen ? over.Bounds : area;
+        Location = new Point(Math.Max(area.Left, Math.Min(on.Left + (on.Width - Width) / 2, area.Right - Width)), Math.Max(area.Top, Math.Min(on.Top + (on.Height - Height) / 2, area.Bottom - Height)));
+    }
+    protected override void OnShown(EventArgs e) { base.OnShown(e); row[0].Focus(); }
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+        if (buttons == MessageBoxButtons.OK) DialogResult = DialogResult.OK;
+        base.OnFormClosing(e);
+    }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+        if (keyData != (Keys.Control | Keys.C) && keyData != (Keys.Control | Keys.Insert)) return base.ProcessCmdKey(ref msg, keyData);
+        try { Clipboard.SetText(Text + "\r\n\r\n" + say.Text); } catch (Exception) { } // another program holds the clipboard
+        return true;
+    }
+}
+
 // A small list of choices that never takes focus, so the text cursor stays put. It closes on a pick,
 // Esc or a front window change; the owner closes it for a click outside, which only its mouse hook sees.
 class ActionPopup : Form {
@@ -2363,7 +2435,7 @@ class SettingsForm : Form {
         warning = new Label(); warning.Name = "warning"; warning.UseMnemonic = false; warning.AutoSize = false; warning.AutoEllipsis = true; warning.Tag = "ellipsis";
         warning.Height = 18; warning.TextAlign = ContentAlignment.MiddleLeft; warning.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         Line(banner, 0, icon, warning, Btn(details, "details", "Details"), Btn(open, "touchpad", "Open touchpad settings"));
-        details.Click += delegate { MessageBox.Show(this, fullWarning, "CornerTap"); };
+        details.Click += delegate { Msg.Show(this, fullWarning, "CornerTap", MessageBoxButtons.OK); };
         open.Click += delegate { OpenTouchpad(); };
 
         Across(main, 0, first); Across(main, 1, settings); Across(main, 2, banner); Across(main, 3, host); Across(main, 4, live); Across(main, 5, zonebar); Across(main, 6, gesturearea);
@@ -2408,7 +2480,7 @@ class SettingsForm : Form {
         padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Page(false); Settings(true); Dirty(); };
         pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
         pdel.Click += delegate {
-            if (Pr.Zones.Count > 0 && MessageBox.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile\"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
         };
         pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; heading.Text = Nm(Pr.Name); FillSide(); Dirty(); };
@@ -2442,7 +2514,7 @@ class SettingsForm : Form {
             if (e.CloseReason != CloseReason.UserClosing) return;
             take(); // text still being typed may be a change
             if (!dirty) return;
-            DialogResult r = MessageBox.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
+            DialogResult r = Msg.Show(this, "Save your changes?", "CornerTap", MessageBoxButtons.YesNoCancel);
             if (r == DialogResult.Cancel || (r == DialogResult.Yes && !Save())) e.Cancel = true;
         };
         // Followed as it changes: a window closed while minimized still comes back maximized if it was.
@@ -2866,13 +2938,13 @@ class SettingsForm : Form {
     internal bool Save() {
         take();
         Profile lacks = NeedsApp();
-        if (lacks != null) { MessageBox.Show(this, "\"" + Nm(lacks.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap"); return false; }
+        if (lacks != null) { Msg.Show(this, "\"" + Nm(lacks.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap", MessageBoxButtons.OK); return false; }
         try {
             cfg.Save(ini);
             if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
                 if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
             }
-        } catch (Exception x) { MessageBox.Show(this, "Could not save: " + x.Message, "CornerTap"); return false; }
+        } catch (Exception x) { Msg.Show(this, "Could not save: " + x.Message, "CornerTap", MessageBoxButtons.OK); return false; }
         saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now."); return true;
     }
     public void Touch() { view.Invalidate(); }
@@ -2989,7 +3061,7 @@ class App : Form {
             string path = Path.Combine(Path.GetDirectoryName(ini), "CornerTap.log");
             if (!File.Exists(path)) File.WriteAllText(path, "");
             try { System.Diagnostics.Process.Start(path); } catch (Exception) { System.Diagnostics.Process.Start("notepad.exe", "\"" + path + "\""); }
-        } catch (Exception x) { MessageBox.Show(ui, "Could not open the log: " + x.Message, "CornerTap"); }
+        } catch (Exception x) { Msg.Show(ui, "Could not open the log: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
     }
     // Lets go of a button a hold keeps down. Safe to call at any time.
     static void LetGoHeld(string cause) { try { if (live != null) live.hold.Release(cause); } catch (Exception) { } }
@@ -4068,6 +4140,7 @@ class App : Form {
         CheckTheme(s);
         CheckPicture(s);
         CheckRows(s);
+        CheckMsg(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -4076,7 +4149,33 @@ class App : Form {
         return 0.2126 * part(c.R) + 0.7152 * part(c.G) + 0.0722 * part(c.B);
     }
     static double Contrast(Color a, Color b) { double x = Light(a), y = Light(b); return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05); }
-    // The gesture rows: one for every gesture, what each drop-down does, and what Windows or the zone's edges take away.
+    // The message boxes: MessageBox's buttons and results, and a long text at each scale. Never shown.
+    static void CheckMsg(StringBuilder s) {
+        MessageBoxButtons[] sets = { MessageBoxButtons.OK, MessageBoxButtons.OKCancel, MessageBoxButtons.YesNo, MessageBoxButtons.YesNoCancel };
+        string[] want = { "ok: OK OK", "ok cancel: OK Cancel", "yes no: Yes none", "yes no cancel: Yes Cancel" };
+        StringBuilder b = new StringBuilder("Could not save: C:\\" + new string('a', 120) + " "); while (b.Length < 400) b.Append("is in use by another program. ");
+        string text = b.ToString(0, 400), huge = string.Join("\r\n", new string[60]).Replace("\r\n", text + "\r\n");
+        float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
+        for (int i = 0; i < sets.Length; i++) {
+            using (MsgBox f = new MsgBox(null, "Save your changes?", "CornerTap", sets[i])) {
+                List<string> names = new List<string>(); foreach (Control c in f.Controls.Find("bar", true)[0].Controls) names.Add(c.Name);
+                Expect(s, "message buttons and results " + sets[i], string.Join(" ", names.ToArray()) + ": " + f.AcceptButton.DialogResult + " " + (f.CancelButton == null ? "none" : f.CancelButton.DialogResult.ToString()), want[i]);
+            }
+            foreach (float t in new float[] { 1f, 1.25f, 1.5f })
+                foreach (bool small in new bool[] { false, true }) {
+                    Rectangle room = small ? new Rectangle(0, 0, 800, 600) : new Rectangle(0, 0, 4000, 3000);
+                    using (MsgBox f = new MsgBox(null, small ? huge : text, "CornerTap", sets[i]))
+                    using (Form host = Unshown(f)) {
+                        f.Room = room; f.Zoom(t / dpi);
+                        string on = (small ? " on a small screen, " : ", ") + sets[i] + " at " + (int)(t * 100) + "%";
+                        Expect(s, "long message is laid out" + on, string.Join("; ", Clipped.Find(f).ToArray()), "");
+                        Expect(s, "long message stays on screen" + on, f.Width <= room.Width && f.Height <= room.Height ? "yes" : f.Size.ToString(), "yes");
+                        Expect(s, "only too tall a message scrolls" + on, ((ScrollableControl)f.Controls.Find("body", true)[0]).AutoScroll.ToString(), small.ToString());
+                    }
+                }
+        }
+    }
+    // The gesture rows: one for every gesture,what each drop-down does, and what Windows or the zone's edges take away.
     static void CheckRows(StringBuilder s) {
         Zone none = new Zone(), some = new Zone(); some.Act["2-double"] = Deed.Key("A"); some.Act["3-left"] = Deed.Key("B"); some.Act["1-tap"] = Deed.Key("C");
         List<string>[] p = SettingsForm.Places(none), q = SettingsForm.Places(some);
@@ -4875,7 +4974,7 @@ class App : Form {
             SettingsForm second = new SettingsForm(c, ini, null, delegate { });second.Page(true); Shot(second, Path.Combine(dir, "shot3.png")); return;
         }
         bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
-            if (!first) { MessageBox.Show("CornerTap is already running. Look for its icon near the clock.", "CornerTap"); return; }
+            if (!first) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
             // A held button is let go however the app fails. Set before the first form is made.
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) {
                 LetGoHeld("error");
@@ -4885,7 +4984,7 @@ class App : Form {
             AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); };
             AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); };
             try { ini = SharedIni(dir, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap")); App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
-            catch (Exception x) { LetGoHeld("error"); MessageBox.Show(x.Message, "CornerTap"); }
+            catch (Exception x) { LetGoHeld("error"); Msg.Show(null, x.Message, "CornerTap", MessageBoxButtons.OK); }
         }
     }
 }
