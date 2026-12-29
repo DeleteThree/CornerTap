@@ -1664,8 +1664,8 @@ static class Theme {
         else if (root is TextBoxBase || root is UpDownBase || root is ListBox || root is ComboBox) {
             root.BackColor = Field; root.ForeColor = Text;
             TextBox box = root as TextBox; UpDownBase number = root as UpDownBase;
-            if (box != null) box.BorderStyle = BorderStyle.FixedSingle;
-            if (number != null) { number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
+            if (box != null && !SystemInformation.HighContrast) box.BorderStyle = BorderStyle.FixedSingle;
+            if (number != null) { if (!SystemInformation.HighContrast) number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
         }
         foreach (Control c in root.Controls) Apply(c);
     }
@@ -1760,7 +1760,10 @@ class DarkCombo : ComboBox {
                 if (key >= Keys.PageUp && key <= Keys.Down) return; // PageUp, PageDown, End, Home and the arrows
             }
             if (m.Msg == 0x102) return; // WM_CHAR
-            if (m.Msg == 0x20A) { if (Parent != null) SendMessage(Parent.Handle, m.Msg, m.WParam, m.LParam); return; } // the wheel scrolls what is behind
+            if (m.Msg == 0x20A) { // the wheel scrolls what is behind
+                try { if (Parent != null) SendMessage(Parent.Handle, m.Msg, m.WParam, m.LParam); } catch (Exception) { } // nothing scrolls then
+                return;
+            }
         }
         int note = m.Msg == 0x2111 ? (int)((long)m.WParam >> 16) & 0xFFFF : 0; // the list's notifications, sent back to us
         if (note == 7) { before = SelectedIndex; confirmed = false; Theme.DarkScroll(ListHandle); } // CBN_DROPDOWN
