@@ -1660,7 +1660,8 @@ static class Theme {
             bool main = b.Tag as string == "accent";
             b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = main ? Accent : Border;
             b.BackColor = main ? Accent : Field; b.ForeColor = main ? OnAccent : Text;
-        } else if (link != null) { link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = Accent; }
+        } else if (b != null) { b.FlatStyle = FlatStyle.Standard; b.BackColor = b.ForeColor = Color.Empty; b.UseVisualStyleBackColor = true; } // high contrast switched on while open
+        else if (link != null) { link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = Accent; }
         else if (root is TextBoxBase || root is UpDownBase || root is ListBox || root is ComboBox) {
             root.BackColor = Field; root.ForeColor = Text;
             TextBox box = root as TextBox; UpDownBase number = root as UpDownBase;
@@ -1940,11 +1941,13 @@ class SettingsForm : Form {
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    ComboBox profs = new ComboBox(), mode = new ComboBox(), zones = new ComboBox(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    ListBox profs = new ListBox(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), dup = new Button(), del = new Button(), save = new Button(), close = new Button(), gadd = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel list, banner; LinkLabel win = new LinkLabel(); Button open = new Button(); string shown; bool ready; // ready: scaled, so rows can be made
-    PadView view = new PadView(); WrapLabel live, warning, last; CheckBox startup = new CheckBox(), logon = new CheckBox();
-    TabControl tabs = new TabControl(); Panel tuning = new Panel(); NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
+    PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
+    Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Label heading; Button toggle = new Button(), details = new Button(); LinkLabel tunelink = new LinkLabel();
+    List<int> sideRows = new List<int>(); int sideAt = -1; string sideTip = "", fullWarning = ""; bool settingsOpen; // sideRows: each sidebar row's profile, -1 for a heading
+    NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
     MethodInvoker take; // brings in what is typed in the number boxes
     internal ToolTip tip = new ToolTip();
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
@@ -1996,7 +1999,7 @@ class SettingsForm : Form {
         n.Leave += delegate { done(); }; take += done;
         return n;
     }
-    // The second tab: the limits for each number of fingers, what the last touch measured, and the log.
+    // The second page: the limits for each number of fingers, what the last touch measured, and the log.
     void Tuning(Action openLog) {
         tuning.Name = "tuning"; tuning.Dock = DockStyle.Fill; tuning.AutoScroll = true;
         TableLayoutPanel page = Grid("tuningrows", 100); page.Dock = DockStyle.Top; page.Padding = new Padding(10, 8, 10, 8);
@@ -2064,17 +2067,22 @@ class SettingsForm : Form {
         SuspendLayout(); Font = UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
-        content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true;
-        TableLayoutPanel main = Filled("main", 6, 4, 100); main.Padding = new Padding(10, 8, 10, 4);
+        content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true; // only ever downwards
+        TableLayoutPanel main = Filled("main", 4, 3, 100); main.Padding = new Padding(10, 8, 10, 4);
 
-        TableLayoutPanel first = Grid("profilerow", 0, 100, 0, 0, 0); Names(profs, "profile");
-        Line(first, 0, Caption("profilecaption", "Profile"), profs, Btn(padd, "newprofile", "New profile"), Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
+        TableLayoutPanel first = Grid("profilerow", 100, 0); heading = Wrap("profiletitle", "");
+        Line(first, 0, heading, Btn(toggle, "profilesettingsbutton", "Profile settings \u25be"));
+        settings = Grid("profilesettings", 100); settings.Padding = new Padding(4); settings.Margin = new Padding(0, 4, 0, 0); settings.Visible = false;
         TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
         Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "In these apps" }); mode.Width = 150; mode.Anchor = AnchorStyles.Left; Wide(apps, "apps");
         Line(second, 0, Caption("namecaption", "Name"), pname, Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Pick an app"));
         TableLayoutPanel third = Grid("titlerow", 0, 100); Wide(title, "title");
         Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title);
-        Label line = new Label(); line.Name = "separator"; line.BorderStyle = BorderStyle.Fixed3D; line.Height = 2; line.Anchor = AnchorStyles.Left | AnchorStyles.Right; line.Margin = new Padding(3, 6, 3, 6);
+        TableLayoutPanel fourth = Grid("profilebuttons", 0, 0); fourth.Anchor = AnchorStyles.Left;
+        Line(fourth, 0, Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
+        Across(settings, 0, second); Across(settings, 1, third); Across(settings, 2, fourth);
+        Across(settings, 3, Wrap("help", "If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
+            "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps."));
 
         TableLayoutPanel columns = Filled("columns", 1, 0, 57, 43);
         TableLayoutPanel left = Filled("left", 4, 1, 100); left.Margin = new Padding(0, 0, 12, 0);
@@ -2096,41 +2104,60 @@ class SettingsForm : Form {
         Across(right, 3, rows);
         Line(columns, 0, left, right);
 
-        banner = Grid("banner", 100, 0); banner.Padding = new Padding(8, 4, 8, 4); banner.Margin = new Padding(3, 6, 3, 0);
-        warning = Wrap("warning", ""); Btn(open, "touchpad", "Open touchpad settings");
-        Line(banner, 0, warning, open);
-        banner.SizeChanged += delegate { MinContent(); };
+        banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
+        icon.Name = "warnicon"; icon.Size = new Size(16, 16); icon.Anchor = AnchorStyles.Left; icon.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, icon.ClientSize); };
+        warning = new Label(); warning.Name = "warning"; warning.UseMnemonic = false; warning.AutoSize = false; warning.AutoEllipsis = true; warning.Tag = "ellipsis";
+        warning.Height = 18; warning.TextAlign = ContentAlignment.MiddleLeft; warning.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        Line(banner, 0, icon, warning, Btn(details, "details", "Details"), Btn(open, "touchpad", "Open touchpad settings"));
+        banner.SizeChanged += delegate { MinContent(); }; settings.SizeChanged += delegate { MinContent(); };
+        details.Click += delegate { MessageBox.Show(this, fullWarning, "CornerTap"); };
         open.Click += delegate { OpenTouchpad(); };
 
-        Across(main, 0, first); Across(main, 1, second); Across(main, 2, third); Across(main, 3, line); Across(main, 4, columns); Across(main, 5, banner);
+        Across(main, 0, first); Across(main, 1, settings); Across(main, 2, banner); Across(main, 3, columns);
         content.Controls.Add(main);
 
-        TableLayoutPanel bar = Grid("bottombar", 0, 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
-        startup.Name = "startup"; startup.Text = "Start CornerTap when I sign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left;
-        win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Right; win.Margin = new Padding(3, 3, 12, 3);
+        TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
+        bar.Controls.Add(Btn(save, "save", "Save"), 1, 0); bar.Controls.Add(Btn(close, "close", "Close"), 2, 0);
+        save.Padding = close.Padding = new Padding(22, 4, 22, 4); save.Tag = "accent";
+
+        sidebar = Filled("sidebar", 5, 0, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
+        profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
+        profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
+        profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { if (e.Index >= 0 && e.Index < sideRows.Count) e.ItemHeight = Math.Min(255, sideRows[e.Index] < 0 ? Font.Height + 10 : Font.Height * 2 + 10); };
+        profs.DrawItem += DrawSide;
+        Btn(padd, "newprofile", "+ Add");
+        tunelink.Name = "tuninglink"; tunelink.Text = "Tuning && log"; tunelink.AutoSize = true; tunelink.Anchor = AnchorStyles.Left; tunelink.Margin = new Padding(3, 10, 3, 6);
+        startup.Name = "startup"; startup.Text = "Start CornerTap when I\nsign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left | AnchorStyles.Right; startup.MaximumSize = new Size(200, 0);
+        win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Left; win.MaximumSize = new Size(200, 0); win.Margin = new Padding(3, 6, 3, 3);
         win.LinkClicked += delegate { OpenTouchpad(); };
-        Line(bar, 0, startup, win, Btn(save, "save", "Save"), Btn(close, "close", "Close"));
-        save.Padding = close.Padding = new Padding(22, 4, 22, 4);
-        Tuning(openLog);
-        TabPage gesturetab = new TabPage("Gestures"), tuningtab = new TabPage("Tuning && log"); gesturetab.Name = "gesturestab"; tuningtab.Name = "tuningtab";
-        gesturetab.Controls.Add(content); tuningtab.Controls.Add(tuning);
-        tabs.Name = "tabs"; tabs.Dock = DockStyle.Fill; tabs.TabPages.Add(gesturetab); tabs.TabPages.Add(tuningtab);
-        Controls.Add(tabs); Controls.Add(bar); // the bar is docked first, so it stays in view
+        Across(sidebar, 0, profs); Across(sidebar, 1, padd); Across(sidebar, 2, tunelink); Across(sidebar, 3, startup); Across(sidebar, 4, win);
+
+        Tuning(openLog); tuning.Visible = false;
+        Panel pages = new Panel(); pages.Name = "area"; pages.Dock = DockStyle.Fill;
+        pages.Controls.Add(content); pages.Controls.Add(tuning); pages.Controls.Add(bar); // the bar is docked first, so it stays in view
+        sidebar.TabIndex = 0; pages.TabIndex = 1; content.TabIndex = 0; tuning.TabIndex = 1; bar.TabIndex = 2;
+        Controls.Add(pages); Controls.Add(sidebar);
 
         loading = true; startup.Checked = StartsUp();
         loading = false; Show(cfg.Profiles.Count > 0 ? 0 : -1);
+        Colour();
 
-        profs.SelectedIndexChanged += delegate { if (!loading) Show(profs.SelectedIndex); };
-        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
+        profs.SelectedIndexChanged += delegate { if (!loading) PickRow(); };
+        profs.MouseClick += delegate { if (profs.SelectedIndex >= 0 && sideRows[profs.SelectedIndex] >= 0) Page(false); }; // also the one already chosen
+        profs.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) Page(false); };
+        profs.MouseMove += delegate(object s, MouseEventArgs e) { SideTip(profs.IndexFromPoint(e.Location)); };
+        tunelink.LinkClicked += delegate { Page(true); };
+        toggle.Click += delegate { Settings(!settingsOpen); };
+        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Page(false); Settings(true); Dirty(); };
         pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
         pdel.Click += delegate {
             if (Pr.Zones.Count > 0 && MessageBox.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
         };
-        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; loading = true; profs.Items[pi] = Nm(Pr.Name); loading = false; tip.SetToolTip(profs, Nm(Pr.Name)); Dirty(); };
-        mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; Dirty(); };
-        apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; Dirty(); };
-        title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; Dirty(); };
+        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; heading.Text = Nm(Pr.Name); FillSide(); Dirty(); };
+        mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; FillSide(); Dirty(); };
+        apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; FillSide(); Dirty(); };
+        title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; FillSide(); Dirty(); };
         pick.Click += delegate { PickApp(); };
 
         view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); Rows(); };
@@ -2185,13 +2212,87 @@ class SettingsForm : Form {
         Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
         view.SetBounds((s.Width - w) / 2, (s.Height - h) / 2, w, h);
     }
-    // Below this the content scrolls.
-    void MinContent() { content.AutoScrollMinSize = Scaled(880, 460) + new Size(0, warning.Text.Length > 0 ? banner.Height : 0); }
+    // Below this height the content scrolls. Never sideways.
+    void MinContent() { content.AutoScrollMinSize = new Size(0, Scaled(0, 400).Height + (settingsOpen ? settings.Height : 0) + (warning.Text.Length > 0 ? banner.Height : 0)); }
+    void Colour() {
+        Theme.Apply(this); Theme.DarkTitle(this);
+        sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = Theme.Panel;
+        foreach (Control c in new Control[] { content, tuning, rows, profs }) Theme.DarkScroll(c);
+    }
+    protected override void OnSystemColorsChanged(EventArgs e) {
+        base.OnSystemColorsChanged(e); if (sidebar == null) return;
+        Colour(); shown = null; Rows(); Invalidate(true);
+    }
+    static void Triangle(Graphics g, Size s) {
+        float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (Pen p = new Pen(Theme.Text, Math.Max(1f, w / 11))) {
+            g.DrawPolygon(p, new PointF[] { new PointF(w / 2, 1), new PointF(w - 1, h - 1), new PointF(1, h - 1) });
+            g.DrawLine(p, w / 2, h * .4f, w / 2, h * .62f); g.DrawLine(p, w / 2, h * .72f, w / 2, h * .8f);
+        }
+    }
+    // The second page takes the place of the profile's; Save and Close stay.
+    internal void Page(bool tuning) { content.Visible = !tuning; this.tuning.Visible = tuning; }
+    // Opens or closes the profile's settings above the picture.
+    internal void Settings(bool open) {
+        settingsOpen = open && pi >= 0; settings.Visible = settingsOpen;
+        toggle.Text = settingsOpen ? "Profile settings \u25b4" : "Profile settings \u25be"; MinContent();
+    }
+    static string Under(Profile p) {
+        string t = Profile.Blank(p.Title) ? "" : p.Title.Trim(' ', ';');
+        if (!p.InApps) return t.Length == 0 ? "Default" : "Title: " + t;
+        return (Profile.Blank(p.Apps) ? "No app yet" : p.Apps.Trim(' ', ';')) + (t.Length == 0 ? "" : " \u00b7 " + t);
+    }
+    // Profiles under the heading of their kind. Only the display is grouped: the saved order breaks ties.
+    void FillSide() {
+        bool was = loading; loading = true; int top = profs.TopIndex; sideAt = -1;
+        profs.BeginUpdate(); profs.Items.Clear(); sideRows.Clear();
+        for (int kind = 0; kind < 2; kind++) {
+            bool headed = false;
+            for (int i = 0; i < cfg.Profiles.Count; i++) {
+                if (cfg.Profiles[i].InApps != (kind == 1)) continue;
+                if (!headed) { headed = true; sideRows.Add(-1); profs.Items.Add(kind == 0 ? "All apps" : "Apps"); }
+                sideRows.Add(i); profs.Items.Add(Nm(cfg.Profiles[i].Name)); if (i == pi) sideAt = sideRows.Count - 1;
+            }
+        }
+        profs.SelectedIndex = sideAt; if (top < profs.Items.Count) profs.TopIndex = top;
+        profs.EndUpdate(); loading = was;
+    }
+    // A heading cannot be chosen: the choice goes on past it, or stays where it was.
+    void PickRow() {
+        int row = profs.SelectedIndex; if (row < 0) return;
+        if (sideRows[row] < 0) {
+            int next = row > sideAt ? row + 1 : row - 1;
+            if (next < 0 || next >= sideRows.Count) next = sideAt;
+            loading = true; profs.SelectedIndex = next; loading = false; row = next;
+            if (row < 0) return;
+        }
+        sideAt = row; if (sideRows[row] != pi) Show(sideRows[row]);
+        Page(false);
+    }
+    void SideTip(int row) {
+        string text = row >= 0 && row < sideRows.Count && sideRows[row] >= 0 ? Nm(cfg.Profiles[sideRows[row]].Name) + "\n" + Under(cfg.Profiles[sideRows[row]]) : "";
+        if (text == sideTip) return;
+        sideTip = text; tip.SetToolTip(profs, text);
+    }
+    void DrawSide(object sender, DrawItemEventArgs e) {
+        if (e.Index < 0 || e.Index >= sideRows.Count) return;
+        int i = sideRows[e.Index], pad = (int)(8 * k); Rectangle r = e.Bounds; bool on = i >= 0 && (e.State & DrawItemState.Selected) != 0;
+        TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+        using (SolidBrush fill = new SolidBrush(on ? Theme.Field : Theme.Side)) e.Graphics.FillRectangle(fill, r);
+        if (i < 0) { TextRenderer.DrawText(e.Graphics, (string)profs.Items[e.Index], Font, new Rectangle(r.X, r.Y, r.Width, r.Height), Theme.Secondary, flags); return; }
+        if (on) using (SolidBrush mark = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(mark, r.X, r.Y, Math.Max(2, pad / 3), r.Height);
+        bool system = on && SystemInformation.HighContrast; // Field is the window colour there: show the choice as the system does
+        if (system) using (SolidBrush fill = new SolidBrush(SystemColors.Highlight)) e.Graphics.FillRectangle(fill, r);
+        int half = (r.Height - 4) / 2;
+        TextRenderer.DrawText(e.Graphics, Nm(cfg.Profiles[i].Name), Font, new Rectangle(r.X + pad, r.Y + 2, r.Width - pad, half), system ? SystemColors.HighlightText : Theme.Text, flags);
+        TextRenderer.DrawText(e.Graphics, Under(cfg.Profiles[i]), Font, new Rectangle(r.X + pad, r.Y + 2 + half, r.Width - pad, half), system ? SystemColors.HighlightText : Theme.Secondary, flags);
+        if ((e.State & DrawItemState.Focus) != 0) ControlPaint.DrawBorder(e.Graphics, r, Theme.Accent, ButtonBorderStyle.Solid);
+    }
     // For --check: the window as it would be at z times this display's scale.
     internal void Zoom(float z) {
         k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height; TrimLive();
-        shown = null; Rows(); MinContent(); // rows are made at the new scale, as in the app
+        shown = null; Rows(); FillSide(); MinContent(); // rows are made at the new scale, as in the app
     }
     // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
     internal void Live(string text) { liveFull = text; TrimLive(); }
@@ -2206,8 +2307,10 @@ class SettingsForm : Form {
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
     internal void Warn() {
         bool amber; string text = Conflicts.Evaluate(cfg, Read, out amber), full = Conflicts.Evaluate(cfg, Read, true, out amber);
-        warning.Text = text; banner.BackColor = amber ? Color.FromArgb(255, 228, 150) : SystemColors.ControlLight; banner.Visible = text.Length > 0;
-        tip.SetToolTip(warning, full == text ? "" : full);
+        string first = text.Split('\n')[0]; // one line here; Details and the tooltip have the rest
+        warning.Text = text.Length == 0 || first == Conflicts.Unknown || first == Conflicts.Scroll ? first : "Windows also uses some of your gestures.";
+        banner.Visible = text.Length > 0; fullWarning = full;
+        tip.SetToolTip(warning, full);
         MinContent();
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
@@ -2216,9 +2319,8 @@ class SettingsForm : Form {
     void Dirty() { dirty = true; save.Enabled = true; view.Invalidate(); Warn(); }
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
-        profs.Items.Clear(); foreach (Profile q in cfg.Profiles) profs.Items.Add(Nm(q.Name)); profs.SelectedIndex = i;
-        tip.SetToolTip(profs, on ? Nm(p.Name) : "");
-        profs.Enabled = pname.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = pdel.Enabled = add.Enabled = on; apps.Enabled = pick.Enabled = on && p.InApps;
+        FillSide(); heading.Text = on ? Nm(p.Name) : "No profile"; if (!on) Settings(false);
+        toggle.Enabled = pname.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = pdel.Enabled = add.Enabled = on; apps.Enabled = pick.Enabled = on && p.InApps;
         pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; apps.Text = p.Apps; title.Text = p.Title;
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
     }
@@ -2252,16 +2354,13 @@ class SettingsForm : Form {
             // Later, because either one disposes the button that was clicked.
             edit.Click += delegate { BeginInvoke(new MethodInvoker(delegate { EditGesture(id); })); };
             remove.Click += delegate { BeginInvoke(new MethodInvoker(delegate { if (Cur.Act.Remove(id)) { Rows(); Dirty(); } })); };
-            WrapLabel action = Wrap("action-" + id, full); action.ForeColor = Color.FromArgb(0, 80, 160);
+            WrapLabel action = Wrap("action-" + id, full); action.ForeColor = Theme.Accent;
             if (full.Length > 120) { action.Text = Deed.Cut(full, 120); action.Tag = "ellipsis"; }
             if (full.Length > 120 || z.Act[id].Type != DeedType.Key) tip.SetToolTip(action, z.Act[id].Details());
             Line(item, 0, Caption("count-" + id, id.Substring(0, 1) + "\u00d7"), Wrap("gesturename-" + id, GestureDef.All[GestureDef.Index(id)].Label), action, Btn(edit, "edit-" + id, "Edit"), Btn(remove, "remove-" + id, "Remove"));
-            if (warn != null) { WrapLabel w = Wrap("edge-" + id, warn); w.ForeColor = Color.FromArgb(170, 80, 0); Across(item, 1, w); }
-            list.Controls.Add(item);
+            if (warn != null) { WrapLabel w = Wrap("edge-" + id, warn); w.ForeColor = Theme.Secondary; Across(item, 1, w); }
+            Theme.Apply(item); list.Controls.Add(item);
         }
-        WrapLabel help = Wrap("help", "If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
-            "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.");
-        help.Margin = new Padding(3, (int)(8 * k), 3, 3); list.Controls.Add(help);
         list.ResumeLayout(true); rows.ResumeLayout(true);
         rows.AutoScrollPosition = new Point(0, scroll);
     }
@@ -2287,11 +2386,17 @@ class SettingsForm : Form {
         m.Show(pick, new Point(0, pick.Height));
     }
     static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
+    // Brings up the settings of the first profile that still lacks its app.
+    internal Profile NeedsApp() {
+        foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
+            Show(cfg.Profiles.IndexOf(p)); Page(false); Settings(true); return p;
+        }
+        return null;
+    }
     internal bool Save() {
         take();
-        foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
-            Show(cfg.Profiles.IndexOf(p)); MessageBox.Show(this, "\"" + Nm(p.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap"); return false;
-        }
+        Profile lacks = NeedsApp();
+        if (lacks != null) { MessageBox.Show(this, "\"" + Nm(lacks.Name) + "\" needs an app, or set it to Everywhere.", "CornerTap"); return false; }
         try {
             cfg.Save(ini);
             if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
@@ -3720,14 +3825,14 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
-                TabControl tabs = (TabControl)f.Controls.Find("tabs", true)[0];
-                IntPtr made = tabs.Handle; // a tab control shows and hides its pages only once it has one
-                for (int tab = 0; tab < 2; tab++) {
-                    tabs.SelectedIndex = 1 - tab; tabs.SelectedIndex = tab; string on = " tab " + (tab + 1) + at;
+                // The two pages, and the first one again with the profile's settings open.
+                for (int view = 0; view < 3; view++) {
+                    bool second = view == 1; f.Settings(view == 2); f.Page(!second); f.Page(second);
+                    string on = (view == 0 ? " profile page" : second ? " tuning page" : " profile settings") + at;
                     foreach (Size size in new Size[] { scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
                         Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
                     }
-                    Expect(s, "only the chosen" + on, Clipped.Shown(tabs.TabPages[0]) + " " + Clipped.Shown(tabs.TabPages[1]), tab == 0 ? "True False" : "False True");
+                    Expect(s, "only the chosen" + on, Clipped.Shown(f.Controls.Find("content", true)[0]) + " " + Clipped.Shown(f.Controls.Find("tuning", true)[0]), second ? "False True" : "True False");
                     Resized(f, new Size(900, 600));
                     Expect(s, "Save and Close in a 900x600 window" + on, f.Size.Width + " " + InWindow(f, "save") + " " + InWindow(f, "close"), "900 True True");
                 }
@@ -3737,7 +3842,7 @@ class App : Form {
                         Expect(s, "no sideways scrolling in " + panel + " at 1366" + at, ((ScrollableControl)f.Controls.Find(panel, true)[0]).AutoScrollMinSize.Width <= 1366 - 26 ? "yes" : "no", "yes");
                     Expect(s, "the limits table fits 1366" + at, f.Controls.Find("limits", true)[0].GetPreferredSize(Size.Empty).Width <= 1366 - 26 ? "yes" : "no", "yes");
                 }
-                tabs.SelectedIndex = 0;
+                f.Settings(false); f.Page(false);
                 Resized(f, new Size(2000, 1200)); f.Fit(new Size(800, 600));
                 Expect(s, "a smaller screen shrinks the window" + at, f.MinimumSize + " " + f.Size, new Size(800, 600) + " " + new Size(800, 600));
                 f.Fit(new Size(4000, 3000));
@@ -3778,9 +3883,31 @@ class App : Form {
                 }
         }
         Pad.MaxContacts = contacts;
+        CheckSidebar(s);
         CheckTuning(s);
     }
-    // The second tab: typed values are saved, Reset limits brings the defaults back and the last touch follows the boxes.
+    // Profiles are grouped for show only; a missing app opens its profile's settings.
+    static void CheckSidebar(StringBuilder s) {
+        string ini = Path.Combine(Path.GetTempPath(), "cornertap-side-" + Guid.NewGuid().ToString("N") + ".ini");
+        Config c = new Config(), saved = null;
+        foreach (string n in new string[] { "A", "B", "C", "D" }) { Profile p = new Profile(); p.Name = n; p.InApps = n == "A" || n == "C"; if (p.InApps) p.Apps = "notepad"; c.Profiles.Add(p); }
+        using (SettingsForm f = new SettingsForm(c, ini, null, delegate(Config got) { saved = got; })) {
+            ListBox side = (ListBox)f.Controls.Find("profile", true)[0]; Control name = f.Controls.Find("profilename", true)[0], panel = f.Controls.Find("profilesettings", true)[0];
+            Func<string> rows = delegate { List<string> r = new List<string>(); foreach (object item in side.Items) r.Add((string)item); return string.Join(",", r.ToArray()); };
+            Expect(s, "profiles are grouped by kind", rows(), "All apps,B,D,Apps,A,C");
+            string seen = "";
+            foreach (int row in new int[] { 1, 2, 3, 4, 5, 3, 0 }) { side.SelectedIndex = row; seen += name.Text; } // 0 and 3 are headings
+            Expect(s, "headings are passed over", seen, "BDAACDD");
+            f.Save();
+            Expect(s, "grouping keeps the saved order", saved.Text() == c.Text() ? "same" : saved.Text(), "same");
+            Expect(s, "profile settings start closed", Clipped.Shown(panel).ToString(), "False");
+            side.SelectedIndex = 4; f.Controls.Find("apps", true)[0].Text = ""; side.SelectedIndex = 1; f.Page(true);
+            Profile lacks = f.NeedsApp();
+            Expect(s, "a missing app opens its settings", (lacks == null ? "none" : lacks.Name) + " " + name.Text + " " + Clipped.Shown(panel) + " " + Clipped.Shown(f.Controls.Find("content", true)[0]), "A A True True");
+        }
+        File.Delete(ini);
+    }
+    // The second page: typed values are saved, Reset limits brings the defaults back and the last touch follows the boxes.
     static void CheckTuning(StringBuilder s) {
         string ini = Path.Combine(Path.GetTempPath(), "cornertap-tuning-" + Guid.NewGuid().ToString("N") + ".ini");
         Config saved = null; int opened = 0;
