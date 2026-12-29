@@ -1289,7 +1289,7 @@ class PadView : Control {
 
 class KeyBox : TextBox {
     public string Keys0 = ""; public event EventHandler Captured;
-    public KeyBox() { ReadOnly = true; BackColor = Color.White; TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
+    public KeyBox() { ReadOnly = true; BackColor = Theme.Field; ForeColor = Theme.Text;TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
     // Grows to show all of a long key text.
     void Fit() {
         int w = ClientSize.Width - 6; if (w < 1) return; // the box keeps a margin inside
@@ -1357,12 +1357,21 @@ class DeedList {
     }
 }
 
+// The gesture list: entries Windows uses are greyed.
+class GestureCombo : DarkCombo {
+    public Predicate<int> Grey;
+    protected override void DrawEntry(DrawItemEventArgs e, Color fore) {
+        if (Grey != null && Grey(e.Index)) { using (SolidBrush fill = new SolidBrush(Theme.Field)) e.Graphics.FillRectangle(fill, e.Bounds); fore = Theme.Greyed; }
+        base.DrawEntry(e, fore);
+    }
+}
+
 // Edits one action: a gesture's, or a step, toggle side or popup choice inside another. It works on copies, so Cancel drops everything.
 class ActionDialog : Form {
     static readonly string[] TypeNames = { "Key", "Open", "Type text", "Steps", "Toggle", "Popup", "Pause", "Hold mouse button" }; // in DeedType order
     static readonly string[] Buttons = { "left", "right", "middle" };
     public Deed Result; public string Id;
-    ComboBox count, kind, types = new ComboBox(), list = new ComboBox(), button = new ComboBox(); KeyBox box = new KeyBox(); WrapLabel holdNote;
+    ComboBox count, kind, types = new DarkCombo(), list = new DarkCombo(), button = new DarkCombo(); KeyBox box = new KeyBox(); WrapLabel holdNote;
     TextBox target = new TextBox(), args = new TextBox(), typed = new TextBox(), name = new TextBox(); CheckBox enter = new CheckBox(); NumericUpDown seconds = new NumericUpDown();
     DeedList steps, choices; Deed[] sides = new Deed[2]; WrapLabel[] shown = new WrapLabel[2]; WrapLabel note, hint; Zone zone; string old, keptName = ""; bool named, busy, ready;
     List<GestureDef> offered; List<DeedType> allowed = new List<DeedType>(); Control[] panels = new Control[TypeNames.Length];
@@ -1427,25 +1436,27 @@ class ActionDialog : Form {
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         Text = title; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
         middle = SettingsForm.Grid("middle", 100); middle.Dock = DockStyle.Top; middle.Padding = new Padding(6, 8, 6, 4);
-        List<Control> parts = new List<Control>();
+        List<Control> parts = new List<Control>(), use = new List<Control>(); // use: which gesture it is for, at the bottom
         if (gesture != null) {
-            count = new ComboBox(); kind = new ComboBox();
+            count = new DarkCombo();
+            GestureCombo gestures = new GestureCombo(); gestures.Grey = delegate(int i) { return offered != null && i < offered.Count && Blocked(i); }; kind = gestures;
             SettingsForm.Wide(count, "fingers"); count.DropDownStyle = ComboBoxStyle.DropDownList; count.Items.AddRange(GestureDef.FN);
             SettingsForm.Wide(kind, "gesture"); kind.DropDownStyle = ComboBoxStyle.DropDownList; kind.MaxDropDownItems = 15;
             TableLayoutPanel top = SettingsForm.Grid("toprow", 0, 37, 0, 63); // gesture names are the longer ones
             SettingsForm.Line(top, 0, SettingsForm.Caption("fingerscaption", "Fingers"), count, SettingsForm.Caption("gesturecaption", "Gesture"), kind);
             note = SettingsForm.Wrap("note", ""); note.Margin = new Padding(3, 6, 3, 6);
-            parts.Add(top); parts.Add(note);
-            kind.DrawMode = DrawMode.OwnerDrawFixed; kind.DrawItem += DrawGesture;
+            Label useFor = SettingsForm.Caption("usefor", "Use for"); useFor.Margin = new Padding(3, 12, 3, 3);
+            use.Add(useFor); use.Add(top); use.Add(note);
             // Arrows and the wheel step over greyed gestures; a click on one is just undone.
             kind.KeyDown += delegate(object o, KeyEventArgs e) { step = e.KeyCode == Keys.Down || e.KeyCode == Keys.Right ? 1 : e.KeyCode == Keys.Up || e.KeyCode == Keys.Left ? -1 : 0; };
             kind.KeyUp += delegate { step = 0; }; kind.DropDown += delegate { step = 0; };
             kind.MouseWheel += delegate(object o, MouseEventArgs e) { step = e.Delta < 0 ? 1 : -1; };
-            blockedRow = SettingsForm.Grid("blockedrow", 100); Button settings = new Button();
-            why = SettingsForm.Wrap("blocked", ""); why.ForeColor = Color.FromArgb(170, 80, 0); why.Margin = new Padding(3, 0, 3, 3);
+            blockedRow = SettingsForm.Grid("blockedrow", 0, 100); Button settings = new Button();
+            why = SettingsForm.Wrap("blocked", ""); why.Margin = new Padding(3, 0, 3, 3);
+            Panel sign = new Panel(); sign.Name = "blockedicon"; sign.Size = new Size(16, 16); sign.Margin = new Padding(3, 0, 0, 3); sign.Paint += delegate(object o, PaintEventArgs e) { SettingsForm.Triangle(e.Graphics, sign.ClientSize); };
             SettingsForm.Btn(settings, "touchpad", "Open touchpad settings"); settings.Click += delegate { SettingsForm.OpenTouchpad(); };
-            SettingsForm.Across(blockedRow, 0, why); SettingsForm.Across(blockedRow, 1, settings); blockedRow.Visible = false;
-            parts.Add(blockedRow);
+            SettingsForm.Line(blockedRow, 0, sign, why); blockedRow.Controls.Add(settings, 1, 1); blockedRow.Visible = false;
+            use.Add(blockedRow);
         }
         if (named) {
             TableLayoutPanel row = SettingsForm.Grid("namerow", 0, 100); SettingsForm.Wide(name, "name"); name.Text = d.Name;
@@ -1458,13 +1469,14 @@ class ActionDialog : Form {
         SettingsForm.Line(typerow, 0, SettingsForm.Caption("typecaption", "Action"), types);
         parts.Add(typerow);
         foreach (DeedType t in allowed) { Control p = PanelFor(t, d); panels[(int)t] = p; p.Visible = false; parts.Add(p); }
+        parts.AddRange(use);
         for (int i = 0; i < parts.Count; i++) SettingsForm.Across(middle, i, parts[i]);
 
         body.Name = "body"; body.Dock = DockStyle.Fill; body.AutoScroll = true; body.Controls.Add(middle);
         Button no = new Button();
         SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Accept(); };
         SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
-        ok.Padding = no.Padding = new Padding(22, 4, 22, 4);
+        ok.Padding = no.Padding = new Padding(22, 4, 22, 4); ok.Tag = "accent";
         bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8);
         bar.Controls.Add(ok, 1, 0); bar.Controls.Add(no, 2, 0);
 
@@ -1476,6 +1488,8 @@ class ActionDialog : Form {
             kind.SelectedIndexChanged += delegate { if (!busy) Choose(); };
         }
         Controls.Add(body); Controls.Add(bar); // the bar is docked first, so it stays in view
+        Theme.Apply(this); Theme.DarkTitle(this); // every type's fields are made by now
+        foreach (Control c in new Control[] { body, typed, steps == null ? null : steps.Box, choices == null ? null : choices.Box }) if (c != null) Theme.DarkScroll(c);
         ActiveControl = Type == DeedType.Key ? box : Type == DeedType.Open ? target : Type == DeedType.Text ? typed : (Control)types;
         ResumeLayout(false); PerformLayout();
 
@@ -1655,20 +1669,13 @@ class ActionDialog : Form {
     }
     // Which Windows settings grey out gestures with this many fingers.
     void Explain() {
-        List<string> settings = new List<string>();
+        List<string> fixes = new List<string>();
         foreach (GestureDef g in offered) {
-            string blocker = Conflicts.Blocker((count.SelectedIndex + 1) + "-" + g.Name, read); if (blocker == null) continue;
-            foreach (string one in blocker.Split(new string[] { " and " }, StringSplitOptions.None)) if (!settings.Contains("\"" + one + "\"")) settings.Add("\"" + one + "\"");
+            string fix = Conflicts.Fix((count.SelectedIndex + 1) + "-" + g.Name, read); if (fix == null) continue;
+            foreach (string one in fix.Split(new string[] { " and " }, StringSplitOptions.None)) if (!fixes.Contains(one)) fixes.Add(one);
         }
-        why.Text = settings.Count == 0 ? "" : "Windows uses some of these gestures. To choose them, turn off in Windows' touchpad settings: " + string.Join(", ", settings.ToArray()) + ".";
-        blockedRow.Visible = settings.Count > 0; kind.Invalidate();
-    }
-    void DrawGesture(object sender, DrawItemEventArgs e) {
-        if (e.Index < 0 || offered == null || e.Index >= offered.Count) return;
-        bool grey = Blocked(e.Index);
-        if (grey) using (SolidBrush b = new SolidBrush(SystemColors.Window)) e.Graphics.FillRectangle(b, e.Bounds); else e.DrawBackground();
-        TextRenderer.DrawText(e.Graphics, offered[e.Index].Label, e.Font, e.Bounds, grey ? SystemColors.GrayText : e.ForeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        e.DrawFocusRectangle();
+        why.Text = fixes.Count == 0 ? "" : "Windows uses some of these gestures. To choose them, go to Windows' touchpad settings and " + string.Join(", ", fixes.ToArray()) + ".";
+        blockedRow.Visible = fixes.Count > 0; kind.Invalidate();
     }
     // Read again on the way back from Windows settings.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); if (kind != null) Offer(Id.Substring(2)); }
@@ -2499,7 +2506,7 @@ class SettingsForm : Form {
         base.OnSystemColorsChanged(e); if (sidebar == null) return;
         Colour(); foreach (GestureRow r in gestures.Values) r.State = null; Sync(); Invalidate(true);
     }
-    static void Triangle(Graphics g, Size s) {
+    internal static void Triangle(Graphics g, Size s) {
         float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
         using (Pen p = new Pen(Theme.Text, Math.Max(1f, w / 11))) {
             g.DrawPolygon(p, new PointF[] { new PointF(w / 2, 1), new PointF(w - 1, h - 1), new PointF(1, h - 1) });
@@ -4801,6 +4808,23 @@ class App : Form {
             Expect(s, "a choice keeps its name", e.Entered().Name + " " + ((ComboBox)e.Controls.Find("type", true)[0]).Items.Count, "Thanks 4");
         using (ActionDialog e = new ActionDialog(null, Place.Step, "Step 1", false))
             Expect(s, "a new step is not complete", e.Controls.Find("ok", true)[0].Enabled + " " + ((ComboBox)e.Controls.Find("type", true)[0]).Items.Count, "False 4");
+
+        using (ActionDialog e = new ActionDialog(new Zone(), null, Only("ThreeFingerTapEnabled")))
+        using (Form host = Unshown(e)) {
+            e.PerformLayout();
+            Func<string, Rectangle> at = delegate(string n) { Control c = e.Controls.Find(n, true)[0]; Rectangle b = c.Bounds; for (Control p = c.Parent; p != e; p = p.Parent) b.Offset(p.Location); return b; };
+            string above = "";
+            foreach (string n in new string[] { "usefor", "fingers", "gesture" }) if (at(n).Top < at("type").Bottom) above += n + " ";
+            Expect(s, "Use for sits below the action type", above, "");
+            ((ComboBox)e.Controls.Find("fingers", true)[0]).SelectedIndex = 2; string why = e.Controls.Find("blocked", true)[0].Text;
+            Expect(s, "three fingers are set to Nothing", why.Contains("set three-finger taps to \"Nothing\"") ? "yes" : why, "yes");
+        }
+        Zone filled = new Zone(); filled.Act["1-tap"] = args;
+        using (ActionDialog e = new ActionDialog(filled, "1-tap", Only())) {
+            ComboBox types = (ComboBox)e.Controls.Find("type", true)[0];
+            e.StartAt(DeedType.Open); Expect(s, "starting on its own type keeps the fields", Flat(e.Entered()), Flat(args));
+            e.StartAt(DeedType.Text); Expect(s, "starting on another type selects it", types.Text + " " + e.Entered().Type, "Type text Text");
+        }
 
         // It grows with its content and stays on its screen, scrolling only when the screen is too small.
         float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
