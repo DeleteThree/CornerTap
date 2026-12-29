@@ -2070,23 +2070,23 @@ class ActionPopup : Form {
     public ActionPopup(Deed popup, IntPtr under, Action<Deed> pick) {
         menu = popup; Under = under; picked = pick;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
-        Text = "CornerTap"; Font = SystemFonts.MessageBoxFont; BackColor = SystemColors.ControlDark;
+        Text = "CornerTap"; Font = SystemFonts.MessageBoxFont; BackColor = Theme.Border;
         float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
         list.AutoSize = true; list.AutoSizeMode = AutoSizeMode.GrowAndShrink; list.ColumnCount = 1;
-        list.Margin = Padding.Empty; list.BackColor = SystemColors.Window;
+        list.Margin = Padding.Empty; list.BackColor = Theme.Panel;
         for (int i = 0; i < menu.Kids.Count; i++) {
             int n = i; WrapLabel c = new WrapLabel(); // a label can't take the focus, a button would try to
             c.Text = menu.Kids[i].Name.Length > 0 ? menu.Kids[i].Name : Deed.Cut(menu.Kids[i].Label(), 120);
             c.Margin = Padding.Empty; c.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             c.MaximumSize = new Size((int)(240 * k), 0); c.Padding = new Padding((int)(14 * k), (int)(11 * k), (int)(14 * k), (int)(11 * k));
-            c.ForeColor = SystemColors.WindowText; c.BackColor = SystemColors.Window;
-            c.MouseEnter += delegate { c.BackColor = SystemColors.Highlight; c.ForeColor = SystemColors.HighlightText; };
-            c.MouseLeave += delegate { c.BackColor = SystemColors.Window; c.ForeColor = SystemColors.WindowText; };
+            c.ForeColor = Theme.Text; c.BackColor = Theme.Panel;
+            c.MouseEnter += delegate { c.BackColor = Theme.Accent; c.ForeColor = Theme.OnAccent; };
+            c.MouseLeave += delegate { c.BackColor = Theme.Panel; c.ForeColor = Theme.Text; };
             c.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Choose(n); };
             list.Controls.Add(c, 0, i);
         }
-        scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true; scroll.BackColor = SystemColors.Window;
-        scroll.Controls.Add(list); Controls.Add(scroll);
+        scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true; scroll.BackColor = Theme.Panel;
+        scroll.Controls.Add(list); Controls.Add(scroll); Theme.DarkScroll(scroll); // only restyles the scroll bar, no activation
         watch.Interval = 30; watch.Tick += delegate { if (Front.Window != Under) Close(); };
     }
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -2925,7 +2925,7 @@ class SettingsForm : Form {
                 if (pname.Text == Fresh) pname.Text = char.ToUpperInvariant(app[0]) + app.Substring(1);
             });
         }
-        m.Show(pick, new Point(0, pick.Height));
+        Theme.Menu(m); m.Show(pick, new Point(0, pick.Height));
     }
     static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
     // Brings up the settings of the first profile that still lacks its app.
@@ -4481,6 +4481,8 @@ class App : Form {
             m.Fit(new Point(-5900, -5900), area);
             Expect(s, "unnamed choices show their label", m.Controls[0].Controls[0].Controls[0].Text + " / " + m.Controls[0].Controls[0].Controls[1].Text, "a / Type: hi");
             Expect(s, "a short popup needs no scrolling", ((ScrollableControl)m.Controls[0]).VerticalScroll.Visible + " " + Faults(m), "False ");
+            Control list = m.Controls[0].Controls[0]; // the panel colour, which is the system one in high contrast
+            Expect(s, "the popup has the panel background", m.Controls[0].BackColor + " " + list.BackColor + " " + list.Controls[0].BackColor, Theme.Panel + " " + Theme.Panel + " " + Theme.Panel);
         }
     }
     static void CheckList(StringBuilder s) {
