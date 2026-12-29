@@ -1635,6 +1635,168 @@ static class Conflicts {
     }
 }
 
+// The dark colours. In high contrast each is the system's colour and windows keep their own look.
+static class Theme {
+    static Color Pick(int rgb, Color system) { return SystemInformation.HighContrast ? system : Color.FromArgb(255, Color.FromArgb(rgb)); }
+    public static Color Window { get { return Pick(0x17181A, SystemColors.Window); } }
+    public static Color Side { get { return Pick(0x111214, SystemColors.Control); } }
+    public static Color Panel { get { return Pick(0x1F2123, SystemColors.Control); } }
+    public static Color Field { get { return Pick(0x2A2D30, SystemColors.Window); } }
+    public static Color Border { get { return Pick(0x757C83, SystemColors.WindowFrame); } }
+    public static Color Text { get { return Pick(0xECEDEE, SystemColors.WindowText); } }
+    public static Color Secondary { get { return Pick(0xA9AFB5, SystemColors.WindowText); } }
+    public static Color Greyed { get { return Pick(0x8F959C, SystemColors.GrayText); } }
+    public static Color Accent { get { return Pick(0xFF9F45, SystemColors.Highlight); } }
+    public static Color OnAccent { get { return Pick(0x17181A, SystemColors.HighlightText); } }
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+
+    // Containers keep the colour they have or inherit, so a side bar or a panel can have its own.
+    public static void Apply(Control root) {
+        if (root is Form) { root.BackColor = Window; root.ForeColor = Text; }
+        Button b = root as Button; LinkLabel link = root as LinkLabel;
+        if (b != null && !SystemInformation.HighContrast) {
+            bool main = b.Tag as string == "accent";
+            b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = main ? Accent : Border;
+            b.BackColor = main ? Accent : Field; b.ForeColor = main ? OnAccent : Text;
+        } else if (link != null) { link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = Accent; }
+        else if (root is TextBoxBase || root is UpDownBase || root is ListBox || root is ComboBox) {
+            root.BackColor = Field; root.ForeColor = Text;
+            TextBox box = root as TextBox; UpDownBase number = root as UpDownBase;
+            if (box != null) box.BorderStyle = BorderStyle.FixedSingle;
+            if (number != null) { number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
+        }
+        foreach (Control c in root.Controls) Apply(c);
+    }
+    public static void DarkTitle(Form f) {
+        WhenMade(f, delegate {
+            try { int on = 1; if (DwmSetWindowAttribute(f.Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(f.Handle, 19, ref on, 4); }
+            catch (Exception) { } // the title bar stays as it is
+        });
+    }
+    public static void DarkScroll(Control c) { WhenMade(c, delegate { DarkScroll(c.Handle); }); }
+    internal static void DarkScroll(IntPtr h) {
+        if (SystemInformation.HighContrast || h == IntPtr.Zero) return;
+        try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch (Exception) { } // the native scroll bar
+    }
+    // Now if there is a window already, and again for every new one.
+    static void WhenMade(Control c, MethodInvoker act) {
+        if (SystemInformation.HighContrast) return;
+        c.HandleCreated += delegate { act(); };
+        if (c.IsHandleCreated) act();
+    }
+    public static void Menu(ContextMenuStrip m) { if (!SystemInformation.HighContrast) m.Renderer = new DarkMenu(); }
+
+    class DarkMenu : ToolStripProfessionalRenderer {
+        public DarkMenu() : base(new MenuColors()) { RoundedEdges = false; }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled ? Theme.Text : Theme.Greyed; base.OnRenderItemText(e); }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = e.Item.Enabled ? Theme.Text : Theme.Greyed; base.OnRenderArrow(e); }
+    }
+    class MenuColors : ProfessionalColorTable {
+        public override Color ToolStripDropDownBackground { get { return Theme.Panel; } }
+        public override Color ImageMarginGradientBegin { get { return Theme.Panel; } }
+        public override Color ImageMarginGradientMiddle { get { return Theme.Panel; } }
+        public override Color ImageMarginGradientEnd { get { return Theme.Panel; } }
+        public override Color MenuBorder { get { return Theme.Border; } }
+        public override Color MenuItemBorder { get { return Theme.Accent; } }
+        public override Color MenuItemSelected { get { return Theme.Field; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Theme.Field; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Theme.Field; } }
+        public override Color MenuItemPressedGradientBegin { get { return Theme.Field; } }
+        public override Color MenuItemPressedGradientEnd { get { return Theme.Field; } }
+        public override Color SeparatorDark { get { return Theme.Border; } }
+        public override Color SeparatorLight { get { return Theme.Panel; } }
+        public override Color CheckBackground { get { return Theme.Field; } }
+        public override Color CheckSelectedBackground { get { return Theme.Field; } }
+        public override Color CheckPressedBackground { get { return Theme.Field; } }
+    }
+}
+
+// A dark drop-down list. With ConfirmOnly, nothing changes the choice but a pick in the open list, told by Chosen.
+class DarkCombo : ComboBox {
+    [StructLayout(LayoutKind.Sequential)] struct Box { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct Info { public int Size; public Box Item, Button; public int State; public IntPtr Combo, Edit, List; }
+    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr h, ref Info info);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+    public bool ConfirmOnly { get; set; }
+    public event EventHandler Chosen;
+    int before; bool confirmed;
+
+    public DarkCombo() {
+        DropDownStyle = ComboBoxStyle.DropDownList; DrawMode = DrawMode.OwnerDrawFixed; FlatStyle = FlatStyle.Flat;
+        BackColor = Theme.Field; ForeColor = Theme.Text;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); // DrawToBitmap shows it too
+        Measure();
+    }
+    // A long list scrolls after 16 entries instead of running down the screen.
+    void Measure() { ItemHeight = Font.Height + 4; DropDownHeight = ItemHeight * 16 + 2; }
+    // Zero where Windows does not tell.
+    internal IntPtr ListHandle {
+        get {
+            try { Info i = new Info(); i.Size = Marshal.SizeOf(typeof(Info)); return GetComboBoxInfo(Handle, ref i) ? i.List : IntPtr.Zero; }
+            catch (Exception) { return IntPtr.Zero; }
+        }
+    }
+    // What a confirmed pick does.
+    internal void Confirm(int index) { SelectedIndex = index; Picked(); }
+    void Picked() { if (Chosen != null) Chosen(this, EventArgs.Empty); }
+
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.DarkScroll(ListHandle); }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Measure(); }
+    protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+    protected override bool IsInputKey(Keys key) { return (ConfirmOnly && key == Keys.Enter) || base.IsInputKey(key); } // Enter opens, not the dialog's OK
+
+    protected override void WndProc(ref Message m) {
+        // The message is looked at first: asking DroppedDown sends a message of its own, which comes back here.
+        if (ConfirmOnly && (m.Msg == 0x100 || m.Msg == 0x102 || m.Msg == 0x20A) && !DroppedDown) {
+            if (m.Msg == 0x100) { // WM_KEYDOWN
+                Keys key = (Keys)(int)(long)m.WParam;
+                if (key == Keys.Enter || key == Keys.Space) { DroppedDown = true; return; }
+                if (key >= Keys.PageUp && key <= Keys.Down) return; // PageUp, PageDown, End, Home and the arrows
+            }
+            if (m.Msg == 0x102) return; // WM_CHAR
+            if (m.Msg == 0x20A) { if (Parent != null) SendMessage(Parent.Handle, m.Msg, m.WParam, m.LParam); return; } // the wheel scrolls what is behind
+        }
+        int note = m.Msg == 0x2111 ? (int)((long)m.WParam >> 16) & 0xFFFF : 0; // the list's notifications, sent back to us
+        if (note == 7) { before = SelectedIndex; confirmed = false; Theme.DarkScroll(ListHandle); } // CBN_DROPDOWN
+        if (note == 9) confirmed = true; // CBN_SELENDOK
+        base.WndProc(ref m);
+        if (note == 8 && IsHandleCreated) BeginInvoke((MethodInvoker)Closed); // CBN_CLOSEUP; the rest of the news may still be coming
+    }
+    void Closed() {
+        if (confirmed) { if (SelectedIndex >= 0) Picked(); }
+        else if (ConfirmOnly && SelectedIndex != before && before < Items.Count) SelectedIndex = before;
+        confirmed = false; Invalidate();
+    }
+
+    protected override void OnDrawItem(DrawItemEventArgs e) {
+        if ((e.State & DrawItemState.ComboBoxEdit) != 0) { Invalidate(); return; } // OnPaint draws the closed box
+        bool on = (e.State & DrawItemState.Selected) != 0;
+        using (SolidBrush fill = new SolidBrush(on ? Theme.Accent : Theme.Field)) e.Graphics.FillRectangle(fill, e.Bounds);
+        if (e.Index >= 0) DrawEntry(e, on ? Theme.OnAccent : Theme.Text);
+    }
+    // The entry's content; the background is drawn already.
+    protected virtual void DrawEntry(DrawItemEventArgs e, Color fore) { Write(e.Graphics, GetItemText(Items[e.Index]), new Rectangle(e.Bounds.X + 3, e.Bounds.Y, e.Bounds.Width - 3, e.Bounds.Height), fore); }
+    protected void Write(Graphics g, string text, Rectangle r, Color fore) {
+        TextRenderer.DrawText(g, text, Font, r, fore, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; Color fore = Enabled ? Theme.Text : Theme.Greyed;
+        g.Clear(Theme.Field);
+        int arrow = SystemInformation.VerticalScrollBarWidth, x = Width - arrow / 2 - 3, y = Height / 2, s = Math.Max(3, arrow / 5);
+        Write(g, SelectedIndex >= 0 ? GetItemText(SelectedItem) : "", new Rectangle(4, 0, Math.Max(0, Width - arrow - 8), Height), fore);
+        using (Pen p = new Pen(fore, Math.Max(1f, arrow / 11f))) g.DrawLines(p, new Point[] { new Point(x - s, y - s / 2), new Point(x, y + s / 2), new Point(x + s, y - s / 2) });
+        int ring = Focused ? 2 : 1;
+        ControlPaint.DrawBorder(g, ClientRectangle, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid,
+            Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid, Focused ? Theme.Accent : Theme.Border, ring, ButtonBorderStyle.Solid);
+    }
+}
+
 // A label that wraps to its width and asks for the height that needs. A word wider than the line (a path) breaks anywhere.
 class WrapLabel : Label {
     const TextFormatFlags Flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
@@ -3313,7 +3475,37 @@ class App : Form {
         CheckPopup(s);
         CheckEditor(s);
         CheckMouseSettings(s, outPath);
+        CheckTheme(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
+    }
+    [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
+    static double Light(Color c) {
+        Func<int, double> part = delegate(int v) { double x = v / 255.0; return x <= 0.03928 ? x / 12.92 : Math.Pow((x + 0.055) / 1.055, 2.4); };
+        return 0.2126 * part(c.R) + 0.7152 * part(c.G) + 0.0722 * part(c.B);
+    }
+    static double Contrast(Color a, Color b) { double x = Light(a), y = Light(b); return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05); }
+    static void CheckTheme(StringBuilder s) {
+        using (Panel host = Host(300, 100))
+        using (DarkCombo c = new DarkCombo()) {
+            host.Controls.Add(c); c.Items.AddRange(new object[] { "alpha", "beta", "gamma" }); c.SelectedIndex = 1; c.ConfirmOnly = true;
+            int chosen = 0; c.Chosen += delegate { chosen++; };
+            IntPtr h = c.Handle;
+            Send(h, 0x100, (IntPtr)(int)Keys.Down, IntPtr.Zero); Expect(s, "a closed list ignores the down arrow", c.SelectedIndex + " " + chosen, "1 0");
+            Send(h, 0x102, (IntPtr)'g', IntPtr.Zero); Expect(s, "a closed list ignores typing", c.SelectedIndex + " " + chosen, "1 0");
+            Send(h, 0x20A, (IntPtr)(-120 << 16), IntPtr.Zero); Expect(s, "a closed list ignores the wheel", c.SelectedIndex + " " + chosen, "1 0");
+            c.Confirm(2); Expect(s, "a confirmed pick is told once", c.SelectedIndex + " " + chosen, "2 1");
+            if (!SystemInformation.HighContrast) using (Bitmap b = new Bitmap(c.Width, c.Height)) {
+                c.DrawToBitmap(b, new Rectangle(Point.Empty, c.Size));
+                Expect(s, "the dark box shows in a bitmap", b.GetPixel(2, c.Height / 2).ToArgb().ToString("x8"), Theme.Field.ToArgb().ToString("x8"));
+            }
+        }
+        if (SystemInformation.HighContrast) return; // the colours are the system's
+        Color[] fore = { Theme.Text, Theme.Secondary, Theme.Accent }, back = { Theme.Window, Theme.Panel, Theme.Field };
+        string low = "";
+        for (int i = 0; i < fore.Length; i++) for (int j = 0; j < back.Length; j++) if (Contrast(fore[i], back[j]) < 4.5) low += i + " on " + j + "; ";
+        if (Contrast(Theme.OnAccent, Theme.Accent) < 4.5) low += "on accent; ";
+        if (Contrast(Theme.Border, Theme.Window) < 3) low += "border; ";
+        Expect(s, "theme contrast", low, "");
     }
     static void CheckPopup(StringBuilder s) {
         // A touch on the pad when a popup opens, or one that starts while it is open.
