@@ -4539,8 +4539,10 @@ class App : Form {
                     bool second = view == 1; f.Settings(view >= 3); f.Page(!second); f.Page(second);
                     if (view == 2 || view == 4) typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
                     string on = views[view] + at;
+                    Expect(s, "More open or closed" + on, Clipped.Shown(f.Controls.Find("more", true)[0]).ToString(), (view == 2 || view == 3).ToString());
                     foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
-                        Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");                        Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
+                        Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
+                        Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
                         if (second) continue;
                         Control left = f.Controls.Find("column0", true)[0], right = f.Controls.Find("column1", true)[0];
                         Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
@@ -4577,6 +4579,32 @@ class App : Form {
                     f.Zoom(t / dpi); f.Warn();
                     foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
                         Resized(f, size); Expect(s, (empty == 0 ? "no profile " : "no zone ") + size.Width + "x" + size.Height + at, Laid(f, size) + Sideways(f), "");
+                    }
+                }
+            }
+            // Crowded sets every gesture, which leaves More empty. With only one set, the rest of each finger count is in More.
+            Config sparse = Crowded();
+            foreach (Profile p in sparse.Profiles) foreach (Zone one in p.Zones) { Deed tap = one.Act["1-tap"]; one.Act.Clear(); one.Act["1-tap"] = tap; }
+            using (SettingsForm f = new SettingsForm(sparse, "", null, delegate { }))
+            using (Form host = Unshown(f)) {
+                f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
+                f.Zoom(t / dpi); f.Warn();
+                typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
+                for (int open = 0; open < 2; open++) { // then with the profile's settings too
+                    f.Settings(open == 1);
+                    for (int n = 1; n <= 4; n++) {
+                        ((RadioButton)f.Controls.Find("morefingers" + n, true)[0]).Checked = true;
+                        string on = " in More, " + n + " fingers" + (open == 1 ? ", profile settings" : "") + at;
+                        foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                            Resized(f, size);
+                            Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
+                            Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
+                            Control left = f.Controls.Find("column2", true)[0], right = f.Controls.Find("column3", true)[0];
+                            int a = 0, b = 0; foreach (Control r in left.Controls) if (Clipped.Shown(r)) a++; foreach (Control r in right.Controls) if (Clipped.Shown(r)) b++;
+                            // one finger has no taps left over: the common ones are all of them
+                            Expect(s, "rows " + size.Width + "x" + size.Height + on, (a > 0) + " " + (b > 0), (n > 1) + " True");
+                            Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
+                        }
                     }
                 }
             }
