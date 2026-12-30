@@ -1526,7 +1526,7 @@ class ActionDialog : Form {
     void Build(Deed had, Place place, string title, string gesture) {
         Deed d = had == null ? new Deed() : had.Clone(); keptName = d.Name;
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = title; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        Text = title; Icon = AppIcon.Window; ClientSize = new Size(464, 341); FormBorderStyle = FormBorderStyle.Sizable; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
         middle = SettingsForm.Grid("middle", 100); middle.Dock = DockStyle.Top; middle.Padding = new Padding(6, 8, 6, 4);
         List<Control> parts = new List<Control>(), use = new List<Control>(); // use: which gesture it is for, at the bottom
         if (gesture != null) {
@@ -2596,6 +2596,12 @@ class GestureRow : Panel {
     protected override void OnLayout(LayoutEventArgs e) { int h = Arrange(ClientSize.Width, true); if (Height != h) Height = h; }
 }
 
+// The app's icon, built in from CornerTap.ico (tools\make-icon.ps1 draws it), at the sizes this screen asks for.
+static class AppIcon {
+    public static readonly Icon Window = Load(SystemInformation.IconSize), Tray = Load(SystemInformation.SmallIconSize);
+    internal static Icon Load(Size size) { using (Stream s = typeof(AppIcon).Assembly.GetManifestResourceStream("CornerTap.ico")) return new Icon(s, size); }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
@@ -2614,7 +2620,7 @@ class SettingsForm : Form {
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
     TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
-    const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
+    const int PadLeast = 160, PadMost = 360; // the picture's heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Push(); LinkLabel tunelink = new LinkLabel();
     string sideTip = "", fullWarning = "";
@@ -2737,7 +2743,7 @@ class SettingsForm : Form {
     public SettingsForm(Config c, string iniPath, Dictionary<IntPtr, Pad> pads, Action<Config> onSave, Action openLog = null) {
         cfg = c.Clone(); ini = iniPath; saved = onSave; tip.AutoPopDelay = 30000; // time to read a long list
         SuspendLayout(); Font = UiFont; AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
+        Text = "CornerTap settings"; Icon = AppIcon.Window; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
         content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true; // only ever downwards
         main = Filled("main", 5, 4, 100); main.Padding = new Padding(10, 8, 10, 4);
@@ -2745,7 +2751,7 @@ class SettingsForm : Form {
         // The chosen profile's settings, always in view.
         settings = Grid("profilesettings", 100); settings.Padding = new Padding(4);
         TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
-        Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "Selected Applications" }); mode.Width = 180; mode.Anchor = AnchorStyles.Left;
+        Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "Selected Applications" }); mode.Width = 180; mode.Anchor = AnchorStyles.Left | AnchorStyles.Top; // centred, it is placed by a lower height than it has
         Wide(apps, "apps"); apps.UseMnemonic = false; apps.AutoSize = false; apps.AutoEllipsis = true; apps.Tag = "ellipsis"; apps.Height = 22; apps.TextAlign = ContentAlignment.MiddleLeft; // changed only by Choose
         Line(second, 0, Caption("namecaption", "Name"), new Frame(pname), Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Choose..."));
         TableLayoutPanel third = Grid("titlerow", 0, 100, 0, 0); Wide(title, "title");
@@ -2779,7 +2785,7 @@ class SettingsForm : Form {
 
         gesturearea = Filled("gesturearea", 3, 2, 100);
         Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
-        rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
+        rows.Name = "gestures"; rows.Dock = DockStyle.Fill; // as high as its rows: the page scrolls, not this
         list.Dock = DockStyle.Top; rows.Controls.Add(list);
         MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
         Picker = delegate(AppPicker d) { return d.ShowDialog(this); };
@@ -2795,7 +2801,7 @@ class SettingsForm : Form {
 
         Across(main, 0, settings); Across(main, 1, banner); Across(main, 2, host); Across(main, 3, live); Across(main, 4, gesturearea);
         main.RowStyles[2] = new RowStyle(SizeType.Absolute, PadLeast);
-        foreach (Control part in new Control[] { settings, banner, live }) part.SizeChanged += delegate { MinContent(); };
+        foreach (Control part in new Control[] { settings, banner, live, tabstrip, list }) part.SizeChanged += delegate { MinContent(); };
         main.Layout += delegate { FitPad(); }; // before the rows are placed
         content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
@@ -2918,9 +2924,13 @@ class SettingsForm : Form {
     int Around() {
         return main.Padding.Vertical + host.Margin.Vertical + Tall(settings) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live);
     }
-    // The picture is as high as its shape and the rows allow, but not under its least height.
+    // What the open tab needs to show all its rows.
+    int RowsHigh() {
+        return Clipped.Shown(gesturearea) ? gesturearea.Margin.Vertical + Tall(gesturearea.Controls["gesturescaption"]) + Tall(tabstrip) + rows.Margin.Vertical + list.Height : 0;
+    }
+    // The picture is as high as its shape allows. It gives up height for the open tab's rows, but not under its least.
     void FitPad() {
-        int h = Math.Min(main.ClientSize.Height - Around() - (int)(RowsLeast * k), Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
+        int h = Math.Min(main.ClientSize.Height - Around() - RowsHigh(),Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
         float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
         if (main.RowStyles[2].Height != high) main.RowStyles[2].Height = high;
     }
@@ -2934,11 +2944,11 @@ class SettingsForm : Form {
         view.SetBounds(x, y, w, h); zoneside.SetBounds(x + w + gap, y, side, h); PlaceName();
     }
     // Below this height the content scrolls. Never sideways.
-    void MinContent() { content.AutoScrollMinSize = new Size(0, Around() + (int)((PadLeast + RowsLeast) * k)); FitPad(); }
+    void MinContent() { content.AutoScrollMinSize = new Size(0, Around() + (int)(PadLeast * k) + RowsHigh()); FitPad(); }
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this); TabColours();
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
-        foreach (Control c in new Control[] { content, tuning, rows, profs, zones }) Theme.DarkScroll(c);
+        foreach (Control c in new Control[] { content, tuning, profs, zones }) Theme.DarkScroll(c);
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
@@ -3057,6 +3067,7 @@ class SettingsForm : Form {
         banner.Visible = text.Length > 0; fullWarning = full;
         tip.SetToolTip(warning, full);
         Sync(); // the rows too: what Windows uses may have changed
+        main.SetRow(banner, 1); // while the window is hidden, showing or hiding the banner would leave its row's height as it was
         MinContent();
     }
     Profile Pr { get { return cfg.Profiles[pi]; } }
@@ -3078,6 +3089,7 @@ class SettingsForm : Form {
         emptytext.Text = none ? "Add a profile to start" : "Add a zone to start";
         view.Visible = zoneside.Visible = gesturearea.Visible = !bare; empty.Visible = bare; addfirst.Visible = !none;
         loading = false; view.Describe(); view.Invalidate(); Rows();
+        if (ready) MinContent(); // the rows may have appeared or gone
     }
     // The list's rows and its choice. Rows that are already right stay, so the list does not jump.
     void FillZones() {
@@ -3148,7 +3160,7 @@ class SettingsForm : Form {
             t.CheckedChanged += delegate {
                 TabColours();
                 if (!t.Checked || tab == n) return;
-                tab = n; view.Gesture = null; rows.AutoScrollPosition = Point.Empty; ShowTab();
+                tab = n; view.Gesture = null; ShowTab();
             };
             tabstrip.Controls.Add(t, i, 0);
         }
@@ -3247,7 +3259,7 @@ class SettingsForm : Form {
         if (!ready) return;
         Zone z = view.Sel >= 0 ? Cur : null;
         Lay(false); // one layout for both
-        if (z != placed) { placed = z; view.Gesture = null; rows.AutoScrollPosition = Point.Empty; }
+        if (z != placed) { placed = z; view.Gesture = null; }
         Sync();
         Lay(true);
     }
@@ -3350,7 +3362,7 @@ class SettingsForm : Form {
     void Reveal(string id) {
         GestureRow r = gestures[id];
         tabs[id[0] - '1'].Checked = true;
-        view.Gesture = id; rows.ScrollControlIntoView(r); r.Choice.Focus();
+        view.Gesture = id; content.ScrollControlIntoView(r); r.Choice.Focus();
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return Press(keyData) || base.ProcessCmdKey(ref msg, keyData); }
     // Ctrl+Tab and Ctrl+Shift+Tab go round the gesture tabs from anywhere on the profile page. True if the key was that.
@@ -3455,15 +3467,6 @@ class App : Form {
     GestureLog gestures; bool lifting; string ran; // lifting: a touch is ending, and ran takes what its own gesture did
     public static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
 
-    static Icon MakeIcon() {
-        using (Bitmap b = new Bitmap(32, 32)) {
-            using (Graphics g = Graphics.FromImage(b)) {
-                g.FillRectangle(Brushes.White, 2, 5, 28, 22); g.FillRectangle(Brushes.DodgerBlue, 2, 18, 9, 9); g.FillRectangle(Brushes.DodgerBlue, 21, 18, 9, 9);
-                using (Pen p = new Pen(Color.FromArgb(60, 70, 85), 2)) g.DrawRectangle(p, 2, 5, 28, 22);
-            }
-            return Icon.FromHandle(b.GetHicon());
-        }
-    }
     public App(string iniPath) {
         ini = iniPath; cfg = Config.Load(ini); active = Front.Active;
         // What Windows has is read once a second, so the hook never waits for the registry.
@@ -3475,11 +3478,11 @@ class App : Form {
             delegate(string b) { return ButtonIsDown(b); },
             delegate(string why) { gestures.Add("-> released " + hold.Button + " button: " + why); });
         live = this;
-        ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.FixedToolWindow; Text = "CornerTap"; Icon = MakeIcon();
+        ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.FixedToolWindow; Text = "CornerTap"; Icon = AppIcon.Window;
         on = new ToolStripMenuItem("Enabled"); on.Checked = true; on.CheckOnClick = true;
         ContextMenuStrip m = new ContextMenuStrip(); m.Items.Add("Settings", null, delegate { ShowSettings(); }); m.Items.Add(on);
         m.Items.Add("Exit", null, delegate { Application.Exit(); });
-        tray = new NotifyIcon(); tray.Icon = Icon; tray.Text = "CornerTap"; tray.ContextMenuStrip = m; tray.Visible = true; tray.DoubleClick += delegate { ShowSettings(); };
+        tray = new NotifyIcon(); tray.Icon = AppIcon.Tray; tray.Text = "CornerTap"; tray.ContextMenuStrip = m; tray.Visible = true; tray.DoubleClick += delegate { ShowSettings(); };
         RID r = new RID(); r.page = 0x0D; r.usage = 5; r.flags = 0x100; r.hwnd = Handle;
         if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
         proc = Hook; hook = SetWindowsHookEx(14, proc, GetModuleHandle(null), 0);
@@ -3504,7 +3507,7 @@ class App : Form {
     bool Taken(string id) { return taken.Contains(id); }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
-        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; cfg = seq.Cfg = c; ApplyLog(); }, OpenLog); ui.Icon = Icon; ui.FormClosed += delegate { ui = null; }; }
+        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; cfg = seq.Cfg = c; ApplyLog(); }, OpenLog); ui.FormClosed += delegate { ui = null; }; }
         ui.Show(); ui.Restore(); ui.Activate();
     }
     void OpenLog() {
@@ -4953,6 +4956,18 @@ class App : Form {
                 if (!any) blank += id + " ";
             }
         Expect(s, "every gesture has a mark", blank, "");
+        string drawn = "";
+        foreach (int side in new int[] { 16, 128 }) { // 256 is a PNG, which Icon.ToBitmap does not read; the list below has it
+            using (Icon icon = AppIcon.Load(new Size(side, side)))
+            using (Bitmap b = icon.ToBitmap()) { Color lime = b.GetPixel(side * 170 / 256, side * 170 / 256); drawn += b.Width + " " + (lime.G > 200 && lime.B < 100) + " "; }
+        }
+        Expect(s, "the icon loads small and large", drawn, "16 True 128 True ");
+        using (Stream ico = typeof(AppIcon).Assembly.GetManifestResourceStream("CornerTap.ico"))
+        using (BinaryReader r = new BinaryReader(ico)) {
+            r.ReadInt32(); string sizes = ""; int count = r.ReadInt16();
+            for (int i = 0; i < count; i++) { int side = r.ReadByte(); sizes += (side == 0 ? 256 : side) + " "; r.ReadBytes(15); }
+            Expect(s, "the icon has every size", sizes, "16 20 24 32 40 48 64 128 256 ");
+        }
 
         using (SettingsForm f = new SettingsForm(new Config(), "", null, delegate { })) {
             Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
@@ -4983,6 +4998,15 @@ class App : Form {
             float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
             Size small = new Size((int)(960 * k), (int)(660 * k)); Resized(f, small);
             Expect(s, "the picture and the rows keep a least height", (one("pad").Height >= (int)(155 * k)) + " " + (one("gesturearea").Height >= (int)(160 * k)), "True True");
+            // The picture gives up height for the open tab's rows. Only at its least does the page scroll; the rows never do.
+            ScrollableControl page = (ScrollableControl)one("content"); Control pic = one("pad");
+            Func<string> fit = delegate {
+                Control rows = one("gestures"), list = rows.Controls[0];
+                return (rows.Height >= list.Height) + " " + (pic.Height >= (int)(160 * k) - 1) + " " + page.VerticalScroll.Visible + " " + (page.VerticalScroll.Visible && pic.Height > (int)(160 * k) + 1);
+            };
+            Resized(f, new Size((int)(1200 * k), (int)(800 * k))); Expect(s, "at the default size the picture is least and the page scrolls", fit() + " " + (pic.Height <= (int)(160 * k) + 1), "True True True False True");
+            Resized(f, new Size((int)(1200 * k), (int)(1600 * k))); Expect(s, "a tall window gives the picture the rest", fit() + " " + (pic.Height > (int)(200 * k)), "True True False False True");
+            Expect(s, "the drop-down is level with the name box", one("active").Top.ToString(), one("profilenameframe").Top.ToString());
             Expect(s, "the list is beside the pad and as high", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Height == one("pad").Height) + " " + (one("zoneside").Width == (int)(180 * k)), "True True True");
             Resized(f, new Size((int)(800 * k), (int)(660 * k)));
             Expect(s, "a narrow window narrows the list beside the pad", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Width == (int)(140 * k)) + " " + Laid(f, f.Size), "True True ");
