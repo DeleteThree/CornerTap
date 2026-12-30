@@ -1231,11 +1231,11 @@ class PadView : Control {
         bool touching = false;
         if (Pads != null) foreach (Pad p in Pads.Values) touching |= p.Rec.Active.Count > 0;
         cut.Clear();
-        for (int pass = 0; pass < 2; pass++) for (int i = Zones.Count - 1; i >= 0; i--) {
-            bool s = i == Sel; if (s != (pass == 1)) continue;
-            Zone z = Zones[i]; RectangleF r = Box(z);
+        // The list's order is the layers: the first zone is on top and wins.
+        for (int i = Zones.Count - 1; i >= 0; i--) {
+            bool s = i == Sel; Zone z = Zones[i]; RectangleF r = Box(z);
             using (Brush b = new SolidBrush(s ? Color.FromArgb(45, Theme.Accent) : Color.FromArgb(150, Theme.Field))) g.FillRectangle(b, r);
-            using (Pen p = new Pen(s ? Theme.Accent : Theme.Border, s ? 2 : 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+            using (Pen p = new Pen(Theme.Border, 1)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
             RectangleF q = RectangleF.Inflate(r, -6, -4); float line = Font.GetHeight(g);
             // The name keeps clear of an arrow from the top edge.
             bool low = s && gesture != null && gesture.EndsWith("edgetop");
@@ -1245,7 +1245,11 @@ class PadView : Control {
                 if (g.MeasureString(z.Name, Font, PointF.Empty, f).Width > q.Width) cut.Add(z);
                 g.DrawString(z.Name, Font, ink, new RectangleF(q.X, low ? q.Bottom - line : q.Y, q.Width, line + 1), f);
             }
-            if (!s) continue;
+        }
+        // The chosen zone's marks go over everything, so that it can be seen and dragged from below another.
+        if (Chosen) {
+            RectangleF r = Box(Zones[Sel]); float line = Font.GetHeight(g);
+            using (Pen p = new Pen(Theme.Accent, 2)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
             if (gesture != null && !touching) {
                 RectangleF m = r; // an edge arrow starts at the zone's own rim
                 if (GestureDef.KindOf(gesture) != GKind.Edge) { m = RectangleF.Inflate(r, -4, -4); if (m.Height > 3 * line) { m.Y += line; m.Height -= line; } }
@@ -2379,6 +2383,8 @@ static class Clipped {
 // A list whose rows can be dragged to a new place. A drag does not change the selection: only Moved changes anything.
 class SideList : ListBox {
     internal Action<int, int> Moved; // from, to: the row's index once it has moved
+    internal Action<int> Clicked; // the left button let go on the row it went down on, without a drag
+    internal Action Scrolled; // the rows are about to move under anything placed over them
     internal Action<Point> Menu; // a right click or the menu key, on the row then selected
     internal int DropAt = -1; // the gap the dragged row would go into, 0..Count; -1: none
     int from = -1; Point start, pointer;
@@ -2398,8 +2404,10 @@ class SideList : ListBox {
             base.WndProc(ref m);
             int to = gap > was ? gap - 1 : gap;
             if (was >= 0 && gap >= 0 && to != was && Moved != null) Moved(was, to);
+            else if (was >= 0 && gap < 0 && was == RowAt(At(m.LParam)) && Clicked != null) Clicked(was);
             return;
         }
+        if ((m.Msg == 0x115 || m.Msg == 0x20A) && Scrolled != null) Scrolled();
         if (m.Msg == 0x215 && m.LParam != Handle) Stop(); // the mouse was taken away
         if (m.Msg == 0x7B && Menu != null) { // the context menu
             int row = SelectedIndex; Point at;
@@ -2536,7 +2544,7 @@ class SettingsForm : Form {
     internal Func<string, object> Read = Conflicts.Read;
     internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), title = new TextBox(), name = new TextBox();
+    ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(); SideList zones = new SideList(); TextBox pname = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
     // The gesture rows. placed: the zone they are arranged for. The columns: taps, swipes, then the same two under More gestures.
@@ -2545,7 +2553,7 @@ class SettingsForm : Form {
     internal Zone Selected { get { return placed; } } // for --check
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
-    TableLayoutPanel main, zonebar, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore;
+    TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Button(); LinkLabel tunelink = new LinkLabel();
@@ -2672,7 +2680,7 @@ class SettingsForm : Form {
         Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
         content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true; // only ever downwards
-        main = Filled("main", 6, 5, 100); main.Padding = new Padding(10, 8, 10, 4);
+        main = Filled("main", 5, 4, 100); main.Padding = new Padding(10, 8, 10, 4);
 
         // The chosen profile's settings, always in view.
         settings = Grid("profilesettings", 100); settings.Padding = new Padding(4);
@@ -2691,19 +2699,24 @@ class SettingsForm : Form {
 
         // The picture, with a message in its place while there is nothing to show.
         host.Name = "padhost"; host.Dock = DockStyle.Fill; host.Margin = new Padding(0, 4, 0, 2); view.Name = "pad"; view.Pads = pads; view.Tip = tip;
+        Btn(add, "addzone", "Add zone"); Btn(zmenu, "zonemenu", "..."); zmenu.AccessibleName = "Rename, duplicate, delete or move the zone";
         empty = Grid("empty", 100); empty.AutoSize = false; empty.Dock = DockStyle.Fill; empty.RowCount = 4;
         foreach (RowStyle row in new RowStyle[] { new RowStyle(SizeType.Percent, 50), new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.AutoSize), new RowStyle(SizeType.Percent, 50) }) empty.RowStyles.Add(row);
         emptytext = Caption("emptytext", ""); emptytext.Anchor = AnchorStyles.None; Btn(addfirst, "addfirstzone", "Add zone"); addfirst.Anchor = AnchorStyles.None;
         empty.Controls.Add(emptytext, 0, 1); empty.Controls.Add(addfirst, 0, 2);
-        host.Controls.Add(view); host.Controls.Add(empty);
+        // The zones beside it, the top layer first.
+        zones.Name = "zonelist"; zones.AccessibleName = "Zones"; zones.Dock = DockStyle.Fill; zones.BorderStyle = BorderStyle.None; zones.IntegralHeight = false;
+        zones.DrawMode = DrawMode.OwnerDrawVariable; zones.Margin = new Padding(0, 0, 0, 4);
+        zones.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Font.Height + 10); };
+        zones.DrawItem += DrawZone;
+        name.Name = "zonename"; name.AccessibleName = "Zone name"; name.Visible = false; zones.Controls.Add(name);
+        zoneside = Filled("zoneside", 2, 0, 100); zoneside.Dock = DockStyle.None;
+        TableLayoutPanel zonebuttons = Grid("zonebuttons", 0, 0); zonebuttons.Anchor = AnchorStyles.Left;
+        add.Margin = new Padding(0, 0, 3, 0); zmenu.Margin = Padding.Empty; Line(zonebuttons, 0, add, zmenu);
+        Across(zoneside, 0, zones); Across(zoneside, 1, zonebuttons);
+        host.Controls.Add(view); host.Controls.Add(zoneside); host.Controls.Add(empty);
         host.SizeChanged += delegate { PlacePad(); };
         live = Wrap("live", ""); live.AutoSize = false;
-
-        zonebar = Grid("zonebar", 0, 0, 0, 0, 0, 100);
-        Names(zones, "zone"); zones.Anchor = AnchorStyles.Left; zones.Width = 220;
-        name.Name = "zonename"; name.AccessibleName = "Zone name"; name.Anchor = AnchorStyles.Left; name.Width = 220; name.Visible = false;
-        Btn(add, "addzone", "Add zone"); Btn(zmenu, "zonemenu", "..."); zmenu.AccessibleName = "Rename, duplicate or delete the zone";
-        Line(zonebar, 0, Caption("zonecaption", "Zone"), zones, name, add, zmenu);
 
         gesturearea = Filled("gesturearea", 2, 1, 100);
         Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
@@ -2721,9 +2734,9 @@ class SettingsForm : Form {
         details.Click += delegate { Msg.Show(this, fullWarning, "CornerTap", MessageBoxButtons.OK); };
         open.Click += delegate { OpenTouchpad(); };
 
-        Across(main, 0, settings); Across(main, 1, banner); Across(main, 2, host); Across(main, 3, live); Across(main, 4, zonebar); Across(main, 5, gesturearea);
+        Across(main, 0, settings); Across(main, 1, banner); Across(main, 2, host); Across(main, 3, live); Across(main, 4, gesturearea);
         main.RowStyles[2] = new RowStyle(SizeType.Absolute, PadLeast);
-        foreach (Control part in new Control[] { settings, banner, live, zonebar }) part.SizeChanged += delegate { MinContent(); };
+        foreach (Control part in new Control[] { settings, banner, live }) part.SizeChanged += delegate { MinContent(); };
         main.Layout += delegate { FitPad(); }; // before the rows are placed
         content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
@@ -2775,18 +2788,24 @@ class SettingsForm : Form {
 
         view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
         moregestures.Click += delegate { moreOpen = !moreOpen; Repick(); MoreShown(); };
-        zones.SelectedIndexChanged += delegate { if (!loading) Fill(zones.SelectedIndex); };
-        zones.Chosen += delegate { if (!loading) Fill(zones.SelectedIndex); }; // the same zone picked again
-        name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); loading = false; tip.SetToolTip(zones, Nm(Cur.Name)); Dirty(); };
-        EventHandler newZone = delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty(); };
+        zones.SelectedIndexChanged += delegate { if (!loading && zones.SelectedIndex >= 0) Fill(zones.SelectedIndex); };
+        zones.Clicked = delegate(int row) { if (row == view.Sel) Fill(row); }; // the same zone picked again
+        zones.Moved = MoveZone; zones.Menu = delegate(Point at) { ZoneMenu().Show(zones, at); };
+        zones.Scrolled = delegate { EndRename(false); };
+        zones.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyData == Keys.F2) { e.Handled = true; RenameZone(); } };
+        zones.MouseMove += delegate(object s, MouseEventArgs e) { ZoneTip(zones.IndexFromPoint(e.Location)); };
+        name.TextChanged += delegate { if (loading) return; Cur.Name = name.Text; loading = true; zones.Items[view.Sel] = Nm(Cur.Name); zones.SelectedIndex = view.Sel; loading = false; Dirty(); };
+        EventHandler newZone = delegate { Zone z = new Zone(); z.Name = "Zone " + (Pr.Zones.Count + 1); z.L = .35f; z.R = .65f; z.T = .3f; z.B = .6f; Pr.Zones.Insert(0, z); Fill(0); Dirty(); };
         add.Click += newZone; addfirst.Click += newZone;
         zonemenu = new ContextMenuStrip();
         // Later, so that the menu has given the focus back before the name box takes it.
         zonemenu.Items.Add("Rename", null, delegate { BeginInvoke(new MethodInvoker(RenameZone)); });
         zonemenu.Items.Add("Duplicate", null, delegate { CopyZone(); });
         zonemenu.Items.Add("Delete", null, delegate { DeleteZone(); });
+        zonemenu.Items.Add("Move up", null, delegate { MoveZone(view.Sel, view.Sel - 1); });
+        zonemenu.Items.Add("Move down", null, delegate { MoveZone(view.Sel, view.Sel + 1); });
         Theme.Menu(zonemenu);
-        zmenu.Click += delegate { zonemenu.Show(zmenu, new Point(0, zmenu.Height)); };
+        zmenu.Click += delegate { ZoneMenu().Show(zmenu, new Point(0, zmenu.Height)); };
         name.LostFocus += delegate { EndRename(false); };
         name.KeyDown += delegate(object s, KeyEventArgs e) {
             if (e.KeyCode != Keys.Enter && e.KeyCode != Keys.Escape) return;
@@ -2838,25 +2857,29 @@ class SettingsForm : Form {
     static int Tall(Control c) { return c.Height + c.Margin.Vertical; }
     // The height of everything but the picture and the rows.
     int Around() {
-        return main.Padding.Vertical + host.Margin.Vertical + Tall(settings) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live) + Tall(zonebar);
+        return main.Padding.Vertical + host.Margin.Vertical + Tall(settings) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live);
     }
     // The picture is as high as its shape and the rows allow, but not under its least height.
     void FitPad() {
-        int h = Math.Min(main.ClientSize.Height - Around() - (int)(RowsLeast * k), Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal) * 328 / 560));
+        int h = Math.Min(main.ClientSize.Height - Around() - (int)(RowsLeast * k), Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
         float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
         if (main.RowStyles[2].Height != high) main.RowStyles[2].Height = high;
     }
-    // The pad keeps its shape, in the middle.
+    // The zone list is narrower where the gesture columns go one under the other.
+    int ListWide() { return (int)((content.Width >= (int)(720 * k) ? 180 : 140) * k); }
+    int ListGap() { return (int)(8 * k); }
+    // The pad keeps its shape, with the list beside it and as high, the two in the middle.
     void PlacePad() {
-        Size s = host.ClientSize; int w = Math.Max(0, Math.Min(s.Width, s.Height * 560 / 328)), h = w * 328 / 560;
-        view.SetBounds((s.Width - w) / 2, (s.Height - h) / 2, w, h);
+        Size s = host.ClientSize; int side = ListWide(), gap = ListGap(), w = Math.Max(0, Math.Min(s.Width - side - gap, s.Height * 560 / 328)), h = w * 328 / 560;
+        int x = Math.Max(0, (s.Width - w - gap - side) / 2), y = (s.Height - h) / 2;
+        view.SetBounds(x, y, w, h); zoneside.SetBounds(x + w + gap, y, side, h); PlaceName();
     }
     // Below this height the content scrolls. Never sideways.
     void MinContent() { content.AutoScrollMinSize = new Size(0, Around() + (int)((PadLeast + RowsLeast) * k)); FitPad(); }
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this);
-        sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = Theme.Panel;
-        foreach (Control c in new Control[] { content, tuning, rows, profs }) Theme.DarkScroll(c);
+        sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
+        foreach (Control c in new Control[] { content, tuning, rows, profs, zones }) Theme.DarkScroll(c);
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
@@ -2933,22 +2956,27 @@ class SettingsForm : Form {
         sideTip = text; tip.SetToolTip(profs, text);
     }
     void DrawSide(object sender, DrawItemEventArgs e) {
-        if (e.Index < 0 || e.Index >= cfg.Profiles.Count) return;
+        if (e.Index >= 0 && e.Index < cfg.Profiles.Count) DrawRow(profs, e, Nm(cfg.Profiles[e.Index].Name), Theme.Side);
+    }
+    void DrawZone(object sender, DrawItemEventArgs e) {
+        if (e.Index >= 0 && e.Index < view.Zones.Count) DrawRow(zones, e, Nm(view.Zones[e.Index].Name), Theme.Panel);
+    }
+    void DrawRow(SideList rowsOf, DrawItemEventArgs e, string text, Color back) {
         int pad = (int)(8 * k); Rectangle r = e.Bounds; bool on = (e.State & DrawItemState.Selected) != 0;
         TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-        using (SolidBrush fill = new SolidBrush(on ? Theme.Field : Theme.Side)) e.Graphics.FillRectangle(fill, r);
+        using (SolidBrush fill = new SolidBrush(on ? Theme.Field : back)) e.Graphics.FillRectangle(fill, r);
         if (on) using (SolidBrush mark = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(mark, r.X, r.Y, Math.Max(2, pad / 3), r.Height);
         bool system = on && SystemInformation.HighContrast; // Field is the window colour there: show the choice as the system does
         if (system) using (SolidBrush fill = new SolidBrush(SystemColors.Highlight)) e.Graphics.FillRectangle(fill, r);
-        TextRenderer.DrawText(e.Graphics, Nm(cfg.Profiles[e.Index].Name), Font, new Rectangle(r.X + pad, r.Y, r.Width - pad, r.Height), system ? SystemColors.HighlightText : Theme.Text, flags);
+        TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(r.X + pad, r.Y, r.Width - pad, r.Height), system ? SystemColors.HighlightText : Theme.Text, flags);
         if ((e.State & DrawItemState.Focus) != 0) ControlPaint.DrawBorder(e.Graphics, r, Theme.Accent, ButtonBorderStyle.Solid);
-        profs.DrawDrop(e, Math.Max(2, (int)(2 * k)));
+        rowsOf.DrawDrop(e, Math.Max(2, (int)(2 * k)));
     }
     // For --check: the window as it would be at z times this display's scale.
     internal void Zoom(float z) {
         k *= z; Font = new Font(UiFont.FontFamily, UiFont.Size * z); Scale(new SizeF(z, z));
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height; TrimLive();
-        SizeRows(); FillSide(); Columns(); MinContent(); // rows are sized at the new scale, as in the app
+        SizeRows(); FillSide(); zones.Items.Clear(); FillZones(); Columns(); MinContent(); PlacePad(); // rows are sized at the new scale, as in the app
     }
     // The live line has room for two lines. Longer text is cut, and the tooltip has all of it.
     internal void Live(string text) { liveFull = text; TrimLive(); }
@@ -2985,30 +3013,64 @@ class SettingsForm : Form {
     }
     void Fill(int i) {
         EndRename(false);
-        loading = true; view.Sel = i; zones.Items.Clear(); foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name)); zones.SelectedIndex = i;
-        bool on = i >= 0; name.Enabled = zones.Enabled = zmenu.Enabled = on; Zone c = on ? Cur : new Zone(); name.Text = on ? c.Name : "";
-        tip.SetToolTip(zones, on ? Nm(c.Name) : "");
+        loading = true; view.Sel = i; FillZones();
+        bool on = i >= 0; name.Enabled = zones.Enabled = zmenu.Enabled = on; name.Text = on ? Cur.Name : "";
         bool none = pi < 0, bare = view.Zones.Count == 0; // no profile has no zones either
         emptytext.Text = none ? "Add a profile to start" : "Add a zone to start";
-        view.Visible = gesturearea.Visible = !bare; empty.Visible = bare; addfirst.Visible = !none;
+        view.Visible = zoneside.Visible = gesturearea.Visible = !bare; empty.Visible = bare; addfirst.Visible = !none;
         loading = false; view.Describe(); view.Invalidate(); Rows();
+    }
+    // The list's rows and its choice. Rows that are already right stay, so the list does not jump.
+    void FillZones() {
+        if (view.Zones == null) return;
+        bool was = loading, same = zones.Items.Count == view.Zones.Count; loading = true;
+        for (int n = 0; same && n < view.Zones.Count; n++) same = (string)zones.Items[n] == Nm(view.Zones[n].Name);
+        if (!same) {
+            int top = zones.TopIndex; zones.BeginUpdate(); zones.Items.Clear();
+            foreach (Zone z in view.Zones) zones.Items.Add(Nm(z.Name));
+            if (top < zones.Items.Count) zones.TopIndex = top; // first, so that choosing the row can still bring it into view
+            zones.EndUpdate();
+        }
+        zones.SelectedIndex = view.Sel < zones.Items.Count ? view.Sel : -1; zones.Invalidate(); loading = was;
+    }
+    void ZoneTip(int row) {
+        string text = row >= 0 && row < view.Zones.Count ? Nm(view.Zones[row].Name) : "";
+        if (text == zoneTip) return;
+        zoneTip = text; tip.SetToolTip(zones, text);
+    }
+    // The one place a zone changes its layer. The moved one is the chosen one afterwards.
+    internal void MoveZone(int from, int to) {
+        if (pi < 0 || from == to || from < 0 || to < 0 || from >= Pr.Zones.Count || to >= Pr.Zones.Count) return;
+        EndRename(false);
+        Zone z = Pr.Zones[from]; Pr.Zones.RemoveAt(from); Pr.Zones.Insert(to, z); Fill(to); Dirty();
+    }
+    // The zone's menu, with what cannot be done greyed.
+    internal ContextMenuStrip ZoneMenu() {
+        zonemenu.Items[3].Enabled = view.Sel > 0; zonemenu.Items[4].Enabled = view.Sel >= 0 && view.Sel < view.Zones.Count - 1;
+        return zonemenu;
     }
     void CopyZone() {
         Zone z = Cur.Clone(); z.Name += " copy"; float w = z.R - z.L, h = z.B - z.T; z.L = Math.Min(1 - w, z.L + .05f); z.R = z.L + w; z.T = Math.Max(0, z.T - .1f); z.B = z.T + h;
-        Pr.Zones.Add(z); Fill(Pr.Zones.Count - 1); Dirty();
+        Pr.Zones.Insert(0, z); Fill(0); Dirty();
     }
     void DeleteZone() { int i = view.Sel; Pr.Zones.RemoveAt(i); Fill(Math.Min(i, Pr.Zones.Count - 1)); Dirty(); }
-    // The name box takes the drop-down's place until Enter or until the focus leaves; Esc brings the old name back.
+    // The name box lies over the zone's row until Enter or until the focus leaves; Esc brings the old name back.
     internal void RenameZone() {
         if (renaming || view.Sel < 0) return;
-        renaming = true; oldName = Cur.Name; dirtyBefore = dirty; name.Visible = true; zones.Visible = false; name.Focus(); name.SelectAll();
+        renaming = true; oldName = Cur.Name; dirtyBefore = dirty; zones.SelectedIndex = view.Sel; // brought into view
+        PlaceName(); name.Visible = true; name.Focus(); name.SelectAll();
+    }
+    void PlaceName() {
+        if (!renaming) return;
+        Rectangle r = zones.GetItemRectangle(view.Sel);
+        name.SetBounds(r.X, r.Y + Math.Max(0, (r.Height - name.Height) / 2), r.Width, name.Height);
     }
     void EndRename(bool restore) {
         if (!renaming) return;
         renaming = false;
         // The box writes the old name back, which is not a change.
         if (restore && name.Text != oldName) { name.Text = oldName; dirty = dirtyBefore; save.Enabled = dirty; }
-        zones.Visible = true; name.Visible = false;
+        name.Visible = false;
     }
     // The gesture rows. Every valid gesture has one, made once. The common ones, and those the zone already uses, are on show; the rest are under More gestures.
     static readonly string[] CommonTaps = { "1-tap", "1-double", "1-hold", "2-tap", "3-tap", "4-tap" };
@@ -4701,7 +4763,7 @@ class App : Form {
         foreach (string how in new string[] { "list", "picture" }) with(delegate(SettingsForm f, Func<string, Control> get) {
             press(get("moregestures")); ((RadioButton)get("morefingers3")).Checked = true;
             pick(box(get, "3-down"), "Copy"); Control was = get("gesture-3-down").Parent;
-            if (how == "list") { DarkCombo zz = (DarkCombo)get("zone"); zz.Confirm(zz.SelectedIndex); }
+            if (how == "list") { SideList zz = (SideList)get("zonelist"); zz.Size = new Size(180, 200); Rectangle row = zz.GetItemRectangle(zz.SelectedIndex); Point on = new Point(row.X + 20, row.Y + row.Height / 2); zz.Mouse(0x201, on); zz.Mouse(0x202, on); }
             else { PadView pad = (PadView)get("pad"); RectangleF at = pad.Box(f.Selected); Point mid = new Point((int)(at.X + at.Width / 2), (int)(at.Y + at.Height / 2)); pad.Down(mid, true); pad.Up(); }
             Expect(s, "picking the zone again in the " + how + " arranges the rows", (get("gesture-3-down").Parent != was).ToString(), "True");
         });
@@ -4799,16 +4861,17 @@ class App : Form {
         using (SettingsForm f = new SettingsForm(c, "", null, delegate { }))
         using (Form host = Unshown(f)) {
             Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            Expect(s, "no zones hide the list", Clipped.Shown(one("zoneside")).ToString(), "False");
             Expect(s, "no zones", one("emptytext").Text + " " + Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("addfirstzone")) + " " + Clipped.Shown(one("pad")), "Add a zone to start False True False");
             Resized(f, new Size(1200, 800)); Expect(s, "the empty picture fits", Laid(f, new Size(1200, 800)), "");
             typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("addfirstzone"), new object[] { EventArgs.Empty });
-            Expect(s, "the first zone shows the rows", Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("pad")) + " " + Clipped.Shown(one("empty")), "True True False");
+            Expect(s, "the first zone shows the rows", Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("pad")) + " " + Clipped.Shown(one("empty")) + " " + Clipped.Shown(one("zonelist").Parent), "True True False True");
 
             f.RenameZone();
-            Expect(s, "Rename shows the name box", Clipped.Shown(one("zonename")) + " " + Clipped.Shown(one("zone")) + " " + one("zonename").Text, "True False Zone 1");
+            Expect(s, "Rename shows the name box in the list", Clipped.Shown(one("zonename")) + " " + (one("zonename").Parent == one("zonelist")) + " " + one("zonename").Text, "True True Zone 1");
             one("zonename").Text = "Corner";
             typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Escape) });
-            Expect(s, "Esc restores the name", Clipped.Shown(one("zonename")) + " " + Clipped.Shown(one("zone")) + " " + ((ComboBox)one("zone")).Text, "False True Zone 1");
+            Expect(s, "Esc restores the name", Clipped.Shown(one("zonename")) + " " + ((ListBox)one("zonelist")).Text, "False Zone 1");
 
             Func<bool> changed = delegate { return one("save").Enabled; };
             f.RenameZone(); one("zonename").Text = "Other";
@@ -4818,7 +4881,67 @@ class App : Form {
             float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
             Size small = new Size((int)(960 * k), (int)(660 * k)); Resized(f, small);
             Expect(s, "the picture and the rows keep a least height", (one("pad").Height >= (int)(155 * k)) + " " + (one("gesturearea").Height >= (int)(160 * k)), "True True");
+            Expect(s, "the list is beside the pad and as high", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Height == one("pad").Height) + " " + (one("zoneside").Width == (int)(180 * k)), "True True True");
+            Resized(f, new Size((int)(800 * k), (int)(660 * k)));
+            Expect(s, "a narrow window narrows the list beside the pad", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Width == (int)(140 * k)) + " " + Laid(f, f.Size), "True True ");
         }
+        CheckZones(s);
+    }
+    // The zone list: its order is the layers, changed by dragging, keys and menu.
+    static void CheckZones(StringBuilder s) {
+        Config c = new Config(), saved = null; c.Profiles.Clear(); Profile p = new Profile();
+        foreach (string n in new string[] { "A", "B", "C" }) { Zone z = new Zone(); z.Name = n; z.R = z.B = .5f; p.Zones.Add(z); }
+        c.Profiles.Add(p);
+        string ini = Path.Combine(Path.GetTempPath(), "cornertap-zones-" + Guid.NewGuid().ToString("N") + ".ini");
+        System.Reflection.MethodInfo press = typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        System.Reflection.MethodInfo key = typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        using (SettingsForm f = new SettingsForm(c, ini, null, delegate(Config got) { saved = got; }))
+        using (Form host = Unshown(f)) {
+            Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            Resized(f, new Size(1200, 800));
+            SideList list = (SideList)one("zonelist"); PadView pad = (PadView)one("pad");
+            Func<string> written = delegate {
+                f.Save(); string r = "";
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(saved.Text(), "\\[zone\\]\r\nname=([^\r\n]*)")) r += m.Groups[1].Value + ";";
+                return r;
+            };
+            Func<string> rows = delegate { string r = ""; foreach (object item in list.Items) r += (string)item + ";"; return r; };
+            Func<int, Point> middle = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Y + b.Height / 2); };
+            Func<int, Point> low = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Bottom - 2); };
+            Func<string> menu = delegate { string r = ""; foreach (ToolStripItem item in f.ZoneMenu().Items) r += item.Enabled ? "1" : "0"; return r; };
+            Expect(s, "the zones in file order, the first chosen", rows() + " " + list.SelectedIndex + " " + list.AccessibleName, "A;B;C; 0 Zones");
+            list.Mouse(0x201, middle(1)); list.Mouse(0x200, low(1)); list.Mouse(0x202, low(1));
+            Expect(s, "a zone dropped in place changes nothing", rows() + " " + one("save").Enabled, "A;B;C; False");
+            list.Mouse(0x201, middle(0)); list.Mouse(0x200, low(2)); list.Mouse(0x202, low(2));
+            Expect(s, "a drag changes the zone order", written() + " " + list.SelectedIndex + " " + f.Selected.Name, "B;C;A; 2 A");
+            list.Key(Keys.Alt | Keys.Up);
+            Expect(s, "Alt+Up changes the zone order", written() + " " + list.SelectedIndex + " " + pad.Sel, "B;A;C; 1 1");
+            list.Key(Keys.Alt | Keys.Down);
+            Expect(s, "Alt+Down changes it back", written() + " " + list.SelectedIndex, "B;C;A; 2");
+            Expect(s, "the last zone's menu", menu(), "11110");
+            f.ZoneMenu().Items[3].PerformClick();
+            Expect(s, "Move up in the menu", rows() + " " + menu(), "B;A;C; 11111");
+            list.SelectedIndex = 0;
+            Expect(s, "the list picks the pad's zone", pad.Sel + " " + f.Selected.Name + " " + menu(), "0 B 11101");
+            pad.Press(Keys.PageDown);
+            Expect(s, "the pad picks the list's row", list.SelectedIndex + " " + f.Selected.Name, "1 A");
+            key.Invoke(list, new object[] { new KeyEventArgs(Keys.F2) });
+            Expect(s, "F2 renames over the row", Clipped.Shown(one("zonename")) + " " + one("zonename").Text + " " + list.GetItemRectangle(1).IntersectsWith(one("zonename").Bounds), "True A True");
+            Expect(s, "renaming clips nothing", Laid(f, f.Size), "");
+            one("zonename").Text = "Edge";
+            key.Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Enter) });
+            Expect(s, "Enter keeps the name", Clipped.Shown(one("zonename")) + " " + rows() + " " + written(), "False B;Edge;C; B;Edge;C;");
+            press.Invoke(one("addzone"), new object[] { EventArgs.Empty });
+            Expect(s, "a new zone goes on top", rows() + " " + list.SelectedIndex, "Zone 4;B;Edge;C; 0");
+            list.SelectedIndex = 2; f.ZoneMenu().Items[1].PerformClick();
+            Expect(s, "a duplicate goes on top", rows() + " " + list.SelectedIndex, "Edge copy;Zone 4;B;Edge;C; 0");
+        }
+        Config alone = new Config(); alone.Profiles.Clear(); Profile q = new Profile(); q.Zones.Add(new Zone()); alone.Profiles.Add(q);
+        using (SettingsForm f = new SettingsForm(alone, ini, null, delegate { })) {
+            string r = ""; foreach (ToolStripItem item in f.ZoneMenu().Items) r += item.Enabled ? "1" : "0";
+            Expect(s, "one zone cannot move", r, "11100");
+        }
+        File.Delete(ini);
     }
     static void CheckTheme(StringBuilder s) {
         using (Panel host = Host(300, 100))
