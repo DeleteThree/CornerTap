@@ -1328,6 +1328,43 @@ class PadView : Control {
     }
 }
 
+// Buttons and tabs: the shared height, and as wide as their text.
+class Push : Button {
+    public override Size GetPreferredSize(Size proposed) { return new Size(base.GetPreferredSize(proposed).Width, Theme.High(this)); }
+}
+class Tab : RadioButton {
+    public override Size GetPreferredSize(Size proposed) { return new Size(base.GetPreferredSize(proposed).Width, Theme.High(this)); }
+}
+// A text or number box sizes itself to the font, so it lies centred and borderless in a bordered panel of the shared height.
+class Frame : Panel {
+    public readonly Control Inner;
+    public Frame(Control inner) {
+        Inner = inner; Name = inner.Name + "frame"; Anchor = inner.Anchor; Dock = inner.Dock; Margin = inner.Margin;
+        TextBox text = inner as TextBox; if (text != null) text.BorderStyle = BorderStyle.None; else ((UpDownBase)inner).BorderStyle = BorderStyle.None;
+        Width = inner.Width + 8; DoubleBuffered = true; ResizeRedraw = true; Cursor = Cursors.IBeam;
+        inner.Dock = DockStyle.None; inner.Anchor = AnchorStyles.Top | AnchorStyles.Left; inner.Margin = Padding.Empty; Controls.Add(inner);
+        EventHandler look = delegate { Invalidate(); };
+        inner.Enter += look; inner.Leave += look; inner.EnabledChanged += look; inner.BackColorChanged += look;
+        inner.SizeChanged += delegate { if (Height != Tall()) Height = Tall(); else Place(); };
+        Height = Tall();
+    }
+    int Tall() { return Math.Max(Theme.High(this), Inner.Height + 4); }
+    void Place() {
+        int pad = Math.Max(2, Theme.High(this) / 7);
+        Inner.SetBounds(pad, (ClientSize.Height - Inner.Height) / 2, ClientSize.Width - 2 * pad, Inner.Height);
+    }
+    protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified) {
+        base.SetBoundsCore(x, y, width, Inner == null ? height : Tall(), specified | BoundsSpecified.Height);
+    }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Height = Tall(); }
+    protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); if (Height != Tall()) Height = Tall(); Place(); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); Inner.Focus(); }
+    protected override void OnPaint(PaintEventArgs e) {
+        using (SolidBrush fill = new SolidBrush(Inner.BackColor)) e.Graphics.FillRectangle(fill, ClientRectangle);
+        using (Pen line = new Pen(Inner.ContainsFocus ? Theme.Accent : Theme.Border)) e.Graphics.DrawRectangle(line, 0, 0, Width - 1, Height - 1);
+    }
+}
+
 class KeyBox : TextBox {
     public string Keys0 = ""; public event EventHandler Captured;
     public KeyBox() { ReadOnly = true; BackColor = Theme.Field; ForeColor = Theme.Text; TextAlign = HorizontalAlignment.Center; Multiline = true; AutoSize = false; }
@@ -1352,13 +1389,15 @@ class KeyBox : TextBox {
 // The steps or the popup choices: a list with Add, Edit, Remove, Up and Down.
 class DeedList {
     public readonly TableLayoutPanel Panel; public readonly ListBox Box = new ListBox(); public readonly List<Deed> Items = new List<Deed>();
-    Button add = new Button(), edit = new Button(), remove = new Button(), up = new Button(), down = new Button();
+    Button add = new Push(), edit = new Push(), remove = new Push(), up = new Push(), down = new Push();
     DeedType type; ToolTip tip; int hovered = -1;
     public DeedList(DeedType t, IEnumerable<Deed> start, ToolTip tips, Action changed) {
         type = t; tip = tips; foreach (Deed d in start) Items.Add(d.Clone());
         string id = t == DeedType.Steps ? "steps" : "popup";
         Panel = SettingsForm.Grid(id + "panel", 100);
         SettingsForm.Wide(Box, id); Box.IntegralHeight = false; Box.HorizontalScrollbar = true; Box.Height = 90;
+        Box.DrawMode = DrawMode.OwnerDrawFixed; Box.DrawItem += DrawRow;
+        EventHandler tall = delegate { Box.ItemHeight = Theme.High(Box); Extent(); }; Box.FontChanged += tall; Box.HandleCreated += tall;
         FlowLayoutPanel buttons = new FlowLayoutPanel(); buttons.Name = id + "buttons"; buttons.WrapContents = false; /* else it is measured as several lines */ buttons.AutoSize = true; buttons.AutoSizeMode = AutoSizeMode.GrowAndShrink; buttons.Margin = Padding.Empty; buttons.Anchor = AnchorStyles.Left;
         buttons.Controls.AddRange(new Control[] { SettingsForm.Btn(add, id + "-add", "Add"), SettingsForm.Btn(edit, id + "-edit", "Edit"), SettingsForm.Btn(remove, id + "-remove", "Remove"), SettingsForm.Btn(up, id + "-up", "Up"), SettingsForm.Btn(down, id + "-down", "Down") });
         SettingsForm.Across(Panel, 0, Box); SettingsForm.Across(Panel, 1, buttons);
@@ -1391,7 +1430,17 @@ class DeedList {
             Deed d = Items[i]; string s = Deed.Cut(d.Label(), 120);
             Box.Items.Add(type == DeedType.Steps ? (i + 1) + ". " + s : d.Name.Length > 0 ? d.Name + " - " + s : s);
         }
-        Box.SelectedIndex = select; Box.EndUpdate(); Enable();
+        Box.SelectedIndex = select; Box.EndUpdate(); Extent(); Enable();
+    }
+    const TextFormatFlags RowText = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+    void Extent() {
+        int w = 0; foreach (object item in Box.Items) w = Math.Max(w, TextRenderer.MeasureText((string)item, Box.Font, Size.Empty, RowText).Width);
+        Box.HorizontalExtent = w;
+    }
+    void DrawRow(object sender, DrawItemEventArgs e) {
+        e.DrawBackground();
+        if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, (string)Box.Items[e.Index], e.Font, new Rectangle(e.Bounds.X, e.Bounds.Y, Math.Max(e.Bounds.Width, Box.HorizontalExtent), e.Bounds.Height), e.ForeColor, RowText);
+        e.DrawFocusRectangle();
     }
     void Enable() {
         int i = Box.SelectedIndex;
@@ -1418,7 +1467,7 @@ class ActionDialog : Form {
     TextBox target = new TextBox(), args = new TextBox(), typed = new TextBox(), name = new TextBox(); CheckBox enter = new CheckBox(); NumericUpDown seconds = new NumericUpDown();
     DeedList steps, choices; Deed[] sides = new Deed[2]; WrapLabel[] shown = new WrapLabel[2]; WrapLabel note, hint; Zone zone; string old, keptName = ""; bool named, busy, ready;
     List<GestureDef> offered; List<DeedType> allowed = new List<DeedType>(); Control[] panels = new Control[TypeNames.Length];
-    Button ok = new Button(); ToolTip tip = new ToolTip();
+    Button ok = new Push(); ToolTip tip = new ToolTip();
     Panel body = new Panel(); TableLayoutPanel middle, bar; // the middle scrolls, the bar stays
     float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it, else it is the dialog's screen's
     Func<string, object> read; WrapLabel why; TableLayoutPanel blockedRow; int step; // step: which way an arrow or the wheel is going
@@ -1494,7 +1543,7 @@ class ActionDialog : Form {
             kind.KeyDown += delegate(object o, KeyEventArgs e) { step = e.KeyCode == Keys.Down || e.KeyCode == Keys.Right ? 1 : e.KeyCode == Keys.Up || e.KeyCode == Keys.Left ? -1 : 0; };
             kind.KeyUp += delegate { step = 0; }; kind.DropDown += delegate { step = 0; };
             kind.MouseWheel += delegate(object o, MouseEventArgs e) { step = e.Delta < 0 ? 1 : -1; };
-            blockedRow = SettingsForm.Grid("blockedrow", 0, 100); Button settings = new Button();
+            blockedRow = SettingsForm.Grid("blockedrow", 0, 100); Button settings = new Push();
             why = SettingsForm.Wrap("blocked", ""); why.Margin = new Padding(3, 0, 3, 3);
             Panel sign = new Panel(); sign.Name = "blockedicon"; sign.Size = new Size(16, 16); sign.Margin = new Padding(3, 0, 0, 3); sign.Paint += delegate(object o, PaintEventArgs e) { SettingsForm.Triangle(e.Graphics, sign.ClientSize); };
             SettingsForm.Btn(settings, "touchpad", "Open touchpad settings"); settings.Click += delegate { SettingsForm.OpenTouchpad(); };
@@ -1503,7 +1552,7 @@ class ActionDialog : Form {
         }
         if (named) {
             TableLayoutPanel row = SettingsForm.Grid("namerow", 0, 100); SettingsForm.Wide(name, "name"); name.Text = d.Name;
-            SettingsForm.Line(row, 0, SettingsForm.Caption("namecaption", "Name in menu"), name);
+            SettingsForm.Line(row, 0, SettingsForm.Caption("namecaption", "Name in menu"), new Frame(name));
             parts.Add(row);
         }
         SettingsForm.Wide(types, "type"); types.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -1516,7 +1565,7 @@ class ActionDialog : Form {
         for (int i = 0; i < parts.Count; i++) SettingsForm.Across(middle, i, parts[i]);
 
         body.Name = "body"; body.Dock = DockStyle.Fill; body.AutoScroll = true; body.Controls.Add(middle);
-        Button no = new Button();
+        Button no = new Push();
         SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Accept(); };
         SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
         ok.Padding = no.Padding = new Padding(22, 4, 22, 4); ok.Tag = "accent";
@@ -1557,7 +1606,7 @@ class ActionDialog : Form {
             for (int i = 0; i < list.Items.Count; i++) if (KeySender.Presets[i, 1] == current) list.SelectedIndex = i;
             list.SelectedIndexChanged += delegate { if (busy || list.SelectedIndex < 0) return; box.Keys0 = KeySender.Presets[list.SelectedIndex, 1]; box.Text = KeySender.Show(box.Keys0); Changed(); };
             box.Captured += delegate { busy = true; list.SelectedIndex = -1; busy = false; Changed(); };
-            Control[] c = { SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut. Alt+N leaves the box."), box, SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
+            Control[] c = { SettingsForm.Wrap("keycaption", "Click the box, then press the key or shortcut. Alt+N leaves the box."), new Frame(box), SettingsForm.Wrap("presetscaption", "Or choose a common action:"), list };
             for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
             return p;
         }
@@ -1565,12 +1614,12 @@ class ActionDialog : Form {
             TableLayoutPanel p = SettingsForm.Grid("openpanel", 100);
             SettingsForm.Wide(target, "target"); SettingsForm.Wide(args, "args"); target.Text = mine ? d.Value : ""; args.Text = mine ? d.Args : "";
             target.TextChanged += delegate { Check(); };
-            Button file = new Button(), folder = new Button();
+            Button file = new Push(), folder = new Push();
             FlowLayoutPanel browse = new FlowLayoutPanel(); browse.Name = "browse"; browse.WrapContents = false; browse.AutoSize = true; browse.AutoSizeMode = AutoSizeMode.GrowAndShrink; browse.Margin = Padding.Empty; browse.Anchor = AnchorStyles.Left;
             browse.Controls.AddRange(new Control[] { SettingsForm.Btn(file, "file", "File..."), SettingsForm.Btn(folder, "folder", "Folder...") });
             file.Click += delegate { using (OpenFileDialog o = new OpenFileDialog()) if (o.ShowDialog(this) == DialogResult.OK) target.Text = o.FileName; };
             folder.Click += delegate { using (FolderBrowserDialog o = new FolderBrowserDialog()) if (o.ShowDialog(this) == DialogResult.OK) target.Text = o.SelectedPath; };
-            Control[] c = { SettingsForm.Wrap("targetcaption", "Program, folder, file or web address:"), target, browse, SettingsForm.Wrap("argscaption", "Program arguments (optional)"), args };
+            Control[] c = { SettingsForm.Wrap("targetcaption", "Program, folder, file or web address:"), new Frame(target), browse, SettingsForm.Wrap("argscaption", "Program arguments (optional)"), new Frame(args) };
             for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
             return p;
         }
@@ -1598,7 +1647,7 @@ class ActionDialog : Form {
             for (int i = 0; i < 2; i++) {
                 int n = i; string word = i == 0 ? "First" : "Then", id = word.ToLowerInvariant();
                 if (mine && i < d.Kids.Count) sides[i] = d.Kids[i];
-                shown[i] = SettingsForm.Wrap(id, ""); Button edit = new Button();
+                shown[i] = SettingsForm.Wrap(id, ""); Button edit = new Push();
                 edit.Click += delegate {
                     using (ActionDialog x = new ActionDialog(sides[n], Place.Choice, "Toggle: " + word, false)) { if (x.ShowDialog(this) != DialogResult.OK) return; sides[n] = x.Result; }
                     Side(n); Changed();
@@ -1620,7 +1669,7 @@ class ActionDialog : Form {
         TableLayoutPanel pause = SettingsForm.Grid("pausepanel", 0, 100);
         seconds.Name = "seconds"; seconds.Anchor = AnchorStyles.Left; seconds.Width = 90; seconds.DecimalPlaces = mine && d.Wait % 10 != 0 ? 3 : 2;
         seconds.Minimum = Deed.MinWait / 1000m; seconds.Maximum = Deed.MaxWait / 1000m; seconds.Increment = 0.1m; seconds.Value = mine ? d.Wait / 1000m : 1;
-        SettingsForm.Line(pause, 0, SettingsForm.Caption("secondscaption", "Seconds"), seconds);
+        SettingsForm.Line(pause, 0, SettingsForm.Caption("secondscaption", "Seconds"), new Frame(seconds));
         return pause;
     }
     void Side(int i) {
@@ -1861,6 +1910,12 @@ static class Conflicts {
 
 // The dark colours. In high contrast each is the system's colour and windows keep their own look.
 static class Theme {
+    static float dpi;
+    // The one control height: 28 at 100%. The font carries the zoom.
+    internal static int High(Control c) {
+        if (dpi == 0) using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX;
+        return (int)Math.Round(28 * (dpi / 96) * (c.Font.SizeInPoints / SettingsForm.UiFont.SizeInPoints));
+    }
     static Color Pick(int rgb, Color system) { return SystemInformation.HighContrast ? system : Color.FromArgb(255, Color.FromArgb(rgb)); }
     public static Color Window { get { return Pick(0x17181A, SystemColors.Window); } }
     public static Color Side { get { return Pick(0x111214, SystemColors.Control); } }
@@ -1890,8 +1945,8 @@ static class Theme {
         else if (root is TextBoxBase || root is UpDownBase || root is ListBox || root is ComboBox) {
             root.BackColor = Field; root.ForeColor = Text;
             TextBox box = root as TextBox; UpDownBase number = root as UpDownBase;
-            if (box != null && !SystemInformation.HighContrast) box.BorderStyle = BorderStyle.FixedSingle;
-            if (number != null) { if (!SystemInformation.HighContrast) number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
+            if (box != null && !(box.Parent is Frame) && !SystemInformation.HighContrast) box.BorderStyle = BorderStyle.FixedSingle;
+            if (number != null) { if (!(number.Parent is Frame) && !SystemInformation.HighContrast) number.BorderStyle = BorderStyle.FixedSingle; return; } // its parts follow it
         }
         foreach (Control c in root.Controls) Apply(c);
     }
@@ -1966,7 +2021,7 @@ class DarkCombo : ComboBox {
         Measure();
     }
     // As tall as its entries. A long list scrolls after 16 of them instead of running down the screen.
-    void Measure() { ItemHeight = Font.Height + 4; DropDownHeight = ItemHeight * Math.Max(1, Math.Min(16, Items.Count)) + 2; }
+    void Measure() { ItemHeight = Math.Max(Font.Height + 2, Theme.High(this) - 6); /* the closed box is this and its edges */ DropDownHeight = ItemHeight * Math.Max(1, Math.Min(16, Items.Count)) + 2; }
     protected override void OnDropDown(EventArgs e) { Measure(); base.OnDropDown(e); }
     // Zero where Windows does not tell.
     internal IntPtr ListHandle {
@@ -2087,7 +2142,7 @@ class MsgBox : Form {
         ResumeLayout(false); Lay();
     }
     void Add(string name, string text, DialogResult result) {
-        Button b = new Button(); b.Name = name; b.Text = text; b.DialogResult = result; row.Add(b); bar.Controls.Add(b);
+        Button b = new Push(); b.Name = name; b.Text = text; b.DialogResult = result; row.Add(b); bar.Controls.Add(b);
     }
     bool Seen { get { return over != null && over.Visible && over.WindowState != FormWindowState.Minimized; } }
     Rectangle Area { get { return !Room.IsEmpty ? Room : (Seen ? Screen.FromControl(over) : Screen.FromPoint(Cursor.Position)).WorkingArea; } }
@@ -2095,7 +2150,7 @@ class MsgBox : Form {
     Size Measured(int width) { return say.GetPreferredSize(new Size(width, 0)); }
     void Lay() {
         Rectangle area = Area; Size frame = SizeFromClientSize(Size.Empty);
-        int pad = Px(16), gap = Px(8), bw = Px(88), bh = Math.Max(Px(28), Font.Height + Px(10)), barH = bh + 2 * Px(12);
+        int pad = Px(16), gap = Px(8), bw = Px(88), bh = Theme.High(this), barH = bh + 2 * Px(12);
         foreach (Button b in row) bw = Math.Max(bw, TextRenderer.MeasureText(b.Text, Font).Width + Px(24));
         int most = area.Width - frame.Width - 2 * pad, buttonsW = row.Count * bw + (row.Count - 1) * gap;
         int wide = Math.Min(most, Math.Max(Math.Max(Measured(Math.Min(most, Px(420))).Width, buttonsW), Px(260) - 2 * pad));
@@ -2138,7 +2193,7 @@ class AppPicker : Form {
     readonly SortedDictionary<string, Row> known = new SortedDictionary<string, Row>(StringComparer.OrdinalIgnoreCase);
     readonly List<string> chosen = new List<string>(); readonly string had, first; // the saved text, and its names as a list
     readonly Label knowncap, selectedcap; readonly TextBox filter = new TextBox(); readonly ListBox left = new ListBox(), right = new ListBox();
-    readonly Button add = new Button(), remove = new Button(), browse = new Button(), ok = new Button(), cancel = new Button();
+    readonly Button add = new Push(), remove = new Push(), browse = new Push(), ok = new Push(), cancel = new Push();
     float k = 1;
 
     public AppPicker(string apps, IEnumerable<KeyValuePair<string, string>> running, Config cfg) {
@@ -2161,7 +2216,7 @@ class AppPicker : Form {
         add.Name = "add"; add.Text = ">"; add.AccessibleName = "Add"; remove.Name = "remove"; remove.Text = "<"; remove.AccessibleName = "Remove";
         browse.Name = "browse"; browse.Text = "Browse..."; ok.Name = "ok"; ok.Text = "OK"; ok.Tag = "accent"; ok.DialogResult = DialogResult.OK;
         cancel.Name = "cancel"; cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel; AcceptButton = ok; CancelButton = cancel;
-        Controls.AddRange(new Control[] { knowncap, filter, left, add, remove, selectedcap, right, browse, ok, cancel });
+        Controls.AddRange(new Control[] { knowncap, new Frame(filter), left, add, remove, selectedcap, right, browse, ok, cancel });
         filter.HandleCreated += delegate { SendMessage(filter.Handle, 0x1501, (IntPtr)1, "Filter"); }; // the hint in the empty box
         filter.TextChanged += delegate { Fill(); };
         add.Click += delegate { Add(); }; left.DoubleClick += delegate { Add(); };
@@ -2240,13 +2295,13 @@ class AppPicker : Form {
     }
     int Px(int v) { return (int)Math.Round(v * k); }
     void Lay() {
-        int pad = Px(12), gap = Px(8), wide = Px(270), mid = Px(40), bw = Px(88), bh = Math.Max(Px(28), Font.Height + Px(10)), cap = Font.Height + Px(4);
+        int pad = Px(12), gap = Px(8), wide = Px(270), mid = Px(40), bw = Px(88), bh = Theme.High(this), cap = Font.Height + Px(4);
         foreach (Button b in new Button[] { browse, ok, cancel }) bw = Math.Max(bw, TextRenderer.MeasureText(b.Text, Font).Width + Px(24));
         int top = pad + cap, x = pad + wide + gap + mid + gap;
         knowncap.SetBounds(pad, pad, wide, cap); selectedcap.SetBounds(x, pad, wide, cap);
-        filter.SetBounds(pad, top, wide, filter.PreferredHeight);
-        left.ItemHeight = right.ItemHeight = Font.Height + Px(4);
-        int under = top + filter.Height + gap, bottom = under + Px(260);
+        filter.Parent.SetBounds(pad, top, wide, Theme.High(this));
+        left.ItemHeight = right.ItemHeight = Theme.High(this);
+        int under = top + filter.Parent.Height + gap, bottom = under + Px(260);
         left.SetBounds(pad, under, wide, bottom - under); right.SetBounds(x, top, wide, bottom - top);
         add.SetBounds(pad + wide + gap, (under + bottom - gap) / 2 - bh, mid, bh); remove.SetBounds(add.Left, add.Bottom + gap, mid, bh);
         ClientSize = new Size(x + wide + pad, bottom + pad + bh + pad);
@@ -2353,7 +2408,11 @@ static class Clipped {
     // "needs WxH, has WxH" when the text does not fit, else null.
     static string Cut(Control c) {
         Label l = c as Label; ButtonBase b = c as ButtonBase; ComboBox list = c as ComboBox; TextBox box = c as TextBox;
-        SideList side = c as SideList;
+        SideList side = c as SideList; Frame frame = c as Frame;
+        if (frame != null) { // the box lies within the border
+            Rectangle inner = frame.Inner.Bounds;
+            return inner.X < 1 || inner.Y < 1 || inner.Right > frame.Width - 1 || inner.Bottom > frame.Height - 1 ? "needs the box at " + inner + " inside " + frame.Size : null;
+        }
         if (side != null) { // drawn by hand: a row holds one line; names end in dots, with a tooltip
             for (int i = 0; i < side.Items.Count; i++) {
                 Rectangle row = side.GetItemRectangle(i);
@@ -2502,7 +2561,7 @@ class GestureRow : Panel {
     public string State; // what the row was last drawn for; null: draw it again
     public string Reason; // why a set gesture is warned about, else null
     public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
-    public DarkCombo Choice = new DarkCombo(); public Button Edit = new Button(); public Color Ink;
+    public DarkCombo Choice = new DarkCombo(); public Button Edit = new Push(); public Color Ink;
     public int MarkRoom = 40, EditRoom = 50; // the first and last column
     int Arrange(int width, bool place) {
         int rest = Math.Max(0, width - MarkRoom - EditRoom), named = rest * 45 / 100, inner = Math.Max(1, named - Title.Margin.Horizontal);
@@ -2546,8 +2605,8 @@ class SettingsForm : Form {
     internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(); SideList zones = new SideList(); TextBox pname = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button();
-    Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
+    Button padd = new Push(), pick = new Push(), pdup = new Push(), pdel = new Push(), add = new Push(), addfirst = new Push(), zmenu = new Push(), save = new Push(), close = new Push();
+    Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Push(); bool ready; // ready: scaled to this screen
     // The gesture rows. placed: the zone they show. A page for each number of fingers, with two columns: taps, then swipes and edges.
     Dictionary<string, GestureRow> gestures = new Dictionary<string, GestureRow>(); Stack[] pages = new Stack[4], columns = new Stack[8]; WrapLabel reported, fingernote;
     RadioButton[] tabs = new RadioButton[4]; TableLayoutPanel tabstrip; int tab = 1; Zone placed; Bitmap warnmark; // tab: the open one, kept until the window closes
@@ -2557,7 +2616,7 @@ class SettingsForm : Form {
     TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
-    Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Button(); LinkLabel tunelink = new LinkLabel();
+    Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Push(); LinkLabel tunelink = new LinkLabel();
     string sideTip = "", fullWarning = "";
     const string DefaultWhy = "Default applies everywhere";
     NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
@@ -2629,13 +2688,13 @@ class SettingsForm : Form {
             boxes[1, f - 1] = Number("roll" + f, 10, 200, 5, r.Roll, delegate(float v) { r.Roll = (int)Math.Round(v); });
             boxes[2, f - 1] = Number("spacing" + f, 0, 40, 1, r.Spacing * 100, delegate(float v) { r.Spacing = v / 100f; });
         }
-        for (int row = 0; row < 4; row++) for (int f = 0; f < 4; f++) if (boxes[row, f] != null) limits.Controls.Add(boxes[row, f], f + 1, row + 1);
+        for (int row = 0; row < 4; row++) for (int f = 0; f < 4; f++) if (boxes[row, f] != null) limits.Controls.Add(new Frame(boxes[row, f]), f + 1, row + 1);
         int at = 0; Across(page, at++, limits);
         Across(page, at++, Wrap("taphelp", "Tap max: a touch that lasts longer than this is not a tap."));
         Across(page, at++, Wrap("rollhelp", "Roll min: the least time from the first finger landing to the last, for a tap from one side to the other."));
         Across(page, at++, Wrap("spacinghelp", "Spacing min: the smallest sideways gap between neighbouring fingers, as a share of the pad's width."));
         Across(page, at++, Wrap("swipehelp", "Swipe distance: how far the fingers must move for a swipe, as a share of the pad's width."));
-        Button reset = Btn(new Button(), "resetlimits", "Reset limits"), openlog = Btn(new Button(), "openlog", "Open log");
+        Button reset = Btn(new Push(), "resetlimits", "Reset limits"), openlog = Btn(new Push(), "openlog", "Open log");
         reset.Margin = new Padding(3, 8, 3, 8); reset.Click += delegate { ResetLimits(); };
         Across(page, at++, reset);
         last = Wrap("last", "Last touch: none yet"); Across(page, at++, last);
@@ -2644,7 +2703,7 @@ class SettingsForm : Form {
         logon.CheckedChanged += delegate { if (loading) return; cfg.Log = logon.Checked; Dirty(); };
         NumericUpDown days = Number("logdays", 1, 90, 1, cfg.LogDays, delegate(float v) { cfg.LogDays = (int)Math.Round(v); });
         openlog.Margin = new Padding(12, 3, 3, 3); openlog.Click += delegate { if (openLog != null) openLog(); };
-        Line(logrow, 0, logon, days, Caption("dayscaption", "days"), openlog);
+        Line(logrow, 0, logon, new Frame(days), Caption("dayscaption", "days"), openlog);
         Across(page, at++, logrow);
         tuning.Controls.Add(page);
     }
@@ -2688,9 +2747,9 @@ class SettingsForm : Form {
         TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
         Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "Selected Applications" }); mode.Width = 180; mode.Anchor = AnchorStyles.Left;
         Wide(apps, "apps"); apps.UseMnemonic = false; apps.AutoSize = false; apps.AutoEllipsis = true; apps.Tag = "ellipsis"; apps.Height = 22; apps.TextAlign = ContentAlignment.MiddleLeft; // changed only by Choose
-        Line(second, 0, Caption("namecaption", "Name"), pname, Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Choose..."));
+        Line(second, 0, Caption("namecaption", "Name"), new Frame(pname), Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Choose..."));
         TableLayoutPanel third = Grid("titlerow", 0, 100, 0, 0); Wide(title, "title");
-        Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title, Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
+        Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), new Frame(title), Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
         Across(settings, 0, second); Across(settings, 1, third);
         foreach (TableLayoutPanel line in new TableLayoutPanel[] { second, third }) {
             TableLayoutPanel box = line; // a greyed control gets no mouse: its row says why
@@ -2707,9 +2766,9 @@ class SettingsForm : Form {
         // The zones beside it, the top layer first.
         zones.Name = "zonelist"; zones.AccessibleName = "Zones"; zones.Dock = DockStyle.Fill; zones.BorderStyle = BorderStyle.None; zones.IntegralHeight = false;
         zones.DrawMode = DrawMode.OwnerDrawVariable; zones.Margin = new Padding(0, 0, 0, 4);
-        zones.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Font.Height + 10); };
+        zones.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Theme.High(zones)); };
         zones.DrawItem += DrawZone;
-        name.Name = "zonename"; name.AccessibleName = "Zone name"; name.Visible = false; zones.Controls.Add(name);
+        name.Name = "zonename"; name.AccessibleName = "Zone name"; zones.Controls.Add(new Frame(name)); name.Parent.Visible = false;
         zoneside = Filled("zoneside", 2, 0, 100); zoneside.Dock = DockStyle.None;
         TableLayoutPanel zonebuttons = Grid("zonebuttons", 0, 0); zonebuttons.Anchor = AnchorStyles.Left;
         add.Margin = new Padding(0, 0, 3, 0); zmenu.Margin = Padding.Empty; Line(zonebuttons, 0, add, zmenu);
@@ -2748,7 +2807,7 @@ class SettingsForm : Form {
         sidebar = Filled("sidebar", 7, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
         profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
-        profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Font.Height + 10); };
+        profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Theme.High(profs)); };
         profs.DrawItem += DrawSide; profs.Moved = MoveProfile; profs.Menu = delegate(Point at) { ProfileMenu().Show(profs, at); };
         ordernote = Wrap("ordernote", ""); ordernote.Margin = new Padding(3, 0, 3, 6);
         profmenu.Items.Add("Move up", null, delegate { MoveProfile(pi, pi - 1); });
@@ -3007,7 +3066,7 @@ class SettingsForm : Form {
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
         FillSide(); bool free = on && !p.IsDefault; // Default can only be copied
-        pdup.Enabled = add.Enabled = on; mode.Enabled = title.Enabled = pname.Enabled = pdel.Enabled = free; apps.Enabled = pick.Enabled = free && p.InApps;
+        pdup.Enabled = add.Enabled = on; mode.Enabled = title.Enabled = pname.Enabled = pdel.Enabled = free; title.Parent.Enabled = pname.Parent.Enabled = free; /* so that the row hears the mouse over a greyed box */ apps.Enabled = pick.Enabled = free && p.InApps;
         pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; ShowApps(p.Apps); title.Text = p.Title;
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
     }
@@ -3058,19 +3117,19 @@ class SettingsForm : Form {
     internal void RenameZone() {
         if (renaming || view.Sel < 0) return;
         renaming = true; oldName = Cur.Name; dirtyBefore = dirty; zones.SelectedIndex = view.Sel; // brought into view
-        PlaceName(); name.Visible = true; name.Focus(); name.SelectAll();
+        PlaceName(); name.Parent.Visible = true; name.Focus(); name.SelectAll();
     }
     void PlaceName() {
         if (!renaming) return;
         Rectangle r = zones.GetItemRectangle(view.Sel);
-        name.SetBounds(r.X, r.Y + Math.Max(0, (r.Height - name.Height) / 2), r.Width, name.Height);
+        name.Parent.SetBounds(r.X, r.Y + Math.Max(0, (r.Height - name.Parent.Height) / 2), r.Width, name.Parent.Height);
     }
     void EndRename(bool restore) {
         if (!renaming) return;
         renaming = false;
         // The box writes the old name back, which is not a change.
         if (restore && name.Text != oldName) { name.Text = oldName; dirty = dirtyBefore; save.Enabled = dirty; }
-        name.Visible = false;
+        name.Parent.Visible = false;
     }
     // The gesture rows. Every valid gesture has one, made once, on the tab of its number of fingers.
     static readonly DeedType[] Kinds = { DeedType.Key, DeedType.Text, DeedType.Open, DeedType.Steps, DeedType.Toggle, DeedType.Popup };
@@ -3083,7 +3142,7 @@ class SettingsForm : Form {
     void MakeRows() {
         tabstrip = Grid("tabs", 0, 0, 0, 0, 100);
         for (int i = 0; i < 4; i++) {
-            int n = i + 1; RadioButton t = tabs[i] = new RadioButton(); t.Name = "fingers" + n; t.Text = FingerTab(n); t.Appearance = Appearance.Button;
+            int n = i + 1; RadioButton t = tabs[i] = new Tab(); t.Name = "fingers" + n; t.Text = FingerTab(n); t.Appearance = Appearance.Button;
             t.AutoSize = true; t.Anchor = AnchorStyles.Left; t.Margin = new Padding(3, 0, 0, 3); t.Padding = new Padding(6, 1, 6, 1);
             t.TextAlign = ContentAlignment.MiddleCenter; t.TextImageRelation = TextImageRelation.ImageBeforeText; t.Checked = n == tab;
             t.CheckedChanged += delegate {
@@ -4663,7 +4722,7 @@ class App : Form {
                     using (Form host = Unshown(f)) {
                         f.Room = room; f.Zoom(t / dpi);
                         string on = (small ? " on a small screen, " : ", ") + sets[i] + " at " + (int)(t * 100) + "%";
-                        Expect(s, "long message is laid out" + on, string.Join("; ", Clipped.Find(f).ToArray()), "");
+                        Expect(s, "long message is laid out" + on, Uneven(f) + string.Join("; ", Clipped.Find(f).ToArray()), "");
                         Expect(s, "long message stays on screen" + on, f.Width <= room.Width && f.Height <= room.Height ? "yes" : f.Size.ToString(), "yes");
                         Expect(s, "only too tall a message scrolls" + on, ((ScrollableControl)f.Controls.Find("body", true)[0]).AutoScroll.ToString(), small.ToString());
                     }
@@ -4911,10 +4970,10 @@ class App : Form {
             Expect(s, "the first zone shows the rows", Clipped.Shown(one("gesturearea")) + " " + Clipped.Shown(one("pad")) + " " + Clipped.Shown(one("empty")) + " " + Clipped.Shown(one("zonelist").Parent), "True True False True");
 
             f.RenameZone();
-            Expect(s, "Rename shows the name box in the list", Clipped.Shown(one("zonename")) + " " + (one("zonename").Parent == one("zonelist")) + " " + one("zonename").Text, "True True Zone 1");
+            Expect(s, "Rename shows the name box in the list", Clipped.Shown(one("zonename").Parent)+ " " + (one("zonename").Parent.Parent == one("zonelist")) + " " + one("zonename").Text, "True True Zone 1");
             one("zonename").Text = "Corner";
             typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Escape) });
-            Expect(s, "Esc restores the name", Clipped.Shown(one("zonename")) + " " + ((ListBox)one("zonelist")).Text, "False Zone 1");
+            Expect(s, "Esc restores the name", Clipped.Shown(one("zonename").Parent)+ " " + ((ListBox)one("zonelist")).Text, "False Zone 1");
 
             Func<bool> changed = delegate { return one("save").Enabled; };
             f.RenameZone(); one("zonename").Text = "Other";
@@ -4969,11 +5028,11 @@ class App : Form {
             pad.Press(Keys.PageDown);
             Expect(s, "the pad picks the list's row", list.SelectedIndex + " " + f.Selected.Name, "1 A");
             key.Invoke(list, new object[] { new KeyEventArgs(Keys.F2) });
-            Expect(s, "F2 renames over the row", Clipped.Shown(one("zonename")) + " " + one("zonename").Text + " " + list.GetItemRectangle(1).IntersectsWith(one("zonename").Bounds), "True A True");
+            Expect(s, "F2 renames over the row", Clipped.Shown(one("zonename").Parent)+ " " + one("zonename").Text + " " + list.GetItemRectangle(1).IntersectsWith(one("zonename").Parent.Bounds), "True A True");
             Expect(s, "renaming clips nothing", Laid(f, f.Size), "");
             one("zonename").Text = "Edge";
             key.Invoke(one("zonename"), new object[] { new KeyEventArgs(Keys.Enter) });
-            Expect(s, "Enter keeps the name", Clipped.Shown(one("zonename")) + " " + rows() + " " + written(), "False B;Edge;C; B;Edge;C;");
+            Expect(s, "Enter keeps the name", Clipped.Shown(one("zonename").Parent)+ " " + rows() + " " + written(), "False B;Edge;C; B;Edge;C;");
             press.Invoke(one("addzone"), new object[] { EventArgs.Empty });
             Expect(s, "a new zone goes on top", rows() + " " + list.SelectedIndex, "Zone 4;B;Edge;C; 0");
             list.SelectedIndex = 2; f.ZoneMenu().Items[1].PerformClick();
@@ -5208,7 +5267,7 @@ class App : Form {
         host.Controls.Add(f); return host;
     }
     static void Resized(Form f, Size size) { f.Size = size; f.PerformLayout(); }
-    static string Laid(Form f, Size want) { return (f.Size == want ? "" : "size is " + f.Size + "; ") + string.Join("; ", Clipped.Find(f).ToArray()); }
+    static string Laid(Form f, Size want) { return (f.Size == want ? "" : "size is " + f.Size + "; ") + Uneven(f) + string.Join("; ", Clipped.Find(f).ToArray()); }
     static bool InWindow(Form f, string name) {
         Control c = f.Controls.Find(name, true)[0]; Rectangle r = c.Bounds;
         for (Control p = c.Parent; p != f; p = p.Parent) r.Offset(p.Location);
@@ -5226,6 +5285,27 @@ class App : Form {
         return r;
     }
     // Both windows with crowded settings, at each size and at 100%, 125% and 150%.
+    // What does not have the shared height: buttons, drop-downs, tabs, list rows, and boxes outside a frame or framed wrongly.
+    static string Uneven(Control root) {
+        string r = "";
+        foreach (Control c in root.Controls) {
+            if (!Clipped.Shown(c)) continue;
+            Frame frame = c as Frame; ListBox list = c as ListBox; RadioButton tab = c as RadioButton; TextBox box = c as TextBox;
+            int high = Theme.High(c), want = frame != null ? Math.Max(high, frame.Inner.Height + 4) : high;
+            if ((frame != null || c is Button || c is ComboBox || (tab != null && tab.Appearance == Appearance.Button)) && c.Height != want) r += c.Name + " is " + c.Height + " high, not " + want + "; ";
+            if (!(root is Frame) && (c is UpDownBase || (box != null && (!box.Multiline || box is KeyBox)))) r += c.Name + " has no frame; ";
+            if (list != null) for (int i = 0; i < list.Items.Count; i++) if (list.GetItemRectangle(i).Height != high) { r += c.Name + " row is " + list.GetItemRectangle(i).Height + " high, not " + high + "; "; break; }
+            if (!(c is UpDownBase || c is ComboBox)) r += Uneven(c);
+        }
+        return r;
+    }
+    // The boxes among these names that the Tab key comes to, in its order.
+    static string TabReaches(Control root, params string[] names) {
+        string r = "";
+        for (Control c = root.GetNextControl(null, true); c != null; c = root.GetNextControl(c, true))
+            if (c.TabStop && Array.IndexOf(names, c.Name) >= 0) r += c.Name + " ";
+        return r;
+    }
     static void CheckWindows(StringBuilder s) {
         float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
         Config c = Crowded(); Zone z = c.Profiles[0].Zones[0]; int contacts = Pad.MaxContacts; Pad.MaxContacts = 3; // for the finger note
@@ -5420,14 +5500,16 @@ class App : Form {
             Func<int, Point> middle = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Y + b.Height / 2); };
             Func<int, Point> low = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Bottom - 2); };
             Func<string> menu = delegate { string r = ""; foreach (ToolStripItem item in f.ProfileMenu().Items) r += item.Enabled ? "1" : "0"; return r; };
+            Expect(s, "Tab reaches the framed boxes", TabReaches(f, "profilename", "title"), "profilename title ");
             Expect(s, "profile settings show without a click", Clipped.Shown(panel) + " " + f.Controls.Find("profilesettingsbutton", true).Length, "True 0");
             Control active = f.Controls.Find("active", true)[0], chosen = f.Controls.Find("apps", true)[0], choose = f.Controls.Find("pickapp", true)[0], words = f.Controls.Find("title", true)[0], copy = f.Controls.Find("copyprofile", true)[0];
             Func<string> usable = delegate { string r = ""; foreach (Control x in new Control[] { name, active, chosen, choose, words, copy, del }) r += x.Enabled ? "1" : "0"; return r; };
             Func<Control, string> why = delegate(Control x) {
-                IntPtr row = x.Parent.Handle; // the row finds it by its window, made under the row's as when shown
-                typeof(Control).GetMethod(x.IsHandleCreated ? "RecreateHandle" : "CreateHandle", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, Type.EmptyTypes, null).Invoke(x, null);
-                typeof(Control).GetMethod("OnMouseMove", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(x.Parent, new object[] { new MouseEventArgs(MouseButtons.None, 0, x.Left + x.Width / 2, x.Top + x.Height / 2, 0) });
-                return f.tip.GetToolTip(x.Parent);
+                Control at = x.Parent is Frame ? x.Parent : x; // a greyed box leaves the mouse to the row, as its frame is greyed too
+                IntPtr row = at.Parent.Handle; // the row finds it by its window, made under the row's as when shown
+                typeof(Control).GetMethod(at.IsHandleCreated ? "RecreateHandle" : "CreateHandle", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, Type.EmptyTypes, null).Invoke(at, null);
+                typeof(Control).GetMethod("OnMouseMove", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(at.Parent, new object[] { new MouseEventArgs(MouseButtons.None, 0, at.Left + at.Width / 2, at.Top + at.Height / 2, 0) });
+                return f.tip.GetToolTip(at.Parent);
             };
             Expect(s, "selected applications enable everything", usable() + " " + chosen.Text + " " + f.tip.GetToolTip(chosen), "1111111 notepad notepad");
             ((ComboBox)active).SelectedIndex = 0;
