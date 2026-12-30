@@ -10,7 +10,8 @@ A gesture that Windows also uses must be obviously in conflict. Windows wins. Th
 
 ## Design
 - **New rule:** `TapsEnabled` on ("Tap with a single finger to single-click") covers `1-tap` and `1-double`. Not `1-hold`.
-- **Existing rules** stay. The `PanEnabled` two-finger swipe note stays a note; it locks nothing.
+- **Existing rules** stay.
+- **Scrolling:** `PanEnabled` on ("Drag two fingers to scroll") covers every two-finger swipe, diagonals included. The row shows "Scroll". No Override. Two-finger taps, roll taps and hold are not covered. The old "may still scroll" note is gone.
 - **Unknown Windows value:** not locked, as today.
 - **Locked row:** name, picture and drop-down greyed. Drop-down disabled. No Edit button. A saved action is still shown, grey, and is kept in the ini.
 - **Label:** "Set by Windows" (replaces "Used by Windows" everywhere). It is a link that opens `ms-settings:devices-touchpad`. An edge warning is still shown with it.

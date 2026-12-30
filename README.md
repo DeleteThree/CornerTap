@@ -160,8 +160,7 @@ Settings saved by an earlier version are converted so that the same profiles kee
 
 ## Known limits
 
-- **Gestures Windows uses:** they are locked while the Windows setting is on. That covers one-finger taps (**Tap with a single finger to single-click**), two-finger taps (**Tap with two fingers to right-click**), roll taps (**Pinch to zoom**) and three- and four-finger gestures (set them to "Nothing" in Windows). See **Set by Windows**. The action editor greys the same gestures. CornerTap changes no Windows settings.
-- **Two-finger swipes:** these may also scroll the page in some apps.
+- **Gestures Windows uses:** they are locked while the Windows setting is on. That covers one-finger taps (**Tap with a single finger to single-click**), two-finger taps (**Tap with two fingers to right-click**), two-finger swipes (**Drag two fingers to scroll**), roll taps (**Pinch to zoom**) and three- and four-finger gestures (set them to "Nothing" in Windows). See **Set by Windows**. The action editor greys the same gestures. CornerTap changes no Windows settings.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
 - **Clicks near a double tap:** where both a tap and a double tap are set, a press within the **Tap max** time of touching is blocked, like any click in a tap zone, so it cannot drag. Rest a little longer before pressing. Where only a double tap is set, a click made during a touch or while a tap waits is held for a moment and delivered afterwards. Press-and-drag still works: the press goes through once the finger moves or stays down. Ctrl or Shift clicks may lose the modifier.

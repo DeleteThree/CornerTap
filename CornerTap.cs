@@ -1783,8 +1783,8 @@ class ActionDialog : Form {
 // Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
 static class Conflicts {
     class Rule {
-        public int Fingers; public bool Swipe, Warn; public string Value, Also, Setting; // Fingers 0: roll taps with any count
-        public Rule(int fingers, bool swipe, string value, string setting) { Fingers = fingers; Swipe = swipe; Value = value; Setting = setting; Warn = setting != null; }
+        public int Fingers; public bool Swipe; public string Value, Also, Setting; // Fingers 0: roll taps with any count
+        public Rule(int fingers, bool swipe, string value, string setting) { Fingers = fingers; Swipe = swipe; Value = value; Setting = setting; }
     }
     static readonly Rule[] Rules = {
         new Rule(1, false, "TapsEnabled", "Tap with a single finger to single-click"),
@@ -1794,10 +1794,9 @@ static class Conflicts {
         new Rule(4, false, "FourFingerTapEnabled", "Four-finger gestures: Taps"),
         new Rule(4, true, "FourFingerSlideEnabled", "Four-finger gestures: Swipes"),
         new Rule(0, false, "ZoomEnabled", "Pinch to zoom"),
-        new Rule(2, true, "PanEnabled", null) // only a note: scrolling should stay on
+        new Rule(2, true, "PanEnabled", "Drag two fingers to scroll")
     };
     public const string Unknown = "Can't tell if Windows also uses this. Check its touchpad settings.";
-    public const string Scroll = "Two-finger swipes may still scroll in some apps.";
 
     public static object Read(string name) {
         try {
@@ -1829,13 +1828,13 @@ static class Conflicts {
     // The Windows settings that have to be off before this gesture can be chosen, or null.
     public static string Blocker(string id, Func<string, object> read) {
         List<string> r = new List<string>();
-        foreach (Rule rule in Rules) if (rule.Warn && Covers(rule, id) && On(rule, read) == true) r.Add(rule.Setting);
+        foreach (Rule rule in Rules) if (Covers(rule, id) && On(rule, read) == true) r.Add(rule.Setting);
         return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
     }
     // What to do in Windows about a blocked gesture, worded as the banner does.
     public static string Fix(string id, Func<string, object> read) {
         List<string> r = new List<string>();
-        foreach (Rule rule in Rules) if (rule.Warn && Covers(rule, id) && On(rule, read) == true)
+        foreach (Rule rule in Rules) if (Covers(rule, id) && On(rule, read) == true)
             r.Add(rule.Fingers == 3 || rule.Fingers == 4 ? "set " + (rule.Fingers == 3 ? "three" : "four") + "-finger " + (rule.Swipe ? "swipes" : "taps") + " to \"Nothing\"" : "turn off \"" + rule.Setting + "\"");
         return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
     }
@@ -1850,10 +1849,10 @@ static class Conflicts {
     // What Windows does with a gesture it has taken, or null when it has not.
     public static string Does(string id, Func<string, object> read) {
         foreach (Rule rule in Rules) {
-            if (!rule.Warn || !Covers(rule, id) || On(rule, read) != true) continue;
+            if (!Covers(rule, id) || On(rule, read) != true) continue;
             if (rule.Fingers == 0) return "Pinch to zoom";
             if (rule.Fingers == 1) return GestureDef.KindOf(id) == GKind.Double ? "Double-click" : "Left-click";
-            if (rule.Fingers == 2) return "Right-click";
+            if (rule.Fingers == 2) return rule.Swipe ? "Scroll" : "Right-click";
             object set = read(rule.Value); int v = set is int ? (int)set : 0;
             if (!rule.Swipe) return v >= 1 && v <= TapDoes.Length ? TapDoes[v - 1] : Custom;
             if (v < 1 || v > SwipeDoes.Length) return Custom; // 65535: chosen for each direction
@@ -1864,7 +1863,7 @@ static class Conflicts {
         }
         return null;
     }
-    // The zones and gestures that clash with a one- or two-finger tap or pinch to zoom.
+    // The zones and gestures that clash with a one- or two-finger setting or pinch to zoom.
     class Clash {
         public List<string> Gestures = new List<string>(), Where = new List<string>(); public int More;
         public void Add(string id, string place) {
@@ -1879,11 +1878,11 @@ static class Conflicts {
     static string Kinds(bool taps, bool swipes) { return taps && swipes ? "taps and swipes" : taps ? "taps" : swipes ? "swipes" : ""; }
     static string Short(string s, bool full) { s = SettingsForm.Nm(s); return !full && s.Length > 20 ? s.Substring(0, 18) + "..." : s; }
 
-    // Empty text means there is nothing to say. warn is false when there is at most the mild note.
+    // Empty text means there is nothing to say, and then warn is false.
     public static string Evaluate(Config c, Func<string, object> read, out bool warn) { return Evaluate(c, read, false, out warn); }
     // full keeps the profile and zone names whole.
     public static string Evaluate(Config c, Func<string, object> read, bool full, out bool warn) {
-        bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false, note = false; int more = 0;
+        bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false; int more = 0;
         List<string> where = new List<string>(); Clash[] off = new Clash[Rules.Length], both = new Clash[Rules.Length]; // both: overridden
         foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
             bool clash = false; string place = Short(p.Name, full) + " > " + Short(z.Name, full);
@@ -1893,8 +1892,7 @@ static class Conflicts {
                 if (used.Count == 0) continue;
                 bool? on = On(r, read);
                 bool own = r.Fingers == 3 || r.Fingers == 4; // these are set to "Nothing", and warn when unreadable
-                if (!r.Warn) { if (on != false) note = true; }
-                else if (own && on == null) unknown = true;
+                if (own && on == null) unknown = true;
                 else if (on != true) continue;
                 else if (own) {
                     clash = true;
@@ -1927,7 +1925,6 @@ static class Conflicts {
             clashes = true;
         }
         if (unknown) lines.Add(Unknown);
-        if (note) lines.Add(Scroll);
         warn = clashes || unknown;
         return string.Join("\n", lines.ToArray());
     }
@@ -3089,7 +3086,7 @@ class SettingsForm : Form {
         HashSet<string> taken = Conflicts.Taken(Read); cfg.Locked = taken.Contains; // for the live line
         bool amber; string text = Conflicts.Evaluate(cfg, Read, out amber), full = Conflicts.Evaluate(cfg, Read, true, out amber);
         string first = text.Split('\n')[0]; // one line here; Details and the tooltip have the rest
-        warning.Text = text.Length == 0 || first == Conflicts.Unknown || first == Conflicts.Scroll ? first
+        warning.Text = text.Length == 0 || first == Conflicts.Unknown ? first
             : first.StartsWith("Turned off") ? "Windows has turned off some of your gestures." : "Windows also uses some of your gestures.";
         banner.Visible = text.Length > 0; fullWarning = full;
         tip.SetToolTip(warning, full);
@@ -3191,7 +3188,7 @@ class SettingsForm : Form {
             };
             tabstrip.Controls.Add(t, i, 0);
         }
-        reported = Wrap("fingersreported", ""); fingernote = Wrap("help", "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.");
+        reported = Wrap("fingersreported", ""); fingernote = Wrap("help", "Two fingers: a tap replaces right-click in the zone.");
         foreach (WrapLabel note in new WrapLabel[] { reported, fingernote }) { note.AutoSize = false; note.Margin = new Padding(3, 0, 3, 4); list.Controls.Add(note); }
         for (int i = 0; i < 4; i++) {
             pages[i] = new Stack("page" + (i + 1)); pages[i].Across = true; pages[i].TabIndex = i + 2; list.Controls.Add(pages[i]);
@@ -4571,10 +4568,10 @@ class App : Form {
     static void CheckConflicts(StringBuilder s) {
         string tap = "warning: Turned off, because Windows uses three-finger taps. / In: P > Z1 / To use them here, set three-finger taps to \"Nothing\" in Windows.";
         string swipe = "warning: Turned off, because Windows uses three-finger swipes. / In: P > Z1 / To use them here, set three-finger swipes to \"Nothing\" in Windows. This affects all directions.";
-        string unknown = "warning: " + Conflicts.Unknown, scroll = "note: " + Conflicts.Scroll;
+        string unknown = "warning: " + Conflicts.Unknown, scroll = "warning: Turned off here: two-finger swipe left in: P > Z1. To use them, turn off \"Drag two fingers to scroll\" in Windows.";
         object[] values = { 0, -1, 4, null };
         string[] ids = { "3-tap", "3-left", "2-left" };
-        string[][] want = { new string[] { "nothing", tap, tap, unknown }, new string[] { "nothing", swipe, swipe, unknown }, new string[] { "nothing", scroll, scroll, scroll } };
+        string[][] want = { new string[] { "nothing", tap, tap, unknown }, new string[] { "nothing", swipe, swipe, unknown }, new string[] { "nothing", scroll, scroll, "nothing" } };
         for (int i = 0; i < 3; i++) for (int v = 0; v < 4; v++) {
             string what = "conflict " + ids[i] + " value " + (values[v] ?? "missing");
             Expect(s, what, Banner(Acting(ids[i]), values[v]), want[i][v]);
@@ -4628,7 +4625,8 @@ class App : Form {
         Expect(s, "three-finger swipes grey", Greyed(Only("ThreeFingerSlideEnabled")), "3-left 3-right 3-up 3-down 3-upleft 3-upright 3-downleft 3-downright");
         Expect(s, "four-finger swipes grey", Greyed(Only("FourFingerSlideEnabled")), "4-left 4-right 4-up 4-down 4-upleft 4-upright 4-downleft 4-downright");
         Expect(s, "pinch greys roll taps", Greyed(Only("ZoomEnabled")), "2-rollright 2-rollleft 3-rollright 3-rollleft 4-rollright 4-rollleft");
-        Expect(s, "scrolling greys nothing", Greyed(Only("PanEnabled")), "");
+        Expect(s, "scrolling greys the two-finger swipes", Greyed(Only("PanEnabled")), "2-left 2-right 2-up 2-down 2-upleft 2-upright 2-downleft 2-downright");
+        Expect(s, "what scrolling does, how to stop it, and no override", Conflicts.Does("2-upleft", Only("PanEnabled")) + "|" + Conflicts.Fix("2-left", Only("PanEnabled")) + "|" + Conflicts.Overridable("2-left"), "Scroll|turn off \"Drag two fingers to scroll\"|False");
         Expect(s, "missing or unreadable greys nothing", Greyed(delegate(string n) { return null; }) + Greyed(delegate(string n) { return "1"; }), "");
         Func<string, object> both = Only("TwoFingerTapEnabled", "TapsEnabled", "ZoomEnabled");
         Expect(s, "every blocking setting is named", Conflicts.Blocker("2-rollright", both), "Tap with two fingers to right-click and Pinch to zoom");
@@ -4682,6 +4680,11 @@ class App : Form {
         Config w = new Config(); Profile wp = new Profile(); wp.Zones.Add(swipes); w.Profiles.Add(wp);
         bool free = w.HasSwipe(3, .5f, .5f, any); w.Locked = Conflicts.Taken(Only("ThreeFingerSlideEnabled")).Contains;
         Expect(s, "a locked swipe does not hold the pointer", free + " " + w.HasSwipe(3, .5f, .5f, any), "True False");
+
+        swipes.Act.Clear(); swipes.Act["2-left"] = Deed.Key("x"); w.Locked = Conflicts.Taken(Only("PanEnabled")).Contains;
+        string kept = Path.GetTempFileName(); Deed saved; w.Save(kept);
+        Expect(s, "scrolling locks a swipe and saving keeps its action", w.HasSwipe(2, .5f, .5f, any) + " " + (w.Find("2-left", .5f, .5f, any) != null) + " " + (Config.Load(kept).Profiles[0].Zones[0].Act.TryGetValue("2-left", out saved) ? saved.Value : "lost"), "False False x");
+        File.Delete(kept);
 
         z.Override.Add("1-tap");
         Expect(s, "an overridden gesture is warned about as a clash", Banner(c, 1).Contains("It clashes with one-finger tap in: P > Z1") + " " + Banner(c, 1).Contains("Turned off here: one-finger double tap"), "True True");
@@ -4865,6 +4868,10 @@ class App : Form {
             f.Read = Only(); f.Warn();
             Expect(s, "the tab's warning goes with the row's", (two.Image == null) + " " + f.tip.GetToolTip(two).Length, "True 0");
             Expect(s, "a row is usable again once Windows lets go", free.Enabled + " " + free.SelectedItem + " " + Clipped.Shown(get("windows-3-tap")) + " " + f.tip.GetToolTip(free).Length, "True Nothing False 0");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            ((RadioButton)get("fingers2")).Checked = true; f.Read = Only("PanEnabled"); f.Warn();
+            Expect(s, "a swipe Windows scrolls with", box(get, "2-left").Enabled + " " + get("windowsdoes-2-left").Text + " " + Clipped.Shown(get("windowsdoes-2-left")) + " " + Clipped.Shown(get("action-2-left")) + " " + Clipped.Shown(get("windows-2-left")) + " " + Clipped.Shown(get("override-2-left")) + " " + box(get, "2-tap").Enabled, "False Scroll True False True False True");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             f.Read = Only("TapsEnabled"); f.Warn();
