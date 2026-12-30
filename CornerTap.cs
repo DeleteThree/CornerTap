@@ -2405,7 +2405,7 @@ class SettingsForm : Form {
     internal Func<string, object> Read = Conflicts.Read;
     internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
     // The gesture rows. placed: the zone they are arranged for. The columns: taps, swipes, then the same two under More gestures.
@@ -2413,11 +2413,12 @@ class SettingsForm : Form {
     RadioButton[] switches = new RadioButton[4]; Zone placed; bool moreOpen; int moreFingers = 1; string arranged;
     internal Zone Selected { get { return placed; } } // for --check
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
-    TableLayoutPanel main, first, zonebar, empty, gesturearea; Label emptytext; bool renaming; string oldName; bool dirtyBefore;
+    TableLayoutPanel main, zonebar, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore;
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
-    Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Label heading; Button toggle = new Button(), details = new Button(); LinkLabel tunelink = new LinkLabel();
-    string sideTip = "", fullWarning = ""; bool settingsOpen;
+    Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Button(); LinkLabel tunelink = new LinkLabel();
+    string sideTip = "", fullWarning = "";
+    const string DefaultWhy = "Default applies everywhere";
     NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
     MethodInvoker take; // brings in what is typed in the number boxes
     internal ToolTip tip = new ToolTip();
@@ -2539,21 +2540,22 @@ class SettingsForm : Form {
         Text = "CornerTap settings"; ClientSize = new Size(1184, 761); FormBorderStyle = FormBorderStyle.Sizable; StartPosition = FormStartPosition.CenterScreen;
 
         content.Name = "content"; content.Dock = DockStyle.Fill; content.AutoScroll = true; // only ever downwards
-        main = Filled("main", 7, 6, 100); main.Padding = new Padding(10, 8, 10, 4);
+        main = Filled("main", 6, 5, 100); main.Padding = new Padding(10, 8, 10, 4);
 
-        first = Grid("profilerow", 100, 0); heading = Wrap("profiletitle", "");
-        Line(first, 0, heading, Btn(toggle, "profilesettingsbutton", "Profile settings \u25be"));
-        settings = Grid("profilesettings", 100); settings.Padding = new Padding(4); settings.Margin = new Padding(0, 4, 0, 0); settings.Visible = false;
+        // The chosen profile's settings, always in view.
+        settings = Grid("profilesettings", 100); settings.Padding = new Padding(4);
         TableLayoutPanel second = Grid("appsrow", 0, 45, 0, 0, 55, 0);
-        Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "In these apps" }); mode.Width = 150; mode.Anchor = AnchorStyles.Left; Wide(apps, "apps");
-        Line(second, 0, Caption("namecaption", "Name"), pname, Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Pick an app"));
-        TableLayoutPanel third = Grid("titlerow", 0, 100); Wide(title, "title");
-        Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title);
-        TableLayoutPanel fourth = Grid("profilebuttons", 0, 0); fourth.Anchor = AnchorStyles.Left;
-        Line(fourth, 0, Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
-        Across(settings, 0, second); Across(settings, 1, third); Across(settings, 2, fourth);
-        Across(settings, 3, Wrap("help", "If more than one profile fits a window, the most specific one is used first. Gestures it doesn't define fall back to the others.\n" +
-            "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps."));
+        Wide(pname, "profilename"); mode.Name = "active"; mode.DropDownStyle = ComboBoxStyle.DropDownList; mode.Items.AddRange(new object[] { "Everywhere", "Selected Applications" }); mode.Width = 180; mode.Anchor = AnchorStyles.Left;
+        Wide(apps, "apps"); apps.UseMnemonic = false; apps.AutoSize = false; apps.AutoEllipsis = true; apps.Tag = "ellipsis"; apps.Height = 22; apps.TextAlign = ContentAlignment.MiddleLeft; // changed only by Choose
+        Line(second, 0, Caption("namecaption", "Name"), pname, Caption("activecaption", "Active"), mode, apps, Btn(pick, "pickapp", "Choose..."));
+        TableLayoutPanel third = Grid("titlerow", 0, 100, 0, 0); Wide(title, "title");
+        Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title, Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
+        Across(settings, 0, second); Across(settings, 1, third);
+        Across(settings, 2, Wrap("help", "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps."));
+        foreach (TableLayoutPanel line in new TableLayoutPanel[] { second, third }) {
+            TableLayoutPanel box = line; // a greyed control gets no mouse: its row says why
+            box.MouseMove += delegate(object s, MouseEventArgs e) { Greyed(box, e.Location); };
+        }
 
         // The picture, with a message in its place while there is nothing to show.
         host.Name = "padhost"; host.Dock = DockStyle.Fill; host.Margin = new Padding(0, 4, 0, 2); view.Name = "pad"; view.Pads = pads; view.Tip = tip;
@@ -2586,9 +2588,9 @@ class SettingsForm : Form {
         details.Click += delegate { Msg.Show(this, fullWarning, "CornerTap", MessageBoxButtons.OK); };
         open.Click += delegate { OpenTouchpad(); };
 
-        Across(main, 0, first); Across(main, 1, settings); Across(main, 2, banner); Across(main, 3, host); Across(main, 4, live); Across(main, 5, zonebar); Across(main, 6, gesturearea);
-        main.RowStyles[3] = new RowStyle(SizeType.Absolute, PadLeast);
-        foreach (Control part in new Control[] { first, settings, banner, live, zonebar }) part.SizeChanged += delegate { MinContent(); };
+        Across(main, 0, settings); Across(main, 1, banner); Across(main, 2, host); Across(main, 3, live); Across(main, 4, zonebar); Across(main, 5, gesturearea);
+        main.RowStyles[2] = new RowStyle(SizeType.Absolute, PadLeast);
+        foreach (Control part in new Control[] { settings, banner, live, zonebar }) part.SizeChanged += delegate { MinContent(); };
         main.Layout += delegate { FitPad(); }; // before the rows are placed
         content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
@@ -2630,13 +2632,11 @@ class SettingsForm : Form {
         profs.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) Page(false); };
         profs.MouseMove += delegate(object s, MouseEventArgs e) { SideTip(profs.IndexFromPoint(e.Location)); };
         tunelink.LinkClicked += delegate { Page(true); };
-        toggle.Click += delegate { Settings(!settingsOpen); };
-        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Insert(0, p); Show(0); Page(false); Settings(true); Dirty(); };
+        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Insert(0, p); Show(0); Page(false); Dirty(); };
         pdup.Click += delegate { CopyProfile(); };
         pdel.Click += delegate { DeleteProfile(); };
-        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; heading.Text = Nm(Pr.Name); FillSide(); Dirty(); };
+        pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; FillSide(); Dirty(); };
         mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; FillSide(); Dirty(); };
-        apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; FillSide(); Dirty(); };
         title.TextChanged += delegate { if (loading) return; Pr.Title = title.Text; FillSide(); Dirty(); };
         pick.Click += delegate { PickApp(); };
 
@@ -2705,13 +2705,13 @@ class SettingsForm : Form {
     static int Tall(Control c) { return c.Height + c.Margin.Vertical; }
     // The height of everything but the picture and the rows.
     int Around() {
-        return main.Padding.Vertical + host.Margin.Vertical + Tall(first) + (settingsOpen ? Tall(settings) : 0) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live) + Tall(zonebar);
+        return main.Padding.Vertical + host.Margin.Vertical + Tall(settings) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live) + Tall(zonebar);
     }
     // The picture is as high as its shape and the rows allow, but not under its least height.
     void FitPad() {
         int h = Math.Min(main.ClientSize.Height - Around() - (int)(RowsLeast * k), Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal) * 328 / 560));
         float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
-        if (main.RowStyles[3].Height != high) main.RowStyles[3].Height = high;
+        if (main.RowStyles[2].Height != high) main.RowStyles[2].Height = high;
     }
     // The pad keeps its shape, in the middle.
     void PlacePad() {
@@ -2739,11 +2739,13 @@ class SettingsForm : Form {
     }
     // The second page takes the place of the profile's; Save and Close stay.
     internal void Page(bool tuning) { content.Visible = !tuning; this.tuning.Visible = tuning; }
-    // Opens or closes the profile's settings above the picture.
-    internal void Settings(bool open) {
-        settingsOpen = open && pi >= 0; settings.Visible = settingsOpen;
-        toggle.Text = settingsOpen ? "Profile settings \u25b4" : "Profile settings \u25be"; MinContent();
+    // Says why the control under the pointer is greyed, when it is because this is Default.
+    void Greyed(Control box, Point at) {
+        Control c = box.GetChildAtPoint(at);
+        string text = c != null && !c.Enabled && pi >= 0 && Pr.IsDefault ? DefaultWhy : "";
+        if (tip.GetToolTip(box) != text) tip.SetToolTip(box, text);
     }
+    void ShowApps(string text) { apps.Text = text; tip.SetToolTip(apps, text); }
     static string Under(Profile p) {
         string t = Profile.Blank(p.Title) ? "" : p.Title.Trim(' ', ';');
         if (!p.InApps) return t.Length == 0 ? "Everywhere" : "Title: " + t;
@@ -2843,9 +2845,9 @@ class SettingsForm : Form {
     void Dirty() { dirty = true; save.Enabled = true; view.Describe(); view.Invalidate(); Warn(); }
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
-        FillSide(); heading.Text = on ? Nm(p.Name) : "No profile"; if (!on) Settings(false);
-        toggle.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = add.Enabled = on; pname.Enabled = pdel.Enabled = on && !p.IsDefault; apps.Enabled = pick.Enabled = on && p.InApps;
-        pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; apps.Text = p.Apps; title.Text = p.Title;
+        FillSide(); bool free = on && !p.IsDefault; // Default can only be copied
+        pdup.Enabled = add.Enabled = on; mode.Enabled = title.Enabled = pname.Enabled = pdel.Enabled = free; apps.Enabled = pick.Enabled = free && p.InApps;
+        pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; ShowApps(p.Apps); title.Text = p.Title;
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
     }
     void Fill(int i) {
@@ -3085,17 +3087,18 @@ class SettingsForm : Form {
         foreach (KeyValuePair<string, string> a in running) {
             string app = a.Key, t = a.Value.Length > 50 ? a.Value.Substring(0, 50) + "..." : a.Value; if (app == "CornerTap") continue;
             m.Items.Add((app + "  (" + t + ")").Replace("&", "&&"), null, delegate {
-                string old = apps.Text.Trim(' ', ';'); apps.Text = old.Length == 0 ? app : old + "; " + app;
+                string old = Pr.Apps.Trim(' ', ';'); Pr.Apps = old.Length == 0 ? app : old + "; " + app; ShowApps(Pr.Apps);
                 if (pname.Text == Fresh) pname.Text = char.ToUpperInvariant(app[0]) + app.Substring(1);
+                FillSide(); Dirty();
             });
         }
         Theme.Menu(m); m.Show(pick, new Point(0, pick.Height));
     }
     static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
-    // Brings up the settings of the first profile that still lacks its app.
+    // Brings up the first profile that still lacks its app, ready to choose one.
     internal Profile NeedsApp() {
         foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
-            Show(cfg.Profiles.IndexOf(p)); Page(false); Settings(true); return p;
+            Show(cfg.Profiles.IndexOf(p)); Page(false); ActiveControl = pick; return p;
         }
         return null;
     }
@@ -4939,18 +4942,18 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
-                // The two pages, then More gestures open, without and with the profile's settings, then those alone. A form never shown
-                // keeps the room of a part hidden again, so the settings are opened once and left open.
-                string[] views = { " profile page", " tuning page", " more gestures", " more gestures and profile settings", " profile settings" };
+                // The two pages, then More gestures open and closed again.
+                string[] views = { " profile page", " tuning page", " more gestures", " more gestures closed" };
                 for (int view = 0; view < views.Length; view++) {
-                    bool second = view == 1; f.Settings(view >= 3); f.Page(!second); f.Page(second);
-                    if (view == 2 || view == 4) typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
+                    bool second = view == 1; f.Page(!second); f.Page(second);
+                    if (view == 2 || view == 3) typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
                     string on = views[view] + at;
-                    Expect(s, "More open or closed" + on, Clipped.Shown(f.Controls.Find("more", true)[0]).ToString(), (view == 2 || view == 3).ToString());
+                    Expect(s, "More open or closed" + on, Clipped.Shown(f.Controls.Find("more", true)[0]).ToString(), (view == 2).ToString());
                     foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
                         Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
                         Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
                         if (second) continue;
+                        if (size != scaled(800, 600)) Expect(s, "profile settings in the window " + size.Width + "x" + size.Height + on, InWindow(f, "pickapp") + " " + InWindow(f, "deleteprofile"), "True True");
                         Control left = f.Controls.Find("column0", true)[0], right = f.Controls.Find("column1", true)[0];
                         Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
                     }
@@ -4964,7 +4967,7 @@ class App : Form {
                         Expect(s, "no sideways scrolling in " + panel + " at 1366" + at, ((ScrollableControl)f.Controls.Find(panel, true)[0]).AutoScrollMinSize.Width <= 1366 - 26 ? "yes" : "no", "yes");
                     Expect(s, "the limits table fits 1366" + at, f.Controls.Find("limits", true)[0].GetPreferredSize(Size.Empty).Width <= 1366 - 26 ? "yes" : "no", "yes");
                 }
-                f.Settings(false); f.Page(false);
+                f.Page(false);
                 Resized(f, new Size(2000, 1200)); f.Fit(new Size(800, 600));
                 Expect(s, "a smaller screen shrinks the window" + at, f.MinimumSize + " " + f.Size, new Size(800, 600) + " " + new Size(800, 600));
                 f.Fit(new Size(4000, 3000));
@@ -4997,21 +5000,18 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
-                for (int open = 0; open < 2; open++) { // then with the profile's settings too
-                    f.Settings(open == 1);
-                    for (int n = 1; n <= 4; n++) {
-                        ((RadioButton)f.Controls.Find("morefingers" + n, true)[0]).Checked = true;
-                        string on = " in More, " + n + " fingers" + (open == 1 ? ", profile settings" : "") + at;
-                        foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
-                            Resized(f, size);
-                            Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
-                            Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
-                            Control left = f.Controls.Find("column2", true)[0], right = f.Controls.Find("column3", true)[0];
-                            int a = 0, b = 0; foreach (Control r in left.Controls) if (Clipped.Shown(r)) a++; foreach (Control r in right.Controls) if (Clipped.Shown(r)) b++;
-                            // one finger has no taps left over: the common ones are all of them
-                            Expect(s, "rows " + size.Width + "x" + size.Height + on, (a > 0) + " " + (b > 0), (n > 1) + " True");
-                            Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
-                        }
+                for (int n = 1; n <= 4; n++) {
+                    ((RadioButton)f.Controls.Find("morefingers" + n, true)[0]).Checked = true;
+                    string on = " in More, " + n + " fingers" + at;
+                    foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                        Resized(f, size);
+                        Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
+                        Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
+                        Control left = f.Controls.Find("column2", true)[0], right = f.Controls.Find("column3", true)[0];
+                        int a = 0, b = 0; foreach (Control r in left.Controls) if (Clipped.Shown(r)) a++; foreach (Control r in right.Controls) if (Clipped.Shown(r)) b++;
+                        // one finger has no taps left over: the common ones are all of them
+                        Expect(s, "rows " + size.Width + "x" + size.Height + on, (a > 0) + " " + (b > 0), (n > 1) + " True");
+                        Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
                     }
                 }
             }
@@ -5066,6 +5066,25 @@ class App : Form {
             Func<int, Point> middle = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Y + b.Height / 2); };
             Func<int, Point> low = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Bottom - 2); };
             Func<string> menu = delegate { string r = ""; foreach (ToolStripItem item in f.ProfileMenu().Items) r += item.Enabled ? "1" : "0"; return r; };
+            Expect(s, "profile settings show without a click", Clipped.Shown(panel) + " " + f.Controls.Find("profilesettingsbutton", true).Length, "True 0");
+            Control active = f.Controls.Find("active", true)[0], chosen = f.Controls.Find("apps", true)[0], choose = f.Controls.Find("pickapp", true)[0], words = f.Controls.Find("title", true)[0], copy = f.Controls.Find("copyprofile", true)[0];
+            Func<string> usable = delegate { string r = ""; foreach (Control x in new Control[] { name, active, chosen, choose, words, copy, del }) r += x.Enabled ? "1" : "0"; return r; };
+            Func<Control, string> why = delegate(Control x) {
+                IntPtr row = x.Parent.Handle; // the row finds it by its window, made under the row's as when shown
+                typeof(Control).GetMethod(x.IsHandleCreated ? "RecreateHandle" : "CreateHandle", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, Type.EmptyTypes, null).Invoke(x, null);
+                typeof(Control).GetMethod("OnMouseMove", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(x.Parent, new object[] { new MouseEventArgs(MouseButtons.None, 0, x.Left + x.Width / 2, x.Top + x.Height / 2, 0) });
+                return f.tip.GetToolTip(x.Parent);
+            };
+            Expect(s, "selected applications enable everything", usable() + " " + chosen.Text + " " + f.tip.GetToolTip(chosen), "1111111 notepad notepad");
+            ((ComboBox)active).SelectedIndex = 0;
+            Expect(s, "Everywhere greys the apps and Choose", usable() + " " + chosen.Text + "/" + why(choose), "1100111 notepad/");
+            ((ComboBox)active).SelectedIndex = 1; f.Save();
+            Expect(s, "the apps survive Everywhere and back", usable() + " " + chosen.Text + " " + saved.Profiles[0].Apps, "1111111 notepad notepad");
+            list.SelectedIndex = 1;
+            Expect(s, "Default greys all but Duplicate", usable(), "0000010");
+            foreach (Control x in new Control[] { name, active, chosen, choose, words, del }) Expect(s, "Default's reason on " + x.Name, why(x), "Default applies everywhere");
+            Expect(s, "no reason on Duplicate", why(copy), "");
+            list.SelectedIndex = 0;
             Expect(s, "one flat list in file order", rows(), "A,Default,B,C");
             Expect(s, "the list is captioned", f.Controls.Find("ordercaption", true)[0].Text, "Top one wins");
             Expect(s, "the note counts what is below Default", Clipped.Shown(note) + " " + note.Text, "True Default is above 2 profiles. Its gestures win over theirs in the same spot.");
@@ -5101,11 +5120,10 @@ class App : Form {
             Expect(s, "a new profile goes on top", rows() + " " + list.SelectedIndex, "New profile,B,B copy,A,Default,C 0");
             press.Invoke(del, new object[] { EventArgs.Empty });
             Expect(s, "Delete removes it", rows(), "B,B copy,A,Default,C");
-            f.Settings(false);
-            Expect(s, "profile settings can be closed", Clipped.Shown(panel).ToString(), "False");
-            list.SelectedIndex = 2; f.Controls.Find("apps", true)[0].Text = ""; list.SelectedIndex = 0; f.Page(true);
+            press.Invoke(f.Controls.Find("newprofile", true)[0], new object[] { EventArgs.Empty });
+            list.SelectedIndex = 3; f.Page(true);
             Profile lacks = f.NeedsApp();
-            Expect(s, "a missing app opens its settings", (lacks == null ? "none" : lacks.Name) + " " + name.Text + " " + Clipped.Shown(panel) + " " + Clipped.Shown(f.Controls.Find("content", true)[0]), "A A True True");
+            Expect(s, "a missing app selects its profile and Choose", (lacks == null ? "none" : lacks.Name) + " " + list.SelectedIndex + " " + name.Text + " " + (f.ActiveControl == null ? "none" : f.ActiveControl.Name) + " " + Clipped.Shown(f.Controls.Find("content", true)[0]), "New profile 0 New profile pickapp True");
         }
         Config alone = new Config(); alone.Profiles.Clear(); Profile only = new Profile(); only.Name = "Default"; only.IsDefault = true; alone.Profiles.Add(only);
         using (SettingsForm f = new SettingsForm(alone, ini, null, delegate { })) {
