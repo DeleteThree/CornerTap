@@ -2495,11 +2495,12 @@ class Stack : Panel {
 }
 
 // One gesture's line in the settings window: diagram, name, drop-down and Edit, and under them why it is restricted.
-// Made once, then moved between the columns.
+// Made once, and stays in its column.
 class GestureRow : Panel {
     public string Id;
     public LinkLabel Link = new LinkLabel(), Over = new LinkLabel(); // on a line under the row when Windows has the gesture
     public string State; // what the row was last drawn for; null: draw it again
+    public string Reason; // why a set gesture is warned about, else null
     public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
     public DarkCombo Choice = new DarkCombo(); public Button Edit = new Button(); public Color Ink;
     public int MarkRoom = 40, EditRoom = 50; // the first and last column
@@ -2545,11 +2546,11 @@ class SettingsForm : Form {
     internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
     ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(); SideList zones = new SideList(); TextBox pname = new TextBox(), title = new TextBox(), name = new TextBox();
-    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
+    Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
-    // The gesture rows. placed: the zone they are arranged for. The columns: taps, swipes, then the same two under More gestures.
-    Dictionary<string, GestureRow> gestures = new Dictionary<string, GestureRow>(); Stack[] columns = new Stack[4]; Stack more = new Stack("more"), common, extra; Label reported;
-    RadioButton[] switches = new RadioButton[4]; Zone placed; bool moreOpen; int moreFingers = 1; string arranged;
+    // The gesture rows. placed: the zone they show. A page for each number of fingers, with two columns: taps, then swipes and edges.
+    Dictionary<string, GestureRow> gestures = new Dictionary<string, GestureRow>(); Stack[] pages = new Stack[4], columns = new Stack[8]; WrapLabel reported, fingernote;
+    RadioButton[] tabs = new RadioButton[4]; TableLayoutPanel tabstrip; int tab = 1; Zone placed; Bitmap warnmark; // tab: the open one, kept until the window closes
     internal Zone Selected { get { return placed; } } // for --check
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
@@ -2691,7 +2692,6 @@ class SettingsForm : Form {
         TableLayoutPanel third = Grid("titlerow", 0, 100, 0, 0); Wide(title, "title");
         Line(third, 0, Caption("titlecaption", "Only when the window title contains (optional)"), title, Btn(pdup, "copyprofile", "Duplicate"), Btn(pdel, "deleteprofile", "Delete profile"));
         Across(settings, 0, second); Across(settings, 1, third);
-        Across(settings, 2, Wrap("help", "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps."));
         foreach (TableLayoutPanel line in new TableLayoutPanel[] { second, third }) {
             TableLayoutPanel box = line; // a greyed control gets no mouse: its row says why
             box.MouseMove += delegate(object s, MouseEventArgs e) { Greyed(box, e.Location); };
@@ -2718,13 +2718,13 @@ class SettingsForm : Form {
         host.SizeChanged += delegate { PlacePad(); };
         live = Wrap("live", ""); live.AutoSize = false;
 
-        gesturearea = Filled("gesturearea", 2, 1, 100);
+        gesturearea = Filled("gesturearea", 3, 2, 100);
         Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
         rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
         list.Dock = DockStyle.Top; rows.Controls.Add(list);
         MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
         Picker = delegate(AppPicker d) { return d.ShowDialog(this); };
-        Across(gesturearea, 1, rows);
+        Across(gesturearea, 1, tabstrip); Across(gesturearea, 2, rows); tabstrip.TabIndex = 1; rows.TabIndex = 2;
 
         banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
         icon.Name = "warnicon"; icon.Size = new Size(16, 16); icon.Anchor = AnchorStyles.Left; icon.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, icon.ClientSize); };
@@ -2787,7 +2787,6 @@ class SettingsForm : Form {
         pick.Click += delegate { PickApp(); };
 
         view.Picked += delegate { Fill(view.Sel); }; view.Edited += delegate { Dirty(); };
-        moregestures.Click += delegate { moreOpen = !moreOpen; Repick(); MoreShown(); };
         zones.SelectedIndexChanged += delegate { if (!loading && zones.SelectedIndex >= 0) Fill(zones.SelectedIndex); };
         zones.Clicked = delegate(int row) { if (row == view.Sel) Fill(row); }; // the same zone picked again
         zones.Moved = MoveZone; zones.Menu = delegate(Point at) { ZoneMenu().Show(zones, at); };
@@ -2823,6 +2822,7 @@ class SettingsForm : Form {
         // Followed as it changes: a window closed while minimized still comes back maximized if it was.
         Resize += delegate { if (ready && WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized; };
         FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); zonemenu.Dispose(); profmenu.Dispose(); };
+        Disposed += delegate { if (warnmark != null) warnmark.Dispose(); };
         save.Enabled = false; Listen(); ResumeLayout(false); PerformLayout();
 
         // Sizes from here on are in real pixels.
@@ -2840,8 +2840,8 @@ class SettingsForm : Form {
     // Under 720 wide right of the sidebar, before scaling, the gesture columns go one under the other.
     void Columns() {
         bool side = content.Width >= (int)(720 * k);
-        if (side == common.Across) return;
-        Lay(false); common.Across = extra.Across = side; Lay(true);
+        if (side == pages[0].Across) return;
+        Lay(false); foreach (Stack page in pages) page.Across = side; Lay(true);
     }
     Size Scaled(int w, int h) { return new Size((int)(w * k), (int)(h * k)); }
     internal static Size Within(Size s, Size most) { return new Size(Math.Min(s.Width, most.Width), Math.Min(s.Height, most.Height)); }
@@ -2877,14 +2877,14 @@ class SettingsForm : Form {
     // Below this height the content scrolls. Never sideways.
     void MinContent() { content.AutoScrollMinSize = new Size(0, Around() + (int)((PadLeast + RowsLeast) * k)); FitPad(); }
     void Colour() {
-        Theme.Apply(this); Theme.DarkTitle(this);
+        Theme.Apply(this); Theme.DarkTitle(this); TabColours();
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
         foreach (Control c in new Control[] { content, tuning, rows, profs, zones }) Theme.DarkScroll(c);
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
         base.OnSystemColorsChanged(e); if (sidebar == null) return;
-        Colour(); foreach (GestureRow r in gestures.Values) r.State = null; Sync(); Invalidate(true);
+        Colour(); WarnMark(); foreach (GestureRow r in gestures.Values) r.State = null; Sync(); Invalidate(true);
     }
     internal static void Triangle(Graphics g, Size s) {
         float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -3072,42 +3072,42 @@ class SettingsForm : Form {
         if (restore && name.Text != oldName) { name.Text = oldName; dirty = dirtyBefore; save.Enabled = dirty; }
         name.Visible = false;
     }
-    // The gesture rows. Every valid gesture has one, made once. The common ones, and those the zone already uses, are on show; the rest are under More gestures.
-    static readonly string[] CommonTaps = { "1-tap", "1-double", "1-hold", "2-tap", "3-tap", "4-tap" };
-    static readonly string[] CommonSwipes = { "1-left", "1-right", "1-up", "1-down", "1-edgeleft", "1-edgeright", "1-edgetop", "1-edgebottom" };
+    // The gesture rows. Every valid gesture has one, made once, on the tab of its number of fingers.
     static readonly DeedType[] Kinds = { DeedType.Key, DeedType.Text, DeedType.Open, DeedType.Steps, DeedType.Toggle, DeedType.Popup };
     static readonly string[] KindNames = { "Key or shortcut...", "Type text...", "Open...", "Steps...", "Toggle...", "Popup..." };
     static readonly string[] HoldNames = { "Hold left button", "Hold right button", "Hold middle button" };
     static readonly string[] HoldValues = { "left", "right", "middle" };
     // Taps go in the first column; swipes and edges in the second.
     internal static int Column(string id) { return GestureDef.KindOf(id) <= GKind.Roll ? 0 : 1; }
-    // Where each gesture's row goes for this zone: taps, swipes and edges, More gestures.
-    internal static List<string>[] Places(Zone z) {
-        List<string>[] p = { new List<string>(CommonTaps), new List<string>(CommonSwipes), new List<string>() };
-        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) {
-            string id = f + "-" + g.Name;
-            if (!GestureDef.Fits(g.Kind, f) || p[0].Contains(id) || p[1].Contains(id)) continue;
-            p[z != null && z.Act.ContainsKey(id) ? Column(id) : 2].Add(id);
-        }
-        return p;
-    }
+    // A tab for each number of fingers, and on it all of that number's gestures: taps, then swipes and edges. No row ever moves.
     void MakeRows() {
-        common = new Stack("gesturecolumns"); extra = new Stack("morecolumns"); common.Across = extra.Across = true;
-        for (int i = 0; i < 4; i++) { columns[i] = new Stack("column" + i); columns[i].TabIndex = i % 2; (i < 2 ? common : extra).Controls.Add(columns[i]); }
-        more.Visible = false;
-        TableLayoutPanel head = Grid("morehead", 0, 0, 0, 0, 100);
+        tabstrip = Grid("tabs", 0, 0, 0, 0, 100);
         for (int i = 0; i < 4; i++) {
-            int n = i + 1; RadioButton r = switches[i] = new RadioButton(); r.Name = "morefingers" + n; r.Text = n == 1 ? "1 finger" : n + " fingers"; r.AutoSize = true; r.Anchor = AnchorStyles.Left; r.Checked = n == moreFingers;
-            r.CheckedChanged += delegate { if (r.Checked && moreFingers != n) { moreFingers = n; Repick(); MoreShown(); } };
-            head.Controls.Add(r, i, 0);
+            int n = i + 1; RadioButton t = tabs[i] = new RadioButton(); t.Name = "fingers" + n; t.Text = FingerTab(n); t.Appearance = Appearance.Button;
+            t.AutoSize = true; t.Anchor = AnchorStyles.Left; t.Margin = new Padding(3, 0, 0, 3); t.Padding = new Padding(6, 1, 6, 1);
+            t.TextAlign = ContentAlignment.MiddleCenter; t.TextImageRelation = TextImageRelation.ImageBeforeText; t.Checked = n == tab;
+            t.CheckedChanged += delegate {
+                TabColours();
+                if (!t.Checked || tab == n) return;
+                tab = n; view.Gesture = null; rows.AutoScrollPosition = Point.Empty; ShowTab();
+            };
+            tabstrip.Controls.Add(t, i, 0);
         }
-        reported = Wrap("fingersreported", ""); reported.AutoSize = false;
-        more.Controls.Add(head); more.Controls.Add(reported); more.Controls.Add(extra);
-        Btn(moregestures, "moregestures", "More gestures \u25be");
-        list.Controls.Add(common); list.Controls.Add(moregestures); list.Controls.Add(more);
-        common.TabIndex = 0; moregestures.TabIndex = 1; more.TabIndex = 2;
-        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, f)) MakeRow(f + "-" + g.Name);
-        Arrange(null);
+        reported = Wrap("fingersreported", ""); fingernote = Wrap("help", "Two fingers: a tap replaces right-click in the zone. A swipe may still scroll the page in some apps.");
+        foreach (WrapLabel note in new WrapLabel[] { reported, fingernote }) { note.AutoSize = false; note.Margin = new Padding(3, 0, 3, 4); list.Controls.Add(note); }
+        for (int i = 0; i < 4; i++) {
+            pages[i] = new Stack("page" + (i + 1)); pages[i].Across = true; pages[i].TabIndex = i + 2; list.Controls.Add(pages[i]);
+            for (int side = 0; side < 2; side++) {
+                Stack col = columns[i * 2 + side] = new Stack("column" + (i + 1) + "-" + side); col.TabIndex = side; pages[i].Controls.Add(col);
+                col.Controls.Add(Caption("column-title" + (i + 1) + "-" + side, side == 0 ? "Taps" : "Swipes and edges"));
+            }
+        }
+        for (int f = 1; f <= 4; f++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, f)) {
+            string id = f + "-" + g.Name; MakeRow(id);
+            Stack to = columns[(f - 1) * 2 + Column(id)]; gestures[id].TabIndex = to.Controls.Count; to.Controls.Add(gestures[id]);
+        }
+        for (int i = 0; i < 4; i++) pages[i].Visible = i == tab - 1;
+        Notes();
     }
     void MakeRow(string id) {
         GestureRow r = new GestureRow(); r.Id = id; gestures[id] = r;
@@ -3142,7 +3142,7 @@ class SettingsForm : Form {
     }
     // Sizes that the form's own scaling does not give.
     void SizeRows() {
-        Lay(false);
+        Lay(false); WarnMark();
         foreach (GestureRow r in gestures.Values) {
             r.Mark.Size = new Size((int)(34 * k), (int)(24 * k)); r.Mark.Margin = new Padding(0, 0, (int)(6 * k), 0);
             r.Warn.Size = new Size((int)(16 * k), (int)(16 * k));
@@ -3154,34 +3154,34 @@ class SettingsForm : Form {
     // Holds the rows' layout back while much changes, then lays them out once, from the inside out.
     void Lay(bool on) {
         List<Control> all = new List<Control>(); foreach (GestureRow r in gestures.Values) all.Add(r);
-        all.AddRange(columns); all.AddRange(new Control[] { common, extra, more, list });
+        all.AddRange(columns); all.AddRange(pages); all.Add(list);
         foreach (Control c in all) if (on) c.ResumeLayout(false); else c.SuspendLayout();
         if (on) foreach (Control c in all) c.PerformLayout();
     }
-    // Puts each row in its column for this zone. Only when a zone is picked or More gestures is used: no row moves while it is being edited.
-    void Arrange(Zone z) {
-        List<string>[] p = Places(z);
-        string places = string.Join(",", p[0].ToArray()) + "|" + string.Join(",", p[1].ToArray());
-        if (places == arranged) return; // the same rows as before: nothing to move
-        arranged = places;
+    // The open tab's gestures and notes.
+    void ShowTab() {
         Lay(false);
-        for (int i = 0; i < 4; i++) {
-            for (int n = columns[i].Controls.Count - 1; n >= 0; n--) { Control gone = columns[i].Controls[n]; if (!(gone is GestureRow)) gone.Dispose(); } // the old caption
-            columns[i].Controls.Clear();
-            if (i < 2) columns[i].Controls.Add(Caption("column-title" + i, i == 0 ? "Taps" : "Swipes and edges"));
-        }
-        for (int where = 0; where < 3; where++) foreach (string id in p[where]) {
-            Stack to = columns[where < 2 ? where : 2 + Column(id)];
-            GestureRow r = gestures[id]; r.Visible = true; r.TabIndex = to.Controls.Count; to.Controls.Add(r);
-        }
-        MoreShown(); Lay(true);
+        for (int i = 0; i < 4; i++) pages[i].Visible = i == tab - 1;
+        Notes(); Lay(true);
     }
-    // A row with an action must not be left out of sight, so the rows are arranged again when More gestures changes.
-    void Repick() { if (placed != null) Arrange(placed); }
-    // More gestures: open or closed, and the rows of the chosen number of fingers.
-    void MoreShown() {
-        more.Visible = moreOpen; moregestures.Text = moreOpen ? "More gestures \u25b4" : "More gestures \u25be";
-        for (int i = 2; i < 4; i++) foreach (Control row in columns[i].Controls) row.Visible = row.Name[8] - '0' == moreFingers; // "gesture-" and the id
+    void Notes() {
+        fingernote.Visible = tab == 2;
+        reported.Visible = Pad.MaxContacts > 0 && tab > Pad.MaxContacts;
+    }
+    // The warning triangle on a tab, at the size of this screen and in the colours of now.
+    void WarnMark() {
+        Bitmap old = warnmark; int side = (int)(14 * k);
+        warnmark = new Bitmap(side, side);
+        using (Graphics g = Graphics.FromImage(warnmark)) Triangle(g, warnmark.Size);
+        foreach (RadioButton t in tabs) t.Image = null; // Sync puts the new one on
+        if (old != null) old.Dispose();
+    }
+    void TabColours() {
+        foreach (RadioButton t in tabs) {
+            if (SystemInformation.HighContrast) { t.FlatStyle = FlatStyle.Standard; t.BackColor = t.ForeColor = Color.Empty; t.UseVisualStyleBackColor = true; continue; }
+            t.FlatStyle = FlatStyle.Flat; t.FlatAppearance.BorderColor = t.Checked ? Theme.Accent : Theme.Border;
+            t.FlatAppearance.CheckedBackColor = Theme.Field; t.BackColor = t.Checked ? Theme.Field : Theme.Window; t.ForeColor = Theme.Text;
+        }
     }
     // The rows of the selected zone.
     void Rows() {
@@ -3189,7 +3189,7 @@ class SettingsForm : Form {
         Zone z = view.Sel >= 0 ? Cur : null;
         Lay(false); // one layout for both
         if (z != placed) { placed = z; view.Gesture = null; rows.AutoScrollPosition = Point.Empty; }
-        Sync(); Repick();
+        Sync();
         Lay(true);
     }
     // What each row shows. Nothing is made or moved here, so the focus stays where it is.
@@ -3197,7 +3197,7 @@ class SettingsForm : Form {
         if (!ready || placed == null) return;
         bool held = false; Dictionary<string, object> known = new Dictionary<string, object>();
         Func<string, object> read = delegate(string name) { object v; if (!known.TryGetValue(name, out v)) known[name] = v = Read(name); return v; };
-        reported.Visible = Pad.MaxContacts > 0; reported.Text = "This trackpad reports up to " + Pad.MaxContacts + " fingers.";
+        reported.Text = "This trackpad reports up to " + Pad.MaxContacts + " fingers."; Notes();
         foreach (GestureRow r in gestures.Values) {
             Deed set; placed.Act.TryGetValue(r.Id, out set);
             string blocker = Conflicts.Blocker(r.Id, read), edge = placed.Warning(r.Id);
@@ -3228,10 +3228,29 @@ class SettingsForm : Form {
             r.Why.Text = edge ?? ""; r.Why.Visible = edge != null; r.Why.ForeColor = Theme.Secondary;
             r.Link.Visible = locked; r.Over.Visible = locked && Conflicts.Overridable(r.Id);
             r.Warn.Visible = set != null && why != null;
+            r.Reason = set != null ? why : null;
             r.Ink = off ? Theme.Greyed : set != null ? Theme.Accent : Theme.Secondary; r.Mark.Invalidate(); r.Warn.Invalidate();
         }
         if (held) Lay(true);
+        Tabs();
     }
+    // Each tab says how many of its gestures the zone has set, and warns if one of those rows does.
+    void Tabs() {
+        for (int f = 1; f <= 4; f++) {
+            int count = 0; List<string> why = new List<string>();
+            foreach (GestureDef g in GestureDef.All) {
+                string id = f + "-" + g.Name; if (!GestureDef.Fits(g.Kind, f) || !placed.Act.ContainsKey(id)) continue;
+                count++; string reason = gestures[id].Reason; if (reason != null) why.Add(GestureDef.Full(id) + ": " + reason);
+            }
+            RadioButton t = tabs[f - 1]; string text = FingerTab(f) + (count > 0 ? " (" + count + ")" : ""), said = string.Join("\n", why.ToArray());
+            Image show = why.Count > 0 ? warnmark : null;
+            if (t.Text != text) t.Text = text;
+            if (t.Image != show) t.Image = show;
+            if (tip.GetToolTip(t) != said) tip.SetToolTip(t, said);
+            t.AccessibleDescription = said;
+        }
+    }
+    static string FingerTab(int f) { return f == 1 ? "1 finger" : f + " fingers"; }
     // The preset that sends these keys, or -1. F13 to F24 are not listed.
     static int Preset(string keys) {
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { if (KeySender.Presets[i, 1] == keys) return i; if (KeySender.Presets[i, 0] == "Screenshot") break; }
@@ -3268,13 +3287,21 @@ class SettingsForm : Form {
         Dirty();
         if (moved != null) Reveal(moved);
     }
-    // Goes to the row the editor moved the action to, opening More gestures if it is in there.
+    // Goes to the row the editor moved the action to, on its tab.
     void Reveal(string id) {
         GestureRow r = gestures[id];
-        if (r.Parent == columns[2] || r.Parent == columns[3]) {
-            moreOpen = true; moreFingers = id[0] - '0'; switches[moreFingers - 1].Checked = true; MoreShown();
-        }
+        tabs[id[0] - '1'].Checked = true;
         view.Gesture = id; rows.ScrollControlIntoView(r); r.Choice.Focus();
+    }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return Press(keyData) || base.ProcessCmdKey(ref msg, keyData); }
+    // Ctrl+Tab and Ctrl+Shift+Tab go round the gesture tabs from anywhere on the profile page. True if the key was that.
+    internal bool Press(Keys key) {
+        if (key != (Keys.Control | Keys.Tab) && key != (Keys.Control | Keys.Shift | Keys.Tab)) return false;
+        if (!Clipped.Shown(content) || !Clipped.Shown(gesturearea)) return false;
+        bool inside = list.ContainsFocus || tabstrip.ContainsFocus; // the focus would be left on a hidden row
+        RadioButton to = tabs[(tab - 1 + ((key & Keys.Shift) != 0 ? 3 : 1)) % 4]; to.Checked = true;
+        if (inside) to.Focus();
+        return true;
     }
     void PickApp() {
         using (AppPicker d = new AppPicker(Pr.Apps, AppPicker.Running(), cfg)) {
@@ -4645,13 +4672,6 @@ class App : Form {
     }
     // The gesture rows: one for every gesture, what each drop-down does, and what Windows or the zone's edges take away.
     static void CheckRows(StringBuilder s) {
-        Zone none = new Zone(), some = new Zone(); some.Act["2-double"] = Deed.Key("A"); some.Act["3-left"] = Deed.Key("B"); some.Act["1-tap"] = Deed.Key("C");
-        List<string>[] p = SettingsForm.Places(none), q = SettingsForm.Places(some);
-        Expect(s, "rows in an empty zone", p[0].Count + " " + p[1].Count + " " + p[2].Count, "6 8 40");
-        Expect(s, "set uncommon gestures join the common rows", q[0].Count + " " + q[1].Count + " " + q[2].Count + " " + q[0][6] + " " + q[1][8], "7 9 38 2-double 3-left");
-        List<string> all = new List<string>(); foreach (List<string> l in q) all.AddRange(l);
-        Expect(s, "no gesture is placed twice", all.Count + " " + new HashSet<string>(all).Count, "54 54");
-
         Config c = new Config(); Profile pr = new Profile(); pr.Name = "P"; Zone z = new Zone(); z.R = .8f; z.B = 1; // short of the right edge
         z.Act["2-double"] = Deed.Key("A"); z.Act["2-tap"] = Deed.Key("Ctrl+F24"); pr.Zones.Add(z); c.Profiles.Add(pr);
         Func<Control, bool> open = delegate(Control x) { for (; !(x is SettingsForm); x = x.Parent) if (!Clipped.Shown(x)) return false; return true; };
@@ -4669,7 +4689,22 @@ class App : Form {
         with(delegate(SettingsForm f, Func<string, Control> get) {
             int once = 0; for (int n = 1; n <= 4; n++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n) && f.Controls.Find("action-" + n + "-" + g.Name, true).Length == 1) once++;
             Expect(s, "every gesture has one row", once.ToString(), "54");
-            Expect(s, "a set uncommon gesture shows with More closed", open(get("action-2-double")) + " " + open(get("action-2-hold")), "True False");
+            int placed = 0; string counts = "", order = "";
+            for (int n = 1; n <= 4; n++) {
+                foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n)) {
+                    Control col = get("gesture-" + n + "-" + g.Name).Parent;
+                    if (col.Name == "column" + n + "-" + (g.Kind <= GKind.Roll ? 0 : 1) && col.Parent.Name == "page" + n) placed++;
+                }
+                for (int side = 0; side < 2; side++) { int rows = 0; foreach (Control r in get("column" + n + "-" + side).Controls) if (r is GestureRow) rows++; counts += rows + " "; }
+            }
+            foreach (Control r in get("column2-0").Controls) order += r.Name.Replace("gesture-2-", "").Replace("column-title2-0", r.Text) + " ";
+            Expect(s, "each gesture is on its tab and in its column", placed.ToString(), "54");
+            Expect(s, "rows per tab and column", counts, "3 12 5 8 5 8 5 8 ");
+            Expect(s, "the order of the taps", order, "Taps tap double hold rollright rollleft ");
+            Expect(s, "the tabs count what the zone sets", get("fingers1").Text + "|" + get("fingers2").Text + "|" + get("fingers3").Text + "|" + get("fingers4").Text, "1 finger|2 fingers (2)|3 fingers|4 fingers");
+            Expect(s, "it starts on 1 finger", ((RadioButton)get("fingers1")).Checked + " " + open(get("action-1-tap")) + " " + open(get("action-2-double")) + " " + Clipped.Shown(get("help")), "True True False False");
+            ((RadioButton)get("fingers2")).Checked = true;
+            Expect(s, "a tab shows its own rows and note", open(get("action-1-tap")) + " " + open(get("action-2-double")) + " " + open(get("action-2-hold")) + " " + Clipped.Shown(get("help")), "False True True True");
             Expect(s, "the closed box names the action", box(get, "2-double").Shows + "|" + box(get, "1-tap").Shows, "A|Nothing");
             Expect(s, "Edit is for what the list does not have", Clipped.Shown(get("edit-2-double")) + " " + Clipped.Shown(get("edit-2-tap")) + " " + Clipped.Shown(get("edit-1-tap")), "True True False");
             DarkCombo hold = box(get, "1-hold");
@@ -4687,8 +4722,8 @@ class App : Form {
             Expect(s, "a preset sets the gesture", has(f, "1-tap") + " " + get("save").Enabled + " " + (get("gesture-1-tap").Parent == row) + " " + Clipped.Shown(get("edit-1-tap")), "Key LButton True True False");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
-            pick(box(get, "2-double"), "Nothing");
-            Expect(s, "Nothing removes, and the row stays", has(f, "2-double") + " " + get("save").Enabled + " " + open(get("action-2-double")), "none True True");
+            ((RadioButton)get("fingers2")).Checked = true; pick(box(get, "2-double"), "Nothing");
+            Expect(s, "Nothing removes, and the row stays", has(f, "2-double") + " " + get("save").Enabled + " " + open(get("action-2-double")) + " " + get("fingers2").Text, "none True True 2 fingers (1)");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             pick(box(get, "1-hold"), "Hold right button");
@@ -4713,7 +4748,10 @@ class App : Form {
             string said = "This gesture is controlled by Windows. To use it here, set three-finger taps to \"Nothing\" in Windows touchpad settings.";
             foreach (string part in new string[] { "gesture-3-tap", "gesturename-3-tap", "action-3-tap", "windows-3-tap" })
                 Expect(s, "the tooltip on " + part, f.tip.GetToolTip(get(part)), said);
+            RadioButton two = (RadioButton)get("fingers2"), three = (RadioButton)get("fingers3");
+            Expect(s, "a tab warns for a set gesture Windows has, not for an unset one", (two.Image != null) + " " + f.tip.GetToolTip(two) + " " + (three.Image == null) + " " + f.tip.GetToolTip(three).Length, "True Two fingers, tap: Set by Windows\nTwo fingers, double tap: Set by Windows True 0");
             f.Read = Only(); f.Warn();
+            Expect(s, "the tab's warning goes with the row's", (two.Image == null) + " " + f.tip.GetToolTip(two).Length, "True 0");
             Expect(s, "a row is usable again once Windows lets go", free.Enabled + " " + free.SelectedItem + " " + Clipped.Shown(get("windows-3-tap")) + " " + f.tip.GetToolTip(free).Length, "True Nothing False 0");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
@@ -4737,7 +4775,39 @@ class App : Form {
         z.Act["1-edgeright"] = Deed.Key("A");
         with(delegate(SettingsForm f, Func<string, Control> get) {
             Expect(s, "a set edge out of reach stays editable", box(get, "1-edgeright").Enabled + " " + Clipped.Shown(get("warn-1-edgeright")) + " " + get("why-1-edgeright").Text, "True True Zone must touch the right edge");
+            RadioButton one = (RadioButton)get("fingers1");
+            Expect(s, "the tab warns of the edge too", one.Text + " " + (one.Image != null) + " " + f.tip.GetToolTip(one), "1 finger (1) True One finger, swipe from right edge: Zone must touch the right edge");
         });
+        z.Act.Remove("1-edgeright");
+
+        // The open tab, the finger notes and Ctrl+Tab.
+        Config two_ = new Config();
+        for (int i = 0; i < 2; i++) {
+            Profile p = new Profile(); p.Name = "P" + i; two_.Profiles.Add(p);
+            for (int j = 0; j < 2; j++) { Zone each = new Zone(); each.Name = "Z" + j; if (j == 1) each.Act["3-tap"] = Deed.Key("A"); p.Zones.Add(each); }
+        }
+        int contacts = Pad.MaxContacts; Config first = c; c = two_;
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            Func<string> at = delegate { string r = ""; for (int n = 1; n <= 4; n++) if (((RadioButton)get("fingers" + n)).Checked) r += n; return r + " " + open(get("action-" + r + "-tap")); };
+            ((RadioButton)get("fingers3")).Checked = true;
+            ((ListBox)get("zonelist")).SelectedIndex = 1;
+            Expect(s, "the tab stays when the zone changes", at() + " " + get("fingers3").Text, "3 True 3 fingers (1)");
+            ((ListBox)get("profile")).SelectedIndex = 1;
+            Expect(s, "the tab stays when the profile changes", at() + " " + get("fingers3").Text, "3 True 3 fingers");
+            foreach (int most in new int[] { 0, 2, 3 }) {
+                Pad.MaxContacts = most; f.Warn(); string seen = "";
+                for (int n = 1; n <= 4; n++) { ((RadioButton)get("fingers" + n)).Checked = true; seen += Clipped.Shown(get("fingersreported")) ? "y" : "n"; }
+                Expect(s, "the finger note on tabs above " + most, seen, most == 0 ? "nnnn" : most == 2 ? "nnyy" : "nnny");
+            }
+            Expect(s, "the note's words", get("fingersreported").Text, "This trackpad reports up to 3 fingers.");
+            System.Reflection.MethodInfo cmd = typeof(Control).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Func<string, Keys, string> key = delegate(string from, Keys k) { return (bool)cmd.Invoke(get(from), new object[] { new Message(), k }) + " " + at(); };
+            Expect(s, "Ctrl+Tab goes round the tabs", key("profilename", Keys.Control | Keys.Tab) + " " + key("save", Keys.Control | Keys.Tab), "True 1 True True 2 True");
+            Expect(s, "Ctrl+Shift+Tab goes back", key("zonelist", Keys.Control | Keys.Shift | Keys.Tab) + " " + key("action-1-tap", Keys.Control | Keys.Shift | Keys.Tab), "True 1 True True 4 True");
+            f.Page(true);
+            Expect(s, "Ctrl+Tab leaves the tabs alone on the tuning page", key("tuning", Keys.Control | Keys.Tab), "False 4 False");
+        });
+        Pad.MaxContacts = contacts; c = first;
 
         Action<Control> press = delegate(Control b) { typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(b, new object[] { EventArgs.Empty }); };
         Action<ActionDialog> move = delegate(ActionDialog d) { // to a 3-finger swipe up
@@ -4747,25 +4817,8 @@ class App : Form {
         with(delegate(SettingsForm f, Func<string, Control> get) {
             f.Editor = delegate(ActionDialog d) { move(d); press(d.Controls.Find("ok", true)[0]); return d.DialogResult; };
             press(get("edit-2-tap"));
-            Expect(s, "a moved action opens More at its row", has(f, "2-tap") + " " + has(f, "3-up") + " " + open(get("action-3-up")) + " " + ((RadioButton)get("morefingers3")).Checked, "none Key Ctrl+F24 True True");
+            Expect(s, "a moved action opens its new tab", has(f, "2-tap") + " " + has(f, "3-up") + " " + open(get("action-3-up")) + " " + ((RadioButton)get("fingers3")).Checked + " " + get("fingers2").Text + " " + get("fingers3").Text, "none Key Ctrl+F24 True True 2 fingers (1) 3 fingers (1)");
             Expect(s, "the moved action is read out", box(get, "3-up").AccessibleDescription, "Ctrl+F24");
-            press(get("moregestures"));
-            Expect(s, "closing More leaves a set row in sight", open(get("action-3-up")) + " " + Clipped.Shown(get("more")), "True False");
-        });
-        with(delegate(SettingsForm f, Func<string, Control> get) {
-            press(get("moregestures")); ((RadioButton)get("morefingers3")).Checked = true;
-            Control was = get("gesture-3-up").Parent;
-            pick(box(get, "3-up"), "Copy");
-            Expect(s, "a row does not move while it is edited", (get("gesture-3-up").Parent == was).ToString(), "True");
-            ((RadioButton)get("morefingers4")).Checked = true;
-            Expect(s, "another finger count leaves a set row in sight", open(get("action-3-up")).ToString(), "True");
-        });
-        foreach (string how in new string[] { "list", "picture" }) with(delegate(SettingsForm f, Func<string, Control> get) {
-            press(get("moregestures")); ((RadioButton)get("morefingers3")).Checked = true;
-            pick(box(get, "3-down"), "Copy"); Control was = get("gesture-3-down").Parent;
-            if (how == "list") { SideList zz = (SideList)get("zonelist"); zz.Size = new Size(180, 200); Rectangle row = zz.GetItemRectangle(zz.SelectedIndex); Point on = new Point(row.X + 20, row.Y + row.Height / 2); zz.Mouse(0x201, on); zz.Mouse(0x202, on); }
-            else { PadView pad = (PadView)get("pad"); RectangleF at = pad.Box(f.Selected); Point mid = new Point((int)(at.X + at.Width / 2), (int)(at.Y + at.Height / 2)); pad.Down(mid, true); pad.Up(); }
-            Expect(s, "picking the zone again in the " + how + " arranges the rows", (get("gesture-3-down").Parent != was).ToString(), "True");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             f.Updated = 0; f.Warn(); f.Warn();
@@ -4776,27 +4829,17 @@ class App : Form {
             Expect(s, "a custom action is read out", box(get, "2-tap").AccessibleDescription + "|" + box(get, "2-double").AccessibleDescription + "|" + box(get, "1-hold").AccessibleDescription, "Ctrl+F24|A|");
         });
 
-        // More gestures open, with everything set and long values.
-        int contacts = Pad.MaxContacts; Pad.MaxContacts = 3; c = Crowded(); c.Profiles[0].Zones[0].Act.Remove("3-upleft");
-        with(delegate(SettingsForm f, Func<string, Control> get) {
-            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("moregestures"), new object[] { EventArgs.Empty });
-            Expect(s, "the finger note", get("fingersreported").Text, "This trackpad reports up to 3 fingers.");
-            Expect(s, "More gestures opens in place", Clipped.Shown(get("more")).ToString(), "True");
-            for (int n = 1; n <= 4; n++) {
-                ((RadioButton)get("morefingers" + n)).Checked = true;
-                Resized(f, new Size(960, 660)); Expect(s, "More gestures, " + n + " fingers", Laid(f, new Size(960, 660)), "");
-            }
-        });
-        Zone bare = c.Profiles[0].Zones[0]; bare.Act.Clear();
-        with(delegate(SettingsForm f, Func<string, Control> get) {
-            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("moregestures"), new object[] { EventArgs.Empty });
-            ((RadioButton)get("morefingers3")).Checked = true;
-            Expect(s, "the switch picks the rows", open(get("action-3-upleft")) + " " + open(get("action-2-upleft")), "True False");
-            for (int n = 1; n <= 4; n++) {
-                ((RadioButton)get("morefingers" + n)).Checked = true;
-                Resized(f, new Size(960, 660)); Expect(s, "unset More gestures, " + n + " fingers", Laid(f, new Size(960, 660)), "");
-            }
-        });
+        // Every tab with everything set and long values, then with nothing set.
+        Pad.MaxContacts = 3; c = Crowded();
+        foreach (string kind in new string[] { "set", "unset" }) {
+            if (kind == "unset") c.Profiles[0].Zones[0].Act.Clear();
+            with(delegate(SettingsForm f, Func<string, Control> get) {
+                for (int n = 1; n <= 4; n++) {
+                    ((RadioButton)get("fingers" + n)).Checked = true;
+                    Resized(f, new Size(960, 660)); Expect(s, kind + " tab, " + n + " fingers", Laid(f, new Size(960, 660)), "");
+                }
+            });
+        }
         Pad.MaxContacts = contacts;
     }
     // The picture's keys and clicks, its marks, the empty states, renaming and its least height.
@@ -5194,19 +5237,19 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
-                // The two pages, then More gestures open and closed again.
-                string[] views = { " profile page", " tuning page", " more gestures", " more gestures closed" };
+                // The two pages, then the other gesture tabs.
+                string[] views = { " profile page", " tuning page", " 2 fingers", " 3 fingers", " 4 fingers" };
+                int open = 1;
                 for (int view = 0; view < views.Length; view++) {
                     bool second = view == 1; f.Page(!second); f.Page(second);
-                    if (view == 2 || view == 3) typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
+                    if (view > 1) ((RadioButton)f.Controls.Find("fingers" + (open = view), true)[0]).Checked = true;
                     string on = views[view] + at;
-                    Expect(s, "More open or closed" + on, Clipped.Shown(f.Controls.Find("more", true)[0]).ToString(), (view == 2).ToString());
                     foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
                         Resized(f, size); Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
                         Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
                         if (second) continue;
                         if (size != scaled(800, 600)) Expect(s, "profile settings in the window " + size.Width + "x" + size.Height + on, InWindow(f, "pickapp") + " " + InWindow(f, "deleteprofile"), "True True");
-                        Control left = f.Controls.Find("column0", true)[0], right = f.Controls.Find("column1", true)[0];
+                        Control left = f.Controls.Find("column" + open + "-0", true)[0], right = f.Controls.Find("column" + open + "-1", true)[0];
                         Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
                     }
                     Expect(s, "only the chosen" + on, Clipped.Shown(f.Controls.Find("content", true)[0]) + " " + Clipped.Shown(f.Controls.Find("tuning", true)[0]), second ? "False True" : "True False");
@@ -5244,25 +5287,21 @@ class App : Form {
                     }
                 }
             }
-            // Crowded sets every gesture, which leaves More empty. With only one set, the rest of each finger count is in More.
+            // Crowded sets every gesture. With only one set, the rows are as most people have them.
             Config sparse = Crowded();
             foreach (Profile p in sparse.Profiles) foreach (Zone one in p.Zones) { Deed tap = one.Act["1-tap"]; one.Act.Clear(); one.Act["1-tap"] = tap; }
             using (SettingsForm f = new SettingsForm(sparse, "", null, delegate { }))
             using (Form host = Unshown(f)) {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
-                typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(f.Controls.Find("moregestures", true)[0], new object[] { EventArgs.Empty });
                 for (int n = 1; n <= 4; n++) {
-                    ((RadioButton)f.Controls.Find("morefingers" + n, true)[0]).Checked = true;
-                    string on = " in More, " + n + " fingers" + at;
+                    ((RadioButton)f.Controls.Find("fingers" + n, true)[0]).Checked = true;
+                    string on = " mostly unset, " + n + " fingers" + at;
                     foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
                         Resized(f, size);
                         Expect(s, "settings " + size.Width + "x" + size.Height + on, Laid(f, size), "");
                         Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
-                        Control left = f.Controls.Find("column2", true)[0], right = f.Controls.Find("column3", true)[0];
-                        int a = 0, b = 0; foreach (Control r in left.Controls) if (Clipped.Shown(r)) a++; foreach (Control r in right.Controls) if (Clipped.Shown(r)) b++;
-                        // one finger has no taps left over: the common ones are all of them
-                        Expect(s, "rows " + size.Width + "x" + size.Height + on, (a > 0) + " " + (b > 0), (n > 1) + " True");
+                        Control left = f.Controls.Find("column" + n + "-0", true)[0], right = f.Controls.Find("column" + n + "-1", true)[0];
                         Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
                     }
                 }
