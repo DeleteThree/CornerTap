@@ -975,6 +975,8 @@ class Scroller {
         Active = true; sideways = across; speed = z.Act[id].Speed; coast = z.Act[id].Coast;
         x = q.SX; y = q.SY; carry = 0; moved = now; recent.Clear();
         Follow(now);
+        // The movement caught up here took longer than this report, so it says nothing about the speed.
+        recent.Clear(); recent.Enqueue(new Sample { At = now });
     }
     // Content follows the fingers: down is a positive wheel, right is a negative horizontal wheel.
     void Follow(long now) {
@@ -5986,6 +5988,7 @@ class App : Form {
         begin(.4f, .5f); t = 600; got += " / " + q.HoldDue(t); move(.4f, .25f); got += " " + wheel();
         begin(.4f, .5f); move(.25f, .5f); lift(0); lift(1); got += " / " + wheel() + " " + finish();
         Expect(s, "tap, hold and key swipe send no wheel", got, "0 0 2-tap - / True 0 0 / 0 0 2-left");
+        c = Panes(Pane(1, 1000, "2-up"), Pane(1, 2000, "2-down"));
         begin(.4f, .5f); move(.4f, .25f); move(.4f, .75f); got = wheel(); lift(0); lift(1);
         Expect(s, "reversing runs no opposite row", got + " " + finish(), "250 0 none");
 
@@ -6005,6 +6008,11 @@ class App : Form {
         Action flick = delegate { begin(.4f, .75f); for (int i = 1; i <= 6; i++) move(.4f, .75f - i * .03f); };
         flick(); lift(0); lift(1); got = sc.Coasting.ToString(); int more = coasted();
         Expect(s, "a flick coasts on the same way and stops", got + " " + (more < -100) + " " + sc.Coasting, "True True False");
+        // Creeping at about 156 units a second: the movement caught up at the start is no speed.
+        c.Profiles[0].Zones[0].Act["2-up"].Speed = 2500; begin(.4f, .75f); int step = 0;
+        while (!sc.Active && step < 100) move(.4f, .75f - ++step * .0005f);
+        move(.4f, .75f - ++step * .0005f); lift(0); Expect(s, "no coast after a creep and a quick lift", sc.Coasting + " " + coasted(), "False 0");
+        c.Profiles[0].Zones[0].Act["2-up"].Speed = 1000;
         flick(); t += 60; lift(0); Expect(s, "no coast after a rest", sc.Coasting + " " + coasted(), "False 0");
         c.Profiles[0].Zones[0].Act["2-up"].Coast = 0; flick(); lift(0); Expect(s, "no coast at 0", sc.Coasting + " " + coasted(), "False 0");
         c.Profiles[0].Zones[0].Act["2-up"].Coast = 325;
