@@ -1568,7 +1568,7 @@ class ActionDialog : Form {
         Button no = new Push();
         SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Accept(); };
         SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
-        ok.Padding = no.Padding = new Padding(22, 4, 22, 4); ok.Tag = "accent";
+        ok.Padding = no.Padding = new Padding(22, 1, 22, 1); ok.Tag = "accent";
         bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8);
         bar.Controls.Add(ok, 1, 0); bar.Controls.Add(no, 2, 0);
 
@@ -2802,7 +2802,7 @@ class SettingsForm : Form {
 
         TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
         bar.Controls.Add(Btn(save, "save", "Save"), 1, 0); bar.Controls.Add(Btn(close, "close", "Close"), 2, 0);
-        save.Padding = close.Padding = new Padding(22, 4, 22, 4); save.Tag = "accent";
+        save.Padding = close.Padding = new Padding(22, 1, 22, 1); save.Tag = "accent"; // more above and below clips the text at the shared height
 
         sidebar = Filled("sidebar", 7, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;

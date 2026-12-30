@@ -18,7 +18,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 - **Steps:** several keys, texts and openings in a row, with pauses between them.
 - **Toggle:** two actions taken in turn. Tap once for YouTube at 2x, tap again for normal speed.
 - **Popup:** a menu of your own choices. Tap for a menu of five saved replies, and pick one.
-- **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
+- **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text. Drag them into the order you want them tried.
 - **Live view:** see your fingers and the last gesture it detected in the settings window.
 - **Gesture warning:** Settings locks the gestures Windows already uses and tells you when one of yours is turned off.
 
@@ -49,17 +49,31 @@ To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit 
 
 ### The settings window
 
-The sidebar on the left lists your profiles under **All apps** and **Apps**. Click a profile to set it up. **+ Add** makes a new one. Below the list are **Tuning & log**, **Start CornerTap when I sign in to Windows** and a link to Windows' touchpad settings. **Save** applies everything.
+The sidebar on the left lists your profiles in the order they are tried: **Top one wins**. Click a profile to set it up, or point at it to see where it is active. **+ Add** puts a new one at the top. Below the list are **Tuning & log**, **Start CornerTap when I sign in to Windows** and a link to Windows' touchpad settings. **Save** applies everything.
 
-**Profile settings**, at the top of a profile, opens its name, where it is active, its apps and its window title. **Pick an app** lists the apps that have a window open. **Duplicate** and **Delete profile** are there too.
+To change the order, drag a profile, or select it and press **Alt+Up** or **Alt+Down**. Right-click it for **Move up**, **Move down**, **Duplicate** and **Delete**.
+
+A profile's settings are always shown at the top of its page:
+
+- **Name**.
+- **Active:** **Everywhere** or **Selected Applications**. **Choose...** picks the applications: move them from **Known apps** to **Selected**. Known apps are the ones that have a window open and the ones your profiles already use. **Browse...** adds another program.
+- **Only when the window title contains (optional):** separate several texts with `;`.
+- **Duplicate** and **Delete profile**.
+
+**Default** applies everywhere. You can move it like any other profile, but you can't rename or delete it, or limit where it is active.
 
 ### Zones
 
 The picture shows your trackpad. Click a zone to pick it. Drag it to move it, or drag an edge or corner to resize it. Where zones overlap, click again to pick the next one.
 
-In the bar under the picture, choose a zone or click **Add zone**. The **...** button renames, duplicates or deletes the zone.
+The list beside the picture shows the profile's zones. The top one is the top layer: where zones overlap, it wins. A gesture it has no action for goes to the zone below.
 
-To use the keys, click the picture or Tab to it:
+- **Add zone** puts a new zone at the top.
+- Drag a zone in the list, or press **Alt+Up** or **Alt+Down**, to change its layer.
+- Press **F2** to rename it. **Enter** keeps the name, **Esc** brings the old one back.
+- The **...** button, or a right-click in the list, has **Rename**, **Duplicate**, **Delete**, **Move up** and **Move down**.
+
+To move a zone with the keys, click the picture or Tab to it:
 
 - **PageUp** and **PageDown** pick a zone.
 - The arrows move it by 1% of the trackpad.
@@ -67,11 +81,13 @@ To use the keys, click the picture or Tab to it:
 
 ### Gestures and actions
 
-Each gesture in the zone has a row: **Taps** in one column, **Swipes and edges** in the other. Choose what it does from the drop-down. **Nothing** clears it.
+There are four tabs, from **1 finger** to **4 fingers**. A tab shows all the gestures for that number of fingers: **Taps** in one column, **Swipes and edges** in the other. **Ctrl+Tab** and **Ctrl+Shift+Tab** go from tab to tab.
+
+A tab shows how many of its gestures the zone has set, such as **1 finger (3)**. A warning triangle on it means one of them has a problem. Point at the tab to see which.
+
+Each gesture has a row. Choose what it does from the drop-down. **Nothing** clears it.
 
 Choices ending in **...** open the action editor. When a row has an **Edit** button, it opens the editor again. At the bottom of the editor, **Use for** moves the action to another gesture.
-
-**More gestures** shows the rest. Pick 1 to 4 fingers there. A gesture that has an action in the zone moves up to the main rows.
 
 ### Set by Windows
 
@@ -136,14 +152,11 @@ When a held mouse button is released, a line says why, such as `-> released left
 
 ## Which profile is used
 
-If more than one profile fits the active window, the most specific one goes first:
+If more than one profile fits the active window, the one highest in the list wins. If it has no action for a gesture in that spot, the next one that fits is used. This goes for **Default** too: profiles below it are used only where it has no action.
 
-1. App and window title
-2. Window title only
-3. App only
-4. Everywhere
+So put the narrow profiles, such as one for a single website, above the broad ones. When there are profiles below **Default**, a note under the list says so.
 
-If that profile has no action for a gesture in that spot, the next matching profile is used.
+Settings saved by an earlier version are converted so that the same profiles keep winning. Their order becomes: app and window title, window title only, app only, everywhere. A profile that applied everywhere becomes **Default**, the one already called that if there is one. If none did, an empty **Default** is added at the bottom.
 
 ## Known limits
 
@@ -155,7 +168,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 - **Holds:** a finger resting on the trackpad can trigger one.
 - **Edge swipes:** the zone has to reach that edge of the trackpad.
 - **Four fingers:** some trackpads cannot report four.
-- **Older versions:** an older CornerTap drops the newer gestures, actions and settings if it saves the settings. The first time this version saves over the previous format, it keeps a copy as `CornerTap.v6.ini`.
+- **Older versions:** an older CornerTap ignores the order of your profiles, and drops the newer gestures, actions and settings if it saves the settings. The first time this version saves over the previous format, it keeps a copy as `CornerTap.v7.ini`.
 - **Administrator windows:** Windows blocks typing into windows that run as administrator. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
 - **Ending CornerTap from Task Manager:** while it holds a mouse button, this can leave the button down. Click that button to clear it.
 - **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
