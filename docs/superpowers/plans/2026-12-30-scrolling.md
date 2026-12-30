@@ -107,7 +107,7 @@ Files: `CornerTap.cs`: `KeySender` (438-563), `Sequencer` (955-1023), `App` (346
 - `KeySender.Wheel(int units, bool sideways)`: one `SendInput` mouse event, flags `0x0800` vertical or `0x1000` horizontal, `data` = the signed units cast to `uint`, `extra = Tag` so `Hook` lets it pass.
 - One `Scroller` in `App`. Its `Wheel` sink first compares `Front.Window` with the window at scroll start; if changed, `Stop()` and send nothing.
 - `Raw` (3689): call `Update` after `p.Report` and before `Watch`/`Done`. `keep` also when this pad's Rec owns an active scroll. A lost touch that is not kept calls `Stop()`. A new touch on any pad calls `Stop()` (ends coasting).
-- `refuse`, in order: first flush a waiting tap; then "popup open", "mouse button held", "another action still running" (`runner.Busy`), "CornerTap in front" (`Front.Mine`); else null.
+- `refuse`, in order: first flush a waiting tap; then "popup open", "mouse button held", "another action still running" (`runner.Busy`); else null. Scroll does work in CornerTap's own window (Default profile only, which the lookup already gives). Change the live text (about line 2955) to "No actions except scrolling are sent while this window is in front."
 - `Sequencer`: add a method for "a scroll is starting" doing what `Watch` (972-981) does once a touch is no tap: flush a waiting tap if this is the second touch, and release kept clicks. `Watch` alone waits for 4-5% movement or Tap max. If that flush opens a popup or starts an action, `refuse` then blocks the scroll.
 - Coasting runs on one background thread: a step about every 8 ms, only while coasting, `timeBeginPeriod(1)`/`timeEndPeriod(1)` (winmm) around it, sleeping on an event otherwise. Guard every `Scroller` call (window thread, hook, coasting thread) with one lock. `Stop()` must guarantee nothing is sent after it returns.
 - `Waits` (3744): call `Tick`; do not stop `timer` while a scroll is active.
@@ -126,7 +126,7 @@ Files: `README.md` only. Read the spec's known limits, Windows lock and README s
 
 - Add `### Scrolling` after `### Holding a mouse button` (line 99), modelled on it: which rows offer it, Speed and Coasting (ranges, defaults), how it starts and stops, diagonals.
 - In the Windows-gestures text (`### Set by Windows`, line 92, or the section the spec names "Gestures Windows uses"): for 2, 3 and 4 fingers, the Windows setting to change before Scroll can be used, and how to change it back.
-- `## Known limits` (line 161): add every limit listed in the spec (elevated windows, old programs, two fingers with Windows scrolling off, Ctrl zooms, a sliding tap scrolls, sideways swipe beside vertical Scroll, no scrolling in CornerTap's own window).
+- `## Known limits` (line 161): add every limit listed in the spec (elevated windows, old programs, two fingers with Windows scrolling off, Ctrl zooms, a sliding tap scrolls, sideways swipe beside vertical Scroll). Say Scroll also works in CornerTap's own window, with the Default profile.
 - Mention `CornerTap.v8.ini` where the README describes old settings copies, if it does.
 - Plain words, short sentences.
 

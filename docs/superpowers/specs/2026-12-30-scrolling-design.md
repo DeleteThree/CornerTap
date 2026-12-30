@@ -131,7 +131,7 @@ A locked row shows what Windows does, keeps the user's action, and has **Set by 
 
 ## CornerTap's own window
 
-Scroll does not work there. *As gestures.* With Windows two-finger scrolling off, two fingers do not scroll the settings window; its scroll bars and a mouse wheel do. A new speed is felt after **Save**, in another app.
+Scroll works there, as the one exception to "no actions while this window is in front" (the user's choice). Only the **Default** profile's zones apply, since app profiles never match CornerTap. Other actions still do not run there. The window's own note says scrolling is the exception.
 
 ## Config file
 
