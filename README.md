@@ -20,7 +20,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 - **Popup:** a menu of your own choices. Tap for a menu of five saved replies, and pick one.
 - **Profiles:** use different zones everywhere, in chosen apps, or only when the window title contains certain text.
 - **Live view:** see your fingers and the last gesture it detected in the settings window.
-- **Gesture warning:** Settings warns you when a gesture you use clashes with one of Windows' own.
+- **Gesture warning:** Settings locks the gestures Windows already uses and tells you when one of yours is turned off.
 
 ## Requirements
 
@@ -72,6 +72,13 @@ Each gesture in the zone has a row: **Taps** in one column, **Swipes and edges**
 Choices ending in **...** open the action editor. When a row has an **Edit** button, it opens the editor again. At the bottom of the editor, **Use for** moves the action to another gesture.
 
 **More gestures** shows the rest. Pick 1 to 4 fingers there. A gesture that has an action in the zone moves up to the main rows.
+
+### Set by Windows
+
+When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row is greyed out, and CornerTap does not run its action or block anything for it. An action you saved is kept and still shown.
+
+- **Set by Windows** opens Windows' touchpad settings. Point at the row to see what to change there. Once you change it, the gesture works again within a second, without restarting CornerTap.
+- **Override** is offered for the one-finger **Tap** and **Double tap** only, which Windows' **Tap with a single finger to single-click** uses. It unlocks that gesture in that zone, and Windows still clicks too. It applies when you save. Choosing **Nothing** removes it.
 
 ### Holding a mouse button
 
@@ -140,8 +147,7 @@ If that profile has no action for a gesture in that spot, the next matching prof
 
 ## Known limits
 
-- **Three- and four-finger gestures:** Windows has its own. Set those to "Nothing" in Windows' touchpad settings, or both will happen. Settings warns you and links to Windows; CornerTap changes no Windows settings.
-- **Taps and roll taps:** while Windows' **Tap with two fingers to right-click** or **Pinch to zoom** is on, the gestures they clash with are greyed out, as are three- and four-finger gestures Windows uses. A greyed row's drop-down says what to do in Windows, and so does the action editor. Gestures you already saved are kept, and Settings warns you about them.
+- **Gestures Windows uses:** they are locked while the Windows setting is on. That covers one-finger taps (**Tap with a single finger to single-click**), two-finger taps (**Tap with two fingers to right-click**), roll taps (**Pinch to zoom**) and three- and four-finger gestures (set them to "Nothing" in Windows). See **Set by Windows**. The action editor greys the same gestures. CornerTap changes no Windows settings.
 - **Two-finger swipes:** these may also scroll the page in some apps.
 - **One-finger swipes:** the pointer is held still for up to half a second when a touch starts in a swipe zone.
 - **Double taps:** where one is set, single taps wait 0.3 seconds, and tap-and-drag does not work.
