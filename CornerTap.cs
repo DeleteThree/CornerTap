@@ -151,11 +151,12 @@ class Zone {
 }
 
 // A set of zones and the windows it applies to: everywhere or certain apps, optionally narrowed by window title.
+// Where two fit a window, the one higher in the list wins. The one marked Default fits every window.
 class Profile {
-    public string Name = "New profile", Apps = "", Title = ""; public bool InApps;
+    public string Name = "New profile", Apps = "", Title = ""; public bool InApps, IsDefault;
     public List<Zone> Zones = new List<Zone>();
     public static bool Blank(string s) { return s.Trim(' ', ';').Length == 0; }
-    // More specific profiles win: app + title, then title, then app, then everywhere.
+    // The order before version 8, kept to sort older files: app + title, then title, then app, then everywhere.
     public int Score { get { return (Blank(Title) ? 0 : 2) + (InApps ? 1 : 0); } }
     public Profile Clone() {
         Profile p = (Profile)MemberwiseClone(); p.Zones = new List<Zone>(); foreach (Zone z in Zones) p.Zones.Add(z.Clone()); return p;
@@ -195,8 +196,7 @@ class Config {
         return c;
     }
     Zone First(Func<Zone, bool> want, Func<Profile, bool> ok) {
-        for (int score = 3; score >= 0; score--) foreach (Profile p in Profiles) {
-            if (p.Score != score) continue;
+        foreach (Profile p in Profiles) {
             foreach (Zone z in p.Zones) if (want(z)) { if (ok(p)) return z; break; }
         }
         return null;
@@ -217,10 +217,9 @@ class Config {
         return First(delegate(Zone z) { return z.HoldsPointer(fingers, x, y, delegate(string k) { return Off(z, k); }) && z.Contains(x, y); }, ok) != null;
     }
     // The zone holding the start point for the first of these ids it can find. A profile is asked
-    // for all of them before the next one, most specific first.
+    // for all of them before the next one, in list order.
     public Zone Resolve(string[] ids, float x, float y, Func<Profile, bool> ok, out string id) {
-        for (int score = 3; score >= 0; score--) foreach (Profile p in Profiles) {
-            if (p.Score != score) continue;
+        foreach (Profile p in Profiles) {
             foreach (string g in ids) {
                 Zone z = p.Zones.Find(delegate(Zone q) { return Has(q, g) && q.Contains(x, y); });
                 if (z == null) continue;
@@ -318,7 +317,24 @@ class Config {
         Zone a = new Zone(), b = new Zone(), m = new Zone(); a.Name = "Bottom left"; b.Name = "Bottom right"; m.Name = "Bottom center";
         a.R = .25f; a.T = b.T = m.T = .75f; a.B = b.B = m.B = 1; b.L = .75f; b.R = 1; m.L = .25f; m.R = .75f;
         a.Act["1-tap"] = Deed.Key("<"); b.Act["1-tap"] = Deed.Key(">"); m.Act["1-left"] = Deed.Key("j"); m.Act["1-right"] = Deed.Key("l");
-        p.Zones.AddRange(new Zone[] { a, b, m }); return c;
+        p.Zones.AddRange(new Zone[] { a, b, m }); c.Profiles.Add(NewDefault()); return c;
+    }
+    static Profile NewDefault() { Profile p = new Profile(); p.Name = "Default"; p.IsDefault = true; return p; }
+    // A file from before version 8: the old order becomes the list order, and one everywhere profile the Default.
+    void Upgrade() {
+        List<Profile> sorted = new List<Profile>(); // by hand, as List.Sort is not stable
+        for (int score = 3; score >= 0; score--) foreach (Profile p in Profiles) if (p.Score == score) sorted.Add(p);
+        Profiles = sorted;
+        foreach (Profile p in Profiles) p.IsDefault = false;
+        Profile d = Profiles.Find(delegate(Profile p) { return p.Score == 0 && Word(p.Name, "Default"); })
+            ?? Profiles.Find(delegate(Profile p) { return p.Score == 0; });
+        if (d != null) d.IsDefault = true;
+    }
+    // Exactly one Default: the first marked one, or an empty one at the bottom. It fits everywhere.
+    void OneDefault() {
+        Profile d = null;
+        foreach (Profile p in Profiles) if (p.IsDefault) { if (d == null) d = p; else p.IsDefault = false; }
+        if (d == null) Profiles.Add(NewDefault()); else { d.Name = "Default"; d.InApps = false; d.Apps = d.Title = ""; }
     }
     public static Config Load(string path) {
         if (!File.Exists(path)) return Starter();
@@ -342,6 +358,7 @@ class Config {
                 } else if (prof != null) {
                     if (k == "name") prof.Name = v; else if (k == "title") prof.Title = v;
                     else if (k == "apps") { prof.Apps = v; prof.InApps = !Profile.Blank(v); }
+                    else if (k == "default") prof.IsDefault = v == "1";
                 } else global[k] = v;
             } catch (Exception) { }
         }
@@ -361,6 +378,9 @@ class Config {
             }
             z.When = ""; p.Zones.Add(z);
         }
+        string ver; int n;
+        if (!global.TryGetValue("version", out ver) || !int.TryParse(ver, out n) || n < 8) c.Upgrade();
+        c.OneDefault();
         return c;
     }
     // A value that is missing or unreadable keeps the default; one out of range is clamped.
@@ -384,14 +404,14 @@ class Config {
         Whole(global, "logdays", 1, 90, ref LogDays);
     }
     public string Text() {
-        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=7\r\n");
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=8\r\n");
         for (int f = 1; f <= 4; f++) s.Append("tapms" + f + "=" + Of(f).Tap + "\r\n");
         for (int f = 1; f <= 4; f++) s.Append("swipemin" + f + "=" + P(Of(f).Swipe) + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("rollms" + f + "=" + Of(f).Roll + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("spacing" + f + "=" + P(Of(f).Spacing) + "\r\n");
         s.Append("log=" + (Log ? "1" : "0") + "\r\nlogdays=" + LogDays + "\r\n");
         foreach (Profile p in Profiles) {
-            s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n");
+            s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n" + (p.IsDefault ? "default=1\r\n" : ""));
             foreach (Zone z in p.Zones) {
                 s.Append("\r\n[zone]\r\nname=" + z.Name + "\r\nrect=" + P(z.L) + "," + P(z.T) + "," + P(z.R) + "," + P(z.B) + "\r\n");
                 if (z.Override.Count > 0) { List<string> o = new List<string>(z.Override); o.Sort(StringComparer.Ordinal); s.Append("override=" + string.Join(",", o.ToArray()) + "\r\n"); }
@@ -405,7 +425,8 @@ class Config {
         if (File.Exists(path)) {
             string v = "";
             foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
-            if (v != "7") File.Copy(path, Path.ChangeExtension(path, v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
+            int n;
+            if (!int.TryParse(v, out n) || n < 8) File.Copy(path, Path.ChangeExtension(path, v == "7" ? ".v7.ini" : v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
         }
         // Swapped in whole: a crash on the way leaves the old file, not half a new one.
         string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
@@ -2533,8 +2554,8 @@ class SettingsForm : Form {
         profs.MouseMove += delegate(object s, MouseEventArgs e) { SideTip(profs.IndexFromPoint(e.Location)); };
         tunelink.LinkClicked += delegate { Page(true); };
         toggle.Click += delegate { Settings(!settingsOpen); };
-        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Page(false); Settings(true); Dirty(); };
-        pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; cfg.Profiles.Add(p); Show(cfg.Profiles.Count - 1); Dirty(); };
+        padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Insert(0, p); Show(0); Page(false); Settings(true); Dirty(); };
+        pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; p.IsDefault = false; cfg.Profiles.Insert(pi + 1, p); Show(pi + 1); Dirty(); };
         pdel.Click += delegate {
             if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
@@ -3460,10 +3481,10 @@ class App : Form {
         Expect(s, "diagonal zone holds the pointer", Of(Full(0, "1-upleft")).HasSwipe(1, .5f, .5f, any).ToString(), "True");
 
         Profile wide = Full(0, "1-upright=d"), narrow = Full(0, "1-right=s"); narrow.Title = "t";
-        Expect(s, "specific straight beats general diagonal", Run(Of(wide, narrow), .4f, .6f, .6f, .42f, 200, 1), "1-right s");
+        Expect(s, "higher straight beats lower diagonal", Run(Of(narrow, wide), .4f, .6f, .6f, .42f, 200, 1), "1-right s");
         wide = Full(0, "1-right=s"); narrow = Full(0, "1-upright=d"); narrow.Title = "t";
-        Expect(s, "specific diagonal beats general straight", Run(Of(wide, narrow), .4f, .6f, .6f, .42f, 200, 1), "1-upright d");
-        string id; Of(wide, narrow).Resolve(new string[] { "1-upright", "1-right" }, .5f, .5f, delegate(Profile p) { return p != narrow; }, out id);
+        Expect(s, "higher diagonal beats lower straight", Run(Of(narrow, wide), .4f, .6f, .6f, .42f, 200, 1), "1-upright d");
+        string id; Of(narrow, wide).Resolve(new string[] { "1-upright", "1-right" }, .5f, .5f, delegate(Profile p) { return p != narrow; }, out id);
         Expect(s, "inactive profile is skipped", id, "1-right");
 
         Config dh = Of(Full(0, "1-double", "1-hold"));
@@ -3963,7 +3984,7 @@ class App : Form {
         Expect(s, "version 4 keys after saving", Sent(Config.Load(tmp).Profiles[0].Zones[0]), want);
         Expect(s, "version 4 file is copied first", File.Exists(v4) && File.ReadAllText(v4) == old ? "v4" : "wrong", "v4");
         File.Delete(v4); c.Save(tmp);
-        Expect(s, "version 7 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 8 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
         string v5 = Path.ChangeExtension(tmp, ".v5.ini"), older = head.Replace("version=4", "version=5") + "2-tap=a\r\n";
         File.WriteAllText(tmp, older); c.Save(tmp);
         Expect(s, "version 5 file is copied first", File.Exists(v5) && File.ReadAllText(v5) == older ? "v5" : "wrong", "v5");
@@ -4028,16 +4049,76 @@ class App : Form {
         string old = "# x\r\nversion=3\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=version=2\r\napps=firefox\r\ntitle=\r\n\r\n[zone]\r\nname=Z\r\nrect=0,70,25,100\r\n1-tap=<\r\n3-down=Win+d\r\n";
         File.WriteAllText(tmp, old); Config c = Config.Load(tmp); c.Save(tmp);
         Expect(s, "version 3 file is copied", File.Exists(v3) && File.ReadAllText(v3) == old && !File.Exists(v2) ? "v3" : "wrong", "v3");
-        Expect(s, "saved as version 7", Array.IndexOf(File.ReadAllLines(tmp), "version=7") >= 0 ? "7" : "other", "7");
+        Expect(s, "saved as version 8", Array.IndexOf(File.ReadAllLines(tmp), "version=8") >= 0 ? "8" : "other", "8");
         Expect(s, "version 3 settings reload the same", Config.Load(tmp).Text() == c.Text() && c.Text().Contains("1-tap=<\r\n3-down=Win+d\r\n") ? "same" : "different", "same");
         File.Delete(v3); c.Save(tmp);
-        Expect(s, "version 7 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 8 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
         File.WriteAllText(tmp, "[zone]\r\nname=version=3\r\nrect=0,0,100,100\r\n1-tap=x\r\n"); c.Save(tmp);
         Expect(s, "file without a version is copied as version 2", File.Exists(v2) && !File.Exists(v3) ? "v2" : "wrong", "v2");
         File.WriteAllText(tmp, "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n4-upleft=a\r\n1-edgetop=b\r\n2-edgetop=c\r\n5-tap=d\r\n1-nope=e\r\n2-hold=f\r\n1-double=g\r\n");
         Expect(s, "gestures loaded", string.Join(" ", new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Act.Keys).ToArray()), "1-double 1-edgetop 2-hold 4-upleft");
         File.Delete(tmp); File.Delete(v2); File.Delete(v3); File.Delete(v4);
         CheckLimitFiles(s, tmp);
+        CheckPriority(s, tmp);
+    }
+    // A profile section; its one zone covers the pad and types its name's tag on a one-finger tap.
+    static string Section(string name, string apps, string title, string tag) {
+        return "[profile]\r\nname=" + name + "\r\napps=" + apps + "\r\ntitle=" + title + "\r\n" + (tag.Length == 0 ? "" : "[zone]\r\nrect=0,0,100,100\r\n1-tap=text:" + tag + "\r\n");
+    }
+    static string Marked(string section) { return section.Replace("[profile]\r\n", "[profile]\r\ndefault=1\r\n"); }
+    static string Names(Config c) {
+        List<string> r = new List<string>();
+        foreach (Profile p in c.Profiles) r.Add(p.Name + (p.IsDefault ? "*" : ""));
+        return string.Join(" ", r.ToArray());
+    }
+    static string Winner(Config c, string id, string title, string app) {
+        Zone z = c.Find(id, .5f, .5f, delegate(Profile p) { return p.Matches(title, app); });
+        return z == null ? "none" : z.Act[id].Value;
+    }
+    static void CheckPriority(StringBuilder s, string tmp) {
+        string v7 = Path.ChangeExtension(tmp, ".v7.ini"); File.Delete(v7);
+        string old = "version=7\r\n" + Section("all", "", "", "all") + Section("app1", "firefox", "", "app1") + Section("both1", "firefox", "Gmail", "both1")
+            + Section("title1", "", "Gmail", "title1") + Section("app2", "firefox;chrome", "", "app2") + Section("title2", "", "News", "title2")
+            + Section("both2", "firefox", "Gmail", "both2") + Section("all2", "", "", "all2");
+        Config c = Loaded(tmp, old);
+        Expect(s, "version 7 order is kept as list order", Names(c), "both1 both2 title1 title2 app1 app2 Default* all2");
+        // What the most-specific-first rule of version 7 picked.
+        string[,] wins = { { "Gmail", "firefox", "both1" }, { "Gmail", "chrome", "title1" }, { "News", "firefox", "title2" }, { "x", "firefox", "app1" }, { "x", "chrome", "app2" }, { "x", "notepad", "all" } };
+        for (int i = 0; i < wins.GetLength(0); i++) Expect(s, "same winner after upgrade: " + wins[i, 0] + " " + wins[i, 1], Winner(c, "1-tap", wins[i, 0], wins[i, 1]), wins[i, 2]);
+        c.Save(tmp);
+        Expect(s, "version 7 file is copied first", File.Exists(v7) && File.ReadAllText(v7) == old ? "v7" : "wrong", "v7");
+        File.Delete(v7); Config back = Config.Load(tmp); back.Save(tmp);
+        Expect(s, "loading again changes nothing", back.Text() == c.Text() && File.ReadAllText(tmp) == c.Text() ? "same" : "different", "same");
+        Expect(s, "version 7 copy is written once", File.Exists(v7) ? "again" : "once", "once");
+
+        const string v8 = "version=8\r\n";
+        c = Loaded(tmp, v8 + Marked(Section("Default", "", "", "def")) + "1-double=text:only\r\n" + Section("app", "firefox", "Gmail", "app"));
+        Expect(s, "version 8 is not sorted", Names(c), "Default* app");
+        Expect(s, "order wins, Default on top", Winner(c, "1-tap", "Gmail", "firefox"), "def");
+        c.Profiles.Reverse();
+        Expect(s, "order wins, Default below", Winner(c, "1-tap", "Gmail", "firefox") + " " + Winner(c, "1-tap", "x", "notepad"), "app def");
+        Zone top = c.Profiles[0].Zones[0]; string tag = Winner(c, "1-double", "Gmail", "firefox");
+        Expect(s, "an unset gesture falls through", top.Act.ContainsKey("1-double") + " " + tag, "False only");
+
+        string[,] cases = {
+            { "named Default beats the first everywhere", "version=7\r\n" + Section("A", "", "", "") + Section("dEfAuLt", "", "", "") + Section("B", "x", "", ""), "B A Default*" },
+            { "the first everywhere is renamed", "version=7\r\n" + Section("A", "x", "", "") + Section("B", "", "", "") + Section("C", "", "", ""), "A Default* C" },
+            { "no everywhere profile", "version=7\r\n" + Section("Default", "x", "", "") + Section("B", "", "t", ""), "B Default Default*" },
+            { "an empty file", "", "Default*" },
+            { "the first mark wins", v8 + Section("A", "", "", "") + Marked(Section("B", "", "", "")) + Marked(Section("C", "", "", "")), "A Default* C" },
+            { "no mark", v8 + Section("Default", "", "", "") + Section("B", "x", "", ""), "Default B Default*" },
+            { "apps and title on Default are ignored", v8 + Marked(Section("Mine", "x", "t", "")) + Section("B", "x", "", ""), "Default* B" } };
+        for (int i = 0; i < cases.GetLength(0); i++) {
+            c = Loaded(tmp, cases[i, 1]);
+            Expect(s, cases[i, 0], Names(c), cases[i, 2]);
+            Profile d = c.Profiles.Find(delegate(Profile p) { return p.IsDefault; });
+            Expect(s, cases[i, 0] + ": Default fits everywhere", d.InApps + "|" + d.Apps + "|" + d.Title, "False||");
+            c.Save(tmp);
+            Expect(s, cases[i, 0] + ": survives save and load", Names(Config.Load(tmp)), cases[i, 2]);
+        }
+        File.Delete(tmp);
+        Expect(s, "no file: the starter ends with Default", Names(Config.Load(tmp)), "YouTube Default*");
+        File.Delete(tmp); File.Delete(v7); File.Delete(Path.ChangeExtension(tmp, ".v2.ini"));
     }
     // Every limit and log setting, rows one to four.
     static string Kept(Config c) {
@@ -4064,7 +4145,7 @@ class App : Form {
         c.Save(tmp);
         Expect(s, "version 6 file is copied first", File.Exists(v6) && Convert.ToBase64String(File.ReadAllBytes(v6)) == Convert.ToBase64String(before) ? "v6" : "wrong", "v6");
         Expect(s, "only numbered keys are written", File.ReadAllText(tmp).Contains("\ntapms=") || File.ReadAllText(tmp).Contains("\nswipemin=") ? "old" : "numbered", "numbered");
-        Expect(s, "a numbered key beats the old one in either order", Kept(Loaded(tmp, "version=7\r\ntapms2=400\r\ntapms=300\r\nswipemin=9\r\nswipemin3=12\r\n")),
+        Expect(s, "a numbered key beats the old one in either order", Kept(Loaded(tmp, "version=8\r\ntapms2=400\r\ntapms=300\r\nswipemin=9\r\nswipemin3=12\r\n")),
             "300/0/0/9 400/25/0/9 300/40/0/12 300/70/0/9 log True 7");
         c = new Config();
         for (int f = 1; f <= 4; f++) { Limits l = c.Of(f); l.Tap = 200 + f * 10; l.Swipe = (5 + f) / 100f; if (f > 1) { l.Roll = 20 + f; l.Spacing = (10 + f) / 100f; } }
@@ -4215,9 +4296,9 @@ class App : Form {
             Expect(s, f + " finger down", Run(k, .5f, .75f, .5f, .95f, 200, f), f + "-down x");
         }
         Expect(s, "outside every zone", Run(k, .5f, .3f, .5f, .3f, 120, 1), "1-tap"); Expect(s, "slow move", Run(k, .5f, .85f, .7f, .85f, 900, 1), "none"); Expect(s, "long touch", Run(k, .5f, .85f, .5f, .85f, 900, 1), "none");
-        Config pc = new Config(); string[,] defs = { { "", "", "everywhere" }, { "firefox.exe; chrome", "", "firefox" }, { "firefox", "Gmail", "gmail" }, { "firefox", "YouTube", "youtube" } };
+        Config pc = new Config(); string[,] defs = { { "firefox", "Gmail", "gmail" }, { "firefox", "YouTube", "youtube" }, { "firefox.exe; chrome", "", "firefox" }, { "", "", "everywhere" } };
         for (int i = 0; i < 4; i++) {
-            Profile p = new Profile(); p.Apps = defs[i, 0]; p.InApps = p.Apps.Length > 0; p.Title = defs[i, 1]; Zone z = new Zone(); z.R = z.B = 1; z.Act["1-tap"] = Deed.Key(defs[i, 2]); if (i == 0) z.Act["2-tap"] = Deed.Key("fallback"); p.Zones.Add(z); pc.Profiles.Add(p);
+            Profile p = new Profile(); p.Apps = defs[i, 0]; p.InApps = p.Apps.Length > 0; p.Title = defs[i, 1]; Zone z = new Zone(); z.R = z.B = 1; z.Act["1-tap"] = Deed.Key(defs[i, 2]); if (i == 3) z.Act["2-tap"] = Deed.Key("fallback"); p.Zones.Add(z); pc.Profiles.Add(p);
         }
         string[,] wins = { { "Inbox - Gmail - Mozilla Firefox", "firefox", "gmail" }, { "Cats - YouTube - Mozilla Firefox", "Firefox", "youtube" }, { "News - Mozilla Firefox", "firefox", "firefox" }, { "Cats - YouTube - Google Chrome", "chrome", "firefox" }, { "Untitled - Notepad", "notepad", "everywhere" } };
         for (int i = 0; i < 5; i++) { string wt = wins[i, 0], wa = wins[i, 1]; Expect(s, "profile for " + wt, pc.Find("1-tap", .5f, .5f, delegate(Profile p) { return p.Matches(wt, wa); }).Act["1-tap"].Value, wins[i, 2]); }
