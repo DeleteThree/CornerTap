@@ -742,7 +742,7 @@ class Runner {
 
 // Turns finger positions (0..1) into gestures. No Windows calls, so it can be self-tested.
 class Recognizer {
-    public const int SwipeMs = 500, HoldMs = 500; const float Tall = 1.4f; // the pad is wider than tall
+    public const int SwipeMs = 500, HoldMs = 500; public const float Tall = 1.4f; // the pad is wider than tall
     public Dictionary<int, Pt> Active = new Dictionary<int, Pt>();
     public Point Cursor0; public int MaxFingers; public long Start; public float SX, SY, LX, LY; bool moved;
     public const int QuietMs = 500, StaleMs = 2000; long seen, heldAt; // the last report, and when the hold fired
@@ -788,7 +788,13 @@ class Recognizer {
     // A popup takes the touch: it triggers nothing more, even after the popup has closed. The block
     // of a hold that opened it stays until the lift.
     public bool Used { get; private set; }
-    public void UseUp() { Used = true; }
+    public void UseUp() { Used = true; scrolled = false; }
+    // A scroll takes the touch too, but only until another finger lands: then it is judged again.
+    bool scrolled;
+    public void Scroll() { Used = scrolled = true; }
+    public bool Lifted { get { return lifted; } }
+    public bool Palm { get { return palm; } }
+    public long Seen { get { return seen; } } // the last report
     // Before a report: forgets fingers whose lift report never came. True if there were any.
     // A pad can also stop reporting a finger that rests still, so they are remembered: a report
     // from the same contact near the same place carries on the old touch, used up as it was.
@@ -800,17 +806,17 @@ class Recognizer {
     Dictionary<int, Pt> gone; bool goneHeld;
     public void Update(int id, bool down, float x, float y, long now, bool isPalm = false) {
         seen = now;
-        if (!down) { if (gone != null) gone.Remove(id); if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) { gone = null; ended = now; } } return; }
+        if (!down) { if (gone != null && gone.Remove(id)) lifted = true; if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) { gone = null; ended = now; } } return; }
         Pt old; bool back = gone != null && gone.TryGetValue(id, out old) && Math.Abs(x - old.X) <= 0.04f && Math.Abs(y - old.Y) <= 0.05f;
         if (back) { gone.Remove(id); if (Active.Count == 0) Held = goneHeld; }
-        else if (Active.Count == 0) { MaxFingers = 0; landX.Clear(); landY.Clear(); landT.Clear(); Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = false; }
+        else if (Active.Count == 0) { MaxFingers = 0; landX.Clear(); landY.Clear(); landT.Clear(); Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = scrolled = false; }
         if (isPalm) palm = true;
         Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; if (!back) { landed = now; if (landX.Count == 0) firstLanded = now; landX.Add(x); landY.Add(y); landT.Add(now); } }
         p.X = x; p.Y = y;
         if (Active.Count < MaxFingers) return;
         float cx = 0, cy = 0; foreach (Pt q in Active.Values) { cx += q.X; cy += q.Y; }
         LX = cx / Active.Count; LY = cy / Active.Count;
-        if (Active.Count > MaxFingers) { MaxFingers = Active.Count; SX = LX; SY = LY; moved = false; }
+        if (Active.Count > MaxFingers) { MaxFingers = Active.Count; SX = LX; SY = LY; moved = false; if (scrolled) Used = scrolled = false; }
         if (Math.Abs(LX - SX) > 0.04f || Math.Abs(LY - SY) > 0.05f) moved = true;
     }
     // True while this touch could still become a swipe with this many fingers.
@@ -916,6 +922,94 @@ class ButtonHold {
         Release("real button press");
         if (passed && pressed == button) pending = false;
     }
+}
+
+// The wheel follows the fingers of a straight swipe set to Scroll, and coasts after the lift.
+// No Windows calls, so it can be self-tested.
+class Scroller {
+    const int SilenceMs = 10000, SampleMs = 80, RestMs = 50;
+    const float Aspect = 1.6f, Start = 0.012f, Beside = 0.03f; // distances in pad heights
+    const double CoastFrom = 200, CoastTo = 40; // wheel units a second
+    struct Sample { public long At; public double Units; }
+    public event Action<int, bool> Wheel; // units, sideways
+    public bool Active { get; private set; } // following the fingers
+    public bool Coasting { get; private set; }
+    public Recognizer Owner { get { return owner; } }
+    Recognizer owner; long start; int fingers; string said; // fingers: the count already decided for, or 0
+    bool sideways; int speed, coast; float x, y; double carry, velocity; long moved, stepped;
+    readonly Queue<Sample> recent = new Queue<Sample>();
+
+    // After each report has been applied. refuse gives why nothing may start now, or null.
+    public void Update(Recognizer q, long now, Config cfg, Func<Profile, bool> ok, Func<string> refuse) {
+        if (q != owner || q.Start != start) {
+            if (Active && q != owner) return; // another pad does not end a scroll
+            Stop(); owner = q; start = q.Start; fingers = 0; said = null;
+        }
+        if (fingers > 0 && q.MaxFingers > fingers) { Stop(); fingers = 0; said = null; }
+        if (Active) { if (q.Lifted) Lift(now); else Follow(now); }
+        else if (fingers != q.MaxFingers) Decide(q, now, cfg, ok, refuse);
+    }
+    void Decide(Recognizer q, long now, Config cfg, Func<Profile, bool> ok, Func<string> refuse) {
+        int n = q.MaxFingers;
+        if (q.Used || q.Held || q.Lifted || q.Palm || n < 2 || n > 4 || q.Active.Count != n) return;
+        // Direction and angle as the swipe judged at lift has them; distance in pad heights.
+        float dx = q.LX - q.SX, dy = (q.LY - q.SY) / Recognizer.Tall, ax = Math.Abs(dx), ay = Math.Abs(dy);
+        float far = Math.Max(ax * Aspect, Math.Abs(q.LY - q.SY));
+        if (far < Start) return;
+        bool across = ax > ay;
+        string up = dy > 0 ? "down" : "up", left = dx > 0 ? "right" : "left";
+        string straight = n + "-" + (across ? left : up), diagonal = n + "-" + up + left;
+        string id; bool beside = cfg.Resolve(new string[] { n + "-" + (across ? "up" + left : up + "left") }, q.SX, q.SY, ok, out id) != null
+            || cfg.Resolve(new string[] { n + "-" + (across ? "down" + left : up + "right") }, q.SX, q.SY, ok, out id) != null;
+        if (beside && far < Beside) return;
+        fingers = n;
+        bool slanted = Math.Min(ax, ay) >= Math.Max(ax, ay) * 0.41421356f;
+        if (beside && slanted && cfg.Resolve(new string[] { diagonal }, q.SX, q.SY, ok, out id) != null) return;
+        Zone z = cfg.Resolve(slanted ? new string[] { diagonal, straight } : new string[] { straight }, q.SX, q.SY, ok, out id);
+        if (z == null || z.Act[id].Type != DeedType.Scroll) return;
+        string no = refuse == null ? null : refuse();
+        q.Scroll();
+        if (no != null) { said = id + ", " + no; return; }
+        Profile p = cfg.Profiles.Find(delegate(Profile a) { return a.Zones.Contains(z); });
+        said = id + ", profile " + (p == null ? "?" : p.Name) + ", ran " + DeedType.Scroll;
+        Active = true; sideways = across; speed = z.Act[id].Speed; coast = z.Act[id].Coast;
+        x = q.SX; y = q.SY; carry = 0; moved = now; recent.Clear();
+        Follow(now);
+    }
+    // Content follows the fingers: down is a positive wheel, right is a negative horizontal wheel.
+    void Follow(long now) {
+        double units = (sideways ? -(owner.LX - x) * Aspect : owner.LY - y) * (double)speed;
+        x = owner.LX; y = owner.LY;
+        recent.Enqueue(new Sample { At = now, Units = units }); Trim(now);
+        if (units == 0) return;
+        moved = now; Emit(units);
+    }
+    void Trim(long now) { while (recent.Count > 0 && now - recent.Peek().At > SampleMs) recent.Dequeue(); }
+    void Lift(long now) {
+        Active = false; Trim(now);
+        // One sample alone gives no speed.
+        if (coast <= 0 || recent.Count < 2 || now - moved >= RestMs) return;
+        double total = 0; foreach (Sample a in recent) total += a.Units;
+        velocity = total * 1000 / Math.Max(16, now - recent.Peek().At);
+        stepped = now; Coasting = Math.Abs(velocity) > CoastFrom;
+    }
+    // The next coasting step. False when the coast is over.
+    public bool Coast(long now) {
+        if (!Coasting) return false;
+        long dt = now - stepped; stepped = now;
+        velocity *= Math.Exp(-(double)dt / coast);
+        if (Math.Abs(velocity) < CoastTo) Coasting = false;
+        else Emit(velocity * dt / 1000);
+        return Coasting;
+    }
+    void Emit(double units) {
+        carry += units; int whole = (int)carry; if (whole == 0) return;
+        carry -= whole; if (Wheel != null) Wheel(whole, sideways);
+    }
+    public void Tick(long now) { if ((Active || Coasting) && now - owner.Seen >= SilenceMs) Stop(); }
+    public void Stop() { Active = Coasting = false; }
+    // How the log line of this touch ends, or null if it did not try to scroll.
+    public string Said(Recognizer q) { return q == owner && q.Start == start ? said : null; }
 }
 
 // Decides which mouse clicks to block. After a zone tap, every click start is blocked until the
@@ -4780,6 +4874,7 @@ class App : Form {
         CheckEditor(s);
         CheckMouseSettings(s, outPath);
         CheckScrollConfig(s, outPath);
+        CheckScroll(s);
         CheckTheme(s);
         CheckPicture(s);
         CheckRows(s);
@@ -5821,6 +5916,105 @@ class App : Form {
         Zone three = new Zone(); three.R = three.B = 1; three.Act["3-up"] = Made(DeedType.Scroll, ""); Profile tp = new Profile(); tp.Zones.Add(three); Config t = Of(tp);
         Expect(s, "a scroll counts as a swipe", three.HasSwipe(3) + " " + three.HoldsPointer(3, .5f, .5f) + " " + t.HasSwipe(3, .5f, .5f, delegate { return true; }), "True True True");
         File.Delete(tmp); File.Delete(v8);
+    }
+    // A zone from the top of the pad down to b. Each action is "id" for a scroll at this speed, or "id=keys".
+    static Zone Pane(float b, int speed, string acts) {
+        Zone z = new Zone(); z.R = 1; z.B = b;
+        foreach (string a in acts.Split(' ')) {
+            string[] v = a.Split('='); Deed d = v.Length > 1 ? Deed.Key(v[1]) : Made(DeedType.Scroll, ""); d.Speed = speed; z.Act[v[0]] = d;
+        }
+        return z;
+    }
+    static Config Panes(params Zone[] zones) { Profile p = new Profile(); p.Name = "Default"; p.Zones.AddRange(zones); return Of(p); }
+    static void CheckScroll(StringBuilder s) {
+        Scroller sc = null; Recognizer q = null; Config c = null; long t = 0; int v = 0, h = 0; string no = null;
+        Func<Profile, bool> ok = delegate { return true; };
+        Action start = delegate {
+            sc = new Scroller(); sc.Wheel += delegate(int units, bool sideways) { if (sideways) h += units; else v += units; };
+            q = new Recognizer(); t = 0; v = h = 0; no = null;
+        };
+        // One report with these fingers side by side, applied as the app does it.
+        Action<float, float, int[]> report = delegate(float x, float y, int[] ids) {
+            q.Expire(t); foreach (int i in ids) q.Update(i, true, x + i * .06f, y, t);
+            sc.Update(q, t, c, ok, delegate { return no; });
+        };
+        int[] one = { 0 }, two = { 0, 1 }, three = { 0, 1, 2 };
+        Action<float, float> move = delegate(float x, float y) { t += 8; report(x, y, two); };
+        Action<int> lift = delegate(int id) { t += 8; q.Update(id, false, 0, 0, t); sc.Update(q, t, c, ok, delegate { return no; }); };
+        Action<float, float> begin = delegate(float x, float y) { start(); report(x, y, two); };
+        Func<string> wheel = delegate { return v + " " + h; };
+        Func<string> finish = delegate { string[] g = q.Finish(t, c); return g == null ? "none" : g[0]; };
+        Func<int> coasted = delegate { int before = v; for (int i = 0; i < 2000 && sc.Coast(t += 8); i++) { } return v - before; };
+
+        c = Panes(Pane(1, 1000, "2-up 2-down 2-left 2-right"));
+        string got = "";
+        begin(.4f, .75f); move(.4f, .25f); got += wheel();
+        begin(.4f, .25f); move(.4f, .75f); got += " / " + wheel();
+        begin(.75f, .5f); move(.25f, .5f); got += " / " + wheel();
+        begin(.25f, .5f); move(.75f, .5f); got += " / " + wheel();
+        Expect(s, "wheel follows the fingers in all four directions", got, "-500 0 / 500 0 / 0 799 / 0 -799"); // 800 less float error, the last unit still carried
+        begin(.4f, .75f); move(.4f, .625f); move(.7f, .5f); Expect(s, "a scroll keeps its axis", wheel(), "-250 0");
+        begin(.4f, .25f); for (int i = 1; i <= 512; i++) move(.4f, .25f + i / 2048f);
+        Expect(s, "fractions of slow movement are carried", wheel(), "250 0");
+
+        c = Panes(Pane(.5f, 1000, "2-up"), Pane(1, 2000, "2-up 2-down"));
+        begin(.4f, .25f); move(.4f, .125f); got = wheel(); begin(.4f, .25f); move(.4f, .375f);
+        Expect(s, "the upper zone scrolls, its unset row falls through", got + " / " + wheel(), "-125 0 / 250 0");
+        c = Panes(Pane(1, 1000, "2-up 2-upright=x"));
+        begin(.4f, .75f); move(.48f, .625f); move(.48f, .25f);
+        Expect(s, "a set diagonal blocks, also if straightened later", wheel() + " " + q.Used, "0 0 False");
+        c = Panes(Pane(1, 1000, "2-up"));
+        begin(.4f, .75f); move(.48f, .625f); Expect(s, "an empty diagonal falls back to straight", wheel(), "-125 0");
+        c = Panes(Pane(1, 1000, "2-up 2-upright=x"));
+        begin(.4f, .75f); move(.4f, .625f); move(.6f, .5f); lift(0); lift(1);
+        Expect(s, "no diagonal once scrolling", wheel() + " " + finish(), "-250 0 none");
+        c.Locked = delegate(string g) { return g == "2-up"; };
+        begin(.4f, .75f); move(.4f, .5f); Expect(s, "a locked row does not scroll", wheel(), "0 0");
+        c = Panes(Pane(1, 1000, "2-up")); Profile app = new Profile(); app.Zones.Add(Pane(1, 2000, "2-up")); c.Profiles.Insert(0, app);
+        begin(.4f, .75f); move(.4f, .5f); got = wheel(); ok = delegate(Profile p) { return p != app; }; begin(.4f, .75f); move(.4f, .5f); ok = delegate { return true; };
+        Expect(s, "an app profile is asked before Default", got + " / " + wheel(), "-500 0 / -250 0");
+        got = "";
+        foreach (string acts in new string[] { "2-up", "2-up 2-downleft=x", "2-up 2-upleft=x", "2-up 2-upright=x" }) {
+            c = Panes(Pane(1, 1000, acts)); begin(.4f, .5f); move(.4f, .48f); got += (v != 0) + " "; move(.4f, .46f); got += (v != 0) + ", ";
+        }
+        Expect(s, "3% only beside a set diagonal", got, "True True, True True, False True, False True, ");
+
+        c = Panes(Pane(1, 1000, "2-up 2-left=x 2-hold=x"));
+        begin(.4f, .75f); move(.4f, .5f); t += 700; bool held = q.HoldDue(t); report(.4f, .5f, two); lift(0); lift(1);
+        Expect(s, "a scroll runs nothing else", held + " " + finish() + " " + sc.Said(q), "False none 2-up, profile Default, ran Scroll");
+        begin(.4f, .5f); lift(0); lift(1); got = wheel() + " " + finish() + " " + (sc.Said(q) ?? "-");
+        begin(.4f, .5f); t = 600; got += " / " + q.HoldDue(t); move(.4f, .25f); got += " " + wheel();
+        begin(.4f, .5f); move(.25f, .5f); lift(0); lift(1); got += " / " + wheel() + " " + finish();
+        Expect(s, "tap, hold and key swipe send no wheel", got, "0 0 2-tap - / True 0 0 / 0 0 2-left");
+        begin(.4f, .5f); move(.4f, .25f); move(.4f, .75f); got = wheel(); lift(0); lift(1);
+        Expect(s, "reversing runs no opposite row", got + " " + finish(), "250 0 none");
+
+        c = Panes(Pane(1, 1000, "2-up 3-up=x"));
+        begin(.4f, .75f); move(.4f, .625f); t += 8; report(.4f, .625f, three); got = sc.Active + " " + sc.Coasting + " " + q.Used;
+        t += 8; report(.4f, .5f, three); lift(0); lift(1); lift(2);
+        Expect(s, "a third finger ends the scroll and is judged again", got + " " + wheel() + " " + finish() + " " + (sc.Said(q) ?? "-"), "False False False -125 0 3-up -");
+        c = Panes(Pane(1, 1000, "2-up"), Pane(1, 1000, "3-up")); c.Profiles[0].Zones[1].Act["3-up"].Speed = 2000;
+        begin(.4f, .75f); move(.4f, .625f); t += 8; report(.4f, .625f, three); t += 8; report(.4f, .5f, three);
+        Expect(s, "a third finger can scroll with its own speed", wheel() + " " + sc.Said(q), "-375 0 3-up, profile Default, ran Scroll");
+        begin(.4f, .75f); move(.4f, .625f); lift(1); got = sc.Active + " " + sc.Coasting; t += 8; report(.4f, .25f, one); t += 8; report(.4f, .25f, two); t += 8; report(.4f, .125f, two);
+        Expect(s, "one finger lifting ends it for good", got + " " + sc.Active + " " + wheel(), "False False False -125 0");
+        begin(.4f, .75f); move(.4f, .625f); t += 3000; q.Expire(t); report(.4f, .625f, one); got = sc.Active + " " + wheel(); report(.4f, .625f, two); t += 8; report(.4f, .5f, two);
+        Expect(s, "resting fingers carry on after a silence", got + " / " + sc.Active + " " + wheel(), "True -125 0 / True -250 0");
+
+        c = Panes(Pane(1, 1000, "2-up"));
+        Action flick = delegate { begin(.4f, .75f); for (int i = 1; i <= 6; i++) move(.4f, .75f - i * .03f); };
+        flick(); lift(0); lift(1); got = sc.Coasting.ToString(); int more = coasted();
+        Expect(s, "a flick coasts on the same way and stops", got + " " + (more < -100) + " " + sc.Coasting, "True True False");
+        flick(); t += 60; lift(0); Expect(s, "no coast after a rest", sc.Coasting + " " + coasted(), "False 0");
+        c.Profiles[0].Zones[0].Act["2-up"].Coast = 0; flick(); lift(0); Expect(s, "no coast at 0", sc.Coasting + " " + coasted(), "False 0");
+        c.Profiles[0].Zones[0].Act["2-up"].Coast = 325;
+        flick(); lift(0); sc.Stop(); Expect(s, "nothing coasts after a stop", sc.Coasting + " " + coasted(), "False 0");
+        flick(); sc.Stop(); got = wheel(); move(.4f, .25f); Expect(s, "a stopped scroll does not resume", sc.Active + " " + (wheel() == got), "False True");
+        flick(); sc.Tick(t + 9999); got = sc.Active.ToString(); sc.Tick(t + 10000); string ended = wheel(); move(.4f, .25f);
+        Expect(s, "10 s of silence ends a scroll", got + " " + sc.Active + " " + (wheel() == ended), "True False True");
+        flick(); lift(0); lift(1); t += 8; report(.4f, .5f, one); Expect(s, "a new touch ends a coast", sc.Coasting + " " + coasted(), "False 0");
+        start(); no = "popup open"; report(.4f, .75f, two); move(.4f, .5f); no = null; move(.4f, .25f); lift(0); lift(1);
+        Expect(s, "a refused scroll sends nothing and says why", wheel() + " " + sc.Active + " " + finish() + " " + sc.Said(q), "0 0 False none 2-up, popup open");
     }
     static void CheckEditor(StringBuilder s) {
         Zone rolled = new Zone(); Deed scroll = Made(DeedType.Scroll, ""); scroll.Speed = 4000; scroll.Coast = 50; rolled.Act["3-up"] = scroll;
