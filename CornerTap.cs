@@ -549,6 +549,15 @@ static class KeySender {
         return string.Join(" ", r.ToArray());
     }
     public static void Type(string chunk) { Put(BuildText(chunk)); }
+    static INPUT BuildWheel(int units, bool sideways) {
+        INPUT i = new INPUT(); i.u.mi.data = unchecked((uint)units); i.u.mi.flags = sideways ? 0x1000u : 0x0800u; i.u.mi.extra = Tag; return i;
+    }
+    // For the self-check: m = mouse flags, the units, ? = not marked as ours.
+    public static string DescribeWheel(int units, bool sideways) {
+        INPUT i = BuildWheel(units, sideways);
+        return (i.type == 0 ? "m" : "k") + i.u.mi.flags + " " + unchecked((int)i.u.mi.data) + (i.u.mi.extra == Tag ? "" : "?");
+    }
+    public static void Wheel(int units, bool sideways) { List<INPUT> a = new List<INPUT>(); a.Add(BuildWheel(units, sideways)); Put(a); }
     // Turns a key press into the text stored in the settings, or null for a modifier on its own.
     public static string FromPress(Keys data) {
         Keys k = data & Keys.KeyCode; bool ctrl = (data & Keys.Control) != 0, alt = (data & Keys.Alt) != 0, shift = (data & Keys.Shift) != 0;
@@ -947,7 +956,7 @@ class Scroller {
         }
         if (fingers > 0 && q.MaxFingers > fingers) { Stop(); fingers = 0; said = null; }
         if (Active) { if (q.Lifted) Lift(now); else Follow(now); }
-        else if (fingers != q.MaxFingers) Decide(q, now, cfg, ok, refuse);
+        else if (fingers < q.MaxFingers) Decide(q, now, cfg, ok, refuse);
     }
     void Decide(Recognizer q, long now, Config cfg, Func<Profile, bool> ok, Func<string> refuse) {
         int n = q.MaxFingers;
@@ -1010,8 +1019,65 @@ class Scroller {
     }
     public void Tick(long now) { if ((Active || Coasting) && now - owner.Seen >= SilenceMs) Stop(); }
     public void Stop() { Active = Coasting = false; }
+    // Stops, and this touch starts no scroll. It is not used up, so its tap or swipe still counts.
+    public void Bar(Recognizer q) {
+        if (q != owner || q.Start != start) { owner = q; start = q.Start; said = null; }
+        Stop(); fingers = 5; // more than can be decided for
+    }
     // How the log line of this touch ends, or null if it did not try to scroll.
     public string Said(Recognizer q) { return q == owner && q.Start == start ? said : null; }
+}
+
+// The Scroller of the live app: its lock, the thread it coasts on and the wheel it sends.
+class ScrollHost {
+    [StructLayout(LayoutKind.Sequential)] struct NativeMsg { public IntPtr hwnd; public uint message; public IntPtr w, l; public uint time; public int x, y; }
+    [DllImport("user32.dll")] static extern bool PeekMessage(out NativeMsg m, IntPtr hwnd, uint min, uint max, uint remove);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+    readonly Scroller scroller = new Scroller();
+    readonly object gate = new object();
+    readonly AutoResetEvent wake = new AutoResetEvent(false);
+    // The mouse hook takes no lock, so it only reads and sets these.
+    public volatile bool Following; // a scroll follows the fingers
+    public volatile bool Halted; // stop before anything else, and send nothing until then
+    public IntPtr Window; // the one in front when the scroll started
+    public Action<Scroller> Bar; // bars the touches going on from starting a scroll
+    public Recognizer Owner { get { return scroller.Owner; } } // set on the window thread only
+
+    public ScrollHost() {
+        scroller.Wheel += delegate(int units, bool sideways) {
+            if (Halted) return;
+            if (Front.Window != Window) scroller.Stop(); else KeySender.Wheel(units, sideways);
+        };
+        Thread t = new Thread(Coast); t.IsBackground = true; t.Start();
+    }
+    // Every other call to the Scroller. The wheel is sent under the lock, so nothing is sent after a
+    // stop. Windows does not finish sending it before the mouse hook has run on the window thread,
+    // so that thread must go on running the hook while it waits for the lock.
+    public void Do(Action<Scroller> a) {
+        while (!Monitor.TryEnter(gate, 1)) { NativeMsg m; PeekMessage(out m, IntPtr.Zero, 0, 0, 0x00400000); } // sent messages only
+        try {
+            if (Halted) { Halted = false; scroller.Stop(); if (Bar != null) Bar(scroller); }
+            if (a != null) a(scroller);
+        } finally {
+            Following = scroller.Active; if (scroller.Coasting) wake.Set();
+            Monitor.Exit(gate);
+        }
+    }
+    public void Stop() { Halted = true; Do(null); }
+    void Coast() {
+        for (;;) {
+            wake.WaitOne();
+            timeBeginPeriod(1);
+            try {
+                for (bool more = true; more; ) {
+                    Thread.Sleep(8);
+                    lock (gate) more = !Halted && scroller.Coast(App.Now);
+                }
+            } catch (Exception) { lock (gate) scroller.Stop(); }
+            finally { timeEndPeriod(1); }
+        }
+    }
 }
 
 // Decides which mouse clicks to block. After a zone tap, every click start is blocked until the
@@ -1089,6 +1155,11 @@ class Sequencer {
             else if (noTap || q.MaxFingers > n || (q.MaxFingers == n && !twice.Contains(q.SX, q.SY))) Flush();
         }
         if (noTap) Release();
+    }
+    // A scroll is starting, so this touch is no tap, however little it has moved.
+    public void Scrolling(IntPtr window) {
+        if (waiting && second) { if (window != win) Drop(); else Flush(); }
+        Release();
     }
     // A touch ended; g is what it can count as, or null.
     public Outcome Result(string[] g, float x, float y, Point cursor, long now, IntPtr window) {
@@ -3048,7 +3119,7 @@ class SettingsForm : Form {
         live.Height = live.GetPreferredSize(new Size(short.MaxValue - 1, 0)).Height; // empty text: one line
         live.Text = "A\nA"; live.Height = live.GetPreferredSize(new Size(live.Width, 0)).Height;
         live.SizeChanged += delegate { TrimLive(); };
-        Live("Touch the trackpad to see your fingers here. No actions are sent while this window is in front.");
+        Live("Touch the trackpad to see your fingers here. No actions except scrolling are sent while this window is in front.");
         ready = true; SizeRows(); Lay(true); Columns(); Rows(); Warn(); MinContent();
     }
     // Under 720 wide right of the sidebar, before scaling, the gesture columns go one under the other.
@@ -3622,6 +3693,7 @@ class App : Form {
     HashSet<int> holdUps = new HashSet<int>(); // ups of the real presses blocked while a button was held
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     Runner runner = new Runner();
+    ScrollHost scroll = new ScrollHost();
     HashSet<string> taken; System.Windows.Forms.Timer look = new System.Windows.Forms.Timer(); // what Windows has
     GestureLog gestures; bool lifting; string ran; // lifting: a touch is ending, and ran takes what its own gesture did
     public static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
@@ -3637,6 +3709,7 @@ class App : Form {
             delegate(string b) { return ButtonIsDown(b); },
             delegate(string why) { gestures.Add("-> released " + hold.Button + " button: " + why); });
         live = this;
+        scroll.Bar = delegate(Scroller s) { foreach (Pad p in pads.Values) if (p.Rec.Active.Count > 0) s.Bar(p.Rec); };
         ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.FixedToolWindow; Text = "CornerTap"; Icon = AppIcon.Window;
         on = new ToolStripMenuItem("Enabled"); on.Checked = true; on.CheckOnClick = true;
         ContextMenuStrip m = new ContextMenuStrip(); m.Items.Add("Settings", null, delegate { ShowSettings(); }); m.Items.Add(on);
@@ -3677,8 +3750,11 @@ class App : Form {
             try { System.Diagnostics.Process.Start(path); } catch (Exception) { System.Diagnostics.Process.Start("notepad.exe", "\"" + path + "\""); }
         } catch (Exception x) { Msg.Show(ui, "Could not open the log: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
     }
-    // Lets go of a button a hold keeps down. Safe to call at any time.
-    static void LetGoHeld(string cause) { try { if (live != null) live.hold.Release(cause); } catch (Exception) { } }
+    // Ends a scroll and lets go of a button a hold keeps down. Safe to call at any time.
+    static void LetGoHeld(string cause) {
+        try { if (live != null) live.scroll.Stop(); } catch (Exception) { }
+        try { if (live != null) live.hold.Release(cause); } catch (Exception) { }
+    }
     static string KeyName(string button) { return button == "right" ? "RButton" : button == "middle" ? "MButton" : "LButton"; }
     // Null when it cannot be told: on the lock and UAC screens, and with an elevated window in
     // front, Windows drops the up and can report the button as up. Not for the mouse hook.
@@ -3738,6 +3814,10 @@ class App : Form {
         } else if (code >= 0) {
             int msg = (int)w; long t = Now;
             if (holdUps.Remove(msg)) return (IntPtr)1;
+            if (msg == 0x201 || msg == 0x204 || msg == 0x207 || msg == 0x20B) { // a real button ends a scroll or a coast
+                scroll.Halted = true;
+                BeginInvoke((MethodInvoker)delegate { scroll.Do(null); });
+            }
             bool swapped = GetSystemMetrics(23) != 0; // 23: SM_SWAPBUTTON
             OnHeld held = WhileHeld(msg, hold.Down, hold.Pending, swapped); // even while switched off
             if (held == OnHeld.Pass) return CallNextHookEx(hook, code, w, l);
@@ -3752,6 +3832,7 @@ class App : Form {
                 gate.Let(msg);
                 ClickedAt();
             } else if (!on.Checked) {
+            } else if (scroll.Following && !scroll.Halted && (msg == 0x200 || msg == 0x20A || msg == 0x20E)) { return (IntPtr)1;
             } else if (msg == 0x200) { foreach (Pad p in pads.Values) if (p.Rec.Holding(t) || p.Rec.MaybeSwipe(cfg, 1, t, active)) return (IntPtr)1; }
             else if (msg == 0x20A || msg == 0x20E) {
                 if (t < wheelUntil) return (IntPtr)1;
@@ -3793,6 +3874,7 @@ class App : Form {
     void ClosePopup() { if (popup != null) popup.Close(); }
     void OpenPopup(Deed d, Point at) {
         if (d.Kids.Count == 0 || runner.Busy) return;
+        scroll.Stop();
         ActionPopup p = null;
         p = new ActionPopup(d, Front.Window, delegate(Deed choice) {
             Picked(choice, p.Under, at, delegate(Point to) { SetCursorPos(to.X, to.Y); }, delegate(Deed c, IntPtr w, Point point) { runner.Start(c, w, point); });
@@ -3824,20 +3906,30 @@ class App : Form {
         for (int i = 0; i < count; i++) {
             byte[] r = new byte[size]; Buffer.BlockCopy(d, (int)hdr + 8 + i * size, r, 0, size);
             long t = Now; bool lost = p.Rec.Expire(t); // its lift report never came
-            // Fingers resting while a button is held may only have gone quiet, so that touch is not ended yet.
-            bool keep = lost && hold.Down && hold.Owner == p.Rec;
-            if (lost && !keep) Done(p.Rec, t);
+            // Fingers resting while a button is held or a scroll goes on may only have gone quiet, so that touch is not ended yet.
+            bool keep = lost && ((hold.Down && hold.Owner == p.Rec) || (scroll.Following && scroll.Owner == p.Rec));
+            if (lost && !keep) { scroll.Do(delegate(Scroller s) { s.Stop(); }); Done(p.Rec, t); }
             bool was = p.Rec.Active.Count > 0; long start = p.Rec.Start; p.Report(r, t); hold.After(p.Rec, t);
             bool same = keep && p.Rec.Start == start; // the report carries that touch on
             if (!was && !same && p.Rec.Active.Count > 0) {
                 Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c;
                 seq.Start(t, Front.Window); if (ui != null) ui.TouchStart(t); timer.Start();
                 if (popup != null) p.Rec.UseUp(); // zones pause while it is open
+                scroll.Do(delegate(Scroller s) { s.Stop(); }); // any touch ends a coast
             }
+            if (on.Checked) scroll.Do(delegate(Scroller s) { s.Update(p.Rec, t, cfg, ScrollsIn, RefuseScroll); });
             Watch(p.Rec, t);
             if ((was || same) && p.Rec.Active.Count == 0) Done(p.Rec, t);
         }
         if (ui != null) ui.Touch();
+    }
+    // Scrolling also works in CornerTap's own window, with the Default profile.
+    bool ScrollsIn(Profile p) { return Front.Mine ? p.IsDefault : active(p); }
+    // Asked when a scroll is about to start: why it may not, or null.
+    string RefuseScroll() {
+        seq.Scrolling(Front.Window); // first, as the waiting tap may open a popup or start an action
+        scroll.Window = Front.Window;
+        return popup != null ? "popup open" : hold.Down ? "mouse button held" : runner.Busy ? "another action still running" : null;
     }
     void ApplyLog() { gestures.On = cfg.Log; gestures.Days = cfg.LogDays; }
     void Done(Recognizer q, long t) {
@@ -3853,7 +3945,8 @@ class App : Form {
         string blocked = popup != null && !q.Held ? "popup open" : Front.Mine ? "CornerTap in front" : null;
         Outcome o; ran = null; lifting = true;
         try { o = seq.Result(g, q.SX, q.SY, q.Cursor0, t, Front.Window); } finally { lifting = false; }
-        if (note) gestures.Add(GestureLog.Line(q, o == Outcome.Ran ? ran : o == Outcome.Waiting ? g[0] + ", waiting for a second tap" : blocked ?? (g == null ? q.Why(t, cfg, hold) : "no action set here")));
+        string scrolled = null; scroll.Do(delegate(Scroller s) { scrolled = s.Said(q); });
+        if (note) gestures.Add(GestureLog.Line(q, scrolled ?? (o == Outcome.Ran ? ran :o == Outcome.Waiting ? g[0] + ", waiting for a second tap" : blocked ?? (g == null ? q.Why(t, cfg, hold) : "no action set here"))));
     }
     // A gesture happened. What it did ends the line of the touch going up now; a hold, or a tap that
     // waited for a second one, gets a line of its own.
@@ -3881,7 +3974,8 @@ class App : Form {
             } else q.Unhold();
         }
         seq.Tick(t, Front.Window);
-        if (!down && !seq.Waiting && !hold.Busy) timer.Stop();
+        scroll.Do(delegate(Scroller s) { s.Tick(t); });
+        if (!down && !seq.Waiting && !hold.Busy && !scroll.Following) timer.Stop();
     }
     // Does the action of this gesture. Null, or why it did not.
     string Act(string id, Zone z, Point cursor) {
@@ -4382,6 +4476,10 @@ class App : Form {
         q = Seq(Of(Full(0, "1-double=b"))); q.Run = delegate(string g, string id, Zone z, Point p) { got = GestureLog.Later(g, id, null, "no action set here"); };
         Touched(q, "1-tap", .7f, 0); q.Tick(381, w);
         Expect(s, "a delayed tap with no action of its own is still named", got, "-> 1-tap, no action set here");
+        q = Seq(c); Touched(q, "1-tap", .7f, 0); q.Start(100, w); got = log.ToString(); q.Scrolling(w); got += "|" + log; q.Scrolling(w); q.Tick(2000, w);
+        Expect(s, "a scroll starting runs a waiting tap once, at once", got + "|" + log, "|1-tap a;|1-tap a;");
+        q = Seq(only); Clicked(q, "1-tap", 0); q.Start(100, w); q.Keep(new ClickGate().Keep(0x204, Point.Empty), true); q.Scrolling(w); q.Tick(2000, w);
+        Expect(s, "a scroll starting releases kept clicks", log.ToString(), "click LButton;1-tap -;click RButton;");
     }
     static void CheckLog(StringBuilder s, string outPath) {
         Recognizer q = new Recognizer(); q.Update(0, true, .41f, .60f, 0); q.Update(1, true, .61f, .58f, 31);
@@ -6023,6 +6121,11 @@ class App : Form {
         flick(); lift(0); lift(1); t += 8; report(.4f, .5f, one); Expect(s, "a new touch ends a coast", sc.Coasting + " " + coasted(), "False 0");
         start(); no = "popup open"; report(.4f, .75f, two); move(.4f, .5f); no = null; move(.4f, .25f); lift(0); lift(1);
         Expect(s, "a refused scroll sends nothing and says why", wheel() + " " + sc.Active + " " + finish() + " " + sc.Said(q), "0 0 False none 2-up, popup open");
+        flick(); lift(0); lift(1); bool going = sc.Coast(t += 8); sc.Stop(); got = wheel();
+        Expect(s, "a stop during a coast leaves no further wheel call", going + " " + coasted() + " " + (wheel() == got), "True 0 True");
+        start(); report(.4f, .75f, two); sc.Bar(q); move(.4f, .625f); got = wheel() + " " + q.Used; lift(0); lift(1);
+        Expect(s, "a barred touch does not scroll but can still swipe", got + " " + finish() + " " + (sc.Said(q) ?? "-"), "0 0 False 2-up -");
+        Expect(s, "the wheel is marked as ours", KeySender.DescribeWheel(-120, false) + " / " + KeySender.DescribeWheel(7, true), "m2048 -120 / m4096 7");
     }
     static void CheckEditor(StringBuilder s) {
         Zone rolled = new Zone(); Deed scroll = Made(DeedType.Scroll, ""); scroll.Speed = 4000; scroll.Coast = 50; rolled.Act["3-up"] = scroll;
