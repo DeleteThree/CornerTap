@@ -1019,6 +1019,8 @@ class Scroller {
     }
     public void Tick(long now) { if ((Active || Coasting) && now - owner.Seen >= SilenceMs) Stop(); }
     public void Stop() { Active = Coasting = false; }
+    // A button press: it ends a scroll for this touch, but a touch not yet scrolling may still start.
+    public void Pressed() { if (Active) fingers = 5; Stop(); }
     // Stops, and this touch starts no scroll. It is not used up, so its tap or swipe still counts.
     public void Bar(Recognizer q) {
         if (q != owner || q.Start != start) { owner = q; start = q.Start; said = null; }
@@ -1057,14 +1059,15 @@ class ScrollHost {
     public void Do(Action<Scroller> a) {
         while (!Monitor.TryEnter(gate, 1)) { NativeMsg m; PeekMessage(out m, IntPtr.Zero, 0, 0, 0x00400000); } // sent messages only
         try {
-            if (Halted) { Halted = false; scroller.Stop(); if (Bar != null) Bar(scroller); }
+            if (Halted) { Halted = false; scroller.Pressed(); }
             if (a != null) a(scroller);
         } finally {
             Following = scroller.Active; if (scroller.Coasting) wake.Set();
             Monitor.Exit(gate);
         }
     }
-    public void Stop() { Halted = true; Do(null); }
+    // Ends everything, and no touch going on may start a scroll.
+    public void Stop() { Halted = true; Do(delegate(Scroller s) { s.Stop(); if (Bar != null) Bar(s); }); }
     void Coast() {
         for (;;) {
             wake.WaitOne();
@@ -3929,7 +3932,13 @@ class App : Form {
     string RefuseScroll() {
         seq.Scrolling(Front.Window); // first, as the waiting tap may open a popup or start an action
         scroll.Window = Front.Window;
-        return popup != null ? "popup open" : hold.Down ? "mouse button held" : runner.Busy ? "another action still running" : null;
+        bool held = hold.Down || AnyDown(delegate(int vk) { return GetAsyncKeyState(vk); });
+        return popup != null ? "popup open" : held ? "mouse button held" : runner.Busy ? "another action still running" : null;
+    }
+    // Whether a mouse button is down. A click the hook swallowed or kept never counts as down.
+    public static bool AnyDown(Func<int, short> state) {
+        foreach (int vk in new int[] { 1, 2, 4, 5, 6 }) if (state(vk) < 0) return true; // left, right, middle, X1, X2
+        return false;
     }
     void ApplyLog() { gestures.On = cfg.Log; gestures.Days = cfg.LogDays; }
     void Done(Recognizer q, long t) {
@@ -6125,6 +6134,24 @@ class App : Form {
         Expect(s, "a stop during a coast leaves no further wheel call", going + " " + coasted() + " " + (wheel() == got), "True 0 True");
         start(); report(.4f, .75f, two); sc.Bar(q); move(.4f, .625f); got = wheel() + " " + q.Used; lift(0); lift(1);
         Expect(s, "a barred touch does not scroll but can still swipe", got + " " + finish() + " " + (sc.Said(q) ?? "-"), "0 0 False 2-up -");
+        // The host is only asked to refuse, so it sends no wheel.
+        ScrollHost host = new ScrollHost(); host.Bar = delegate(Scroller x) { x.Bar(q); };
+        Action tried = delegate {
+            start(); q.Update(0, true, .4f, .75f, t); q.Update(1, true, .46f, .75f, t);
+            host.Do(delegate(Scroller x) { x.Update(q, t, c, ok, delegate { return "test"; }); });
+            t += 8; q.Update(0, true, .4f, .5f, t); q.Update(1, true, .46f, .5f, t);
+        };
+        Action then = delegate {
+            host.Do(delegate(Scroller x) { x.Update(q, t, c, ok, delegate { return "test"; }); got = x.Said(q) ?? "-"; });
+        };
+        tried(); host.Halted = true; then();
+        Expect(s, "a button press does not bar a touch not yet scrolling", got, "2-up, test");
+        tried(); host.Stop(); then();
+        Expect(s, "letting go of everything bars the touch", got, "-");
+        c = Panes(Pane(1, 1000, "2-up 3-up"));
+        begin(.4f, .75f); move(.4f, .625f); sc.Pressed(); got = wheel(); move(.4f, .5f); t += 8; report(.4f, .5f, three); t += 8; report(.4f, .25f, three);
+        Expect(s, "a button press ends a scroll for the whole touch", sc.Active + " " + (wheel() == got), "False True");
+        Expect(s, "a real button down counts as held", App.AnyDown(delegate(int vk) { return (short)(vk == 2 ? -32768 : 0); }) + " " + App.AnyDown(delegate { return 1; }), "True False");
         Expect(s, "the wheel is marked as ours", KeySender.DescribeWheel(-120, false) + " / " + KeySender.DescribeWheel(7, true), "m2048 -120 / m4096 7");
     }
     static void CheckEditor(StringBuilder s) {
