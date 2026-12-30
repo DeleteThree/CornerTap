@@ -161,11 +161,13 @@ class Profile {
     public Profile Clone() {
         Profile p = (Profile)MemberwiseClone(); p.Zones = new List<Zone>(); foreach (Zone z in Zones) p.Zones.Add(z.Clone()); return p;
     }
+    // An app's name as it is matched: trimmed, without .exe.
+    public static string Bare(string a) { a = a.Trim(); return a.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? a.Substring(0, a.Length - 4) : a; }
     public bool Matches(string title, string app) {
         if (InApps) {
             bool hit = false;
             foreach (string a0 in Apps.Split(';')) {
-                string a = a0.Trim(); if (a.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) a = a.Substring(0, a.Length - 4);
+                string a = Bare(a0);
                 if (a.Length > 0 && string.Equals(a, app, StringComparison.OrdinalIgnoreCase)) hit = true;
             }
             if (!hit) return false;
@@ -2122,6 +2124,135 @@ class MsgBox : Form {
     }
 }
 
+// The apps of a profile: the known ones on the left, the profile's own on the right. Nothing changes until OK is read.
+class AppPicker : Form {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    class Row {
+        public string App, Title; // Title: of its open window, or null
+        public override string ToString() { return Title == null ? App : App + "  (" + (Title.Length > 50 ? Title.Substring(0, 50) + "..." : Title) + ")"; }
+    }
+    readonly SortedDictionary<string, Row> known = new SortedDictionary<string, Row>(StringComparer.OrdinalIgnoreCase);
+    readonly List<string> chosen = new List<string>(); readonly string had, first; // the saved text, and its names as a list
+    readonly Label knowncap, selectedcap; readonly TextBox filter = new TextBox(); readonly ListBox left = new ListBox(), right = new ListBox();
+    readonly Button add = new Button(), remove = new Button(), browse = new Button(), ok = new Button(), cancel = new Button();
+    float k = 1;
+
+    public AppPicker(string apps, IEnumerable<KeyValuePair<string, string>> running, Config cfg) {
+        had = apps;
+        foreach (string a in apps.Split(';')) Take(a);
+        first = string.Join("; ", chosen.ToArray());
+        foreach (KeyValuePair<string, string> p in running) if (!string.Equals(Profile.Bare(p.Key), "CornerTap", StringComparison.OrdinalIgnoreCase)) Know(p.Key, p.Value);
+        foreach (Profile p in cfg.Profiles) foreach (string a in p.Apps.Split(';')) Know(a, null);
+        foreach (string a in chosen) Know(a, null);
+
+        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+        SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleMode = AutoScaleMode.None; Text = "Selected Applications";
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowIcon = false; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
+        knowncap = SettingsForm.Caption("knowncaption", "Known apps"); selectedcap = SettingsForm.Caption("selectedcaption", "Selected");
+        knowncap.AutoSize = selectedcap.AutoSize = false; knowncap.Anchor = selectedcap.Anchor = AnchorStyles.Top | AnchorStyles.Left; // Lay places them
+        filter.Name = "filter"; filter.AccessibleName = "Filter known apps"; left.Name = "known"; left.AccessibleName = "Known apps"; right.Name = "selected"; right.AccessibleName = "Selected";
+        foreach (ListBox l in new ListBox[] { left, right }) {
+            l.SelectionMode = SelectionMode.MultiExtended; l.IntegralHeight = false; l.DrawMode = DrawMode.OwnerDrawFixed; l.DrawItem += Draw; Theme.DarkScroll(l);
+        }
+        add.Name = "add"; add.Text = ">"; add.AccessibleName = "Add"; remove.Name = "remove"; remove.Text = "<"; remove.AccessibleName = "Remove";
+        browse.Name = "browse"; browse.Text = "Browse..."; ok.Name = "ok"; ok.Text = "OK"; ok.Tag = "accent"; ok.DialogResult = DialogResult.OK;
+        cancel.Name = "cancel"; cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel; AcceptButton = ok; CancelButton = cancel;
+        Controls.AddRange(new Control[] { knowncap, filter, left, add, remove, selectedcap, right, browse, ok, cancel });
+        filter.HandleCreated += delegate { SendMessage(filter.Handle, 0x1501, (IntPtr)1, "Filter"); }; // the hint in the empty box
+        filter.TextChanged += delegate { Fill(); };
+        add.Click += delegate { Add(); }; left.DoubleClick += delegate { Add(); };
+        remove.Click += delegate { Remove(); }; right.DoubleClick += delegate { Remove(); };
+        browse.Click += delegate {
+            using (OpenFileDialog o = new OpenFileDialog()) { o.Filter = "Programs (*.exe)|*.exe"; if (o.ShowDialog(this) == DialogResult.OK) Browsed(o.FileName); }
+        };
+        Theme.Apply(this); Theme.DarkTitle(this);
+        ResumeLayout(false); Lay(); Fill();
+    }
+    // Every program with an open window, by process name.
+    public static List<KeyValuePair<string, string>> Running() {
+        List<KeyValuePair<string, string>> r = new List<KeyValuePair<string, string>>();
+        foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) {
+            try { if (p.MainWindowTitle.Length > 0) r.Add(new KeyValuePair<string, string>(p.ProcessName, p.MainWindowTitle)); }
+            catch (Exception) { } // gone, or not ours to look at
+            p.Dispose();
+        }
+        return r;
+    }
+    // The saved text as it was unless the names changed, so OK alone is not an edit.
+    public string Result { get { string now = string.Join("; ", chosen.ToArray()); return now == first ? had : now; } }
+    public string First { get { return chosen.Count > 0 ? Profile.Bare(chosen[0]) : null; } }
+    int Find(string app) {
+        for (int i = 0; i < chosen.Count; i++) if (string.Equals(Profile.Bare(chosen[i]), Profile.Bare(app), StringComparison.OrdinalIgnoreCase)) return i;
+        return -1;
+    }
+    void Take(string app) { if (Profile.Bare(app).Length > 0 && Find(app) < 0) chosen.Add(app.Trim()); }
+    void Know(string app, string title) {
+        string key = Profile.Bare(app); if (key.Length == 0 || known.ContainsKey(key)) return;
+        Row r = new Row(); r.App = key; r.Title = title; known[key] = r;
+    }
+    void Fill() {
+        string find = filter.Text.Trim();
+        left.BeginUpdate(); left.Items.Clear();
+        foreach (Row r in known.Values)
+            if (Find(r.App) < 0 && (r.App.IndexOf(find, StringComparison.OrdinalIgnoreCase) >= 0 || (r.Title != null && r.Title.IndexOf(find, StringComparison.OrdinalIgnoreCase) >= 0))) left.Items.Add(r);
+        left.EndUpdate();
+        right.BeginUpdate(); right.Items.Clear();
+        foreach (string a in chosen) right.Items.Add(known[Profile.Bare(a)]);
+        right.EndUpdate();
+    }
+    void Add() {
+        if (left.SelectedItems.Count == 0) return;
+        foreach (Row r in left.SelectedItems) Take(r.App);
+        Fill();
+    }
+    void Remove() {
+        if (right.SelectedIndices.Count == 0) return;
+        for (int i = right.SelectedIndices.Count - 1; i >= 0; i--) chosen.RemoveAt(right.SelectedIndices[i]);
+        Fill();
+    }
+    // A program picked in the file dialog. Only its name is matched.
+    internal void Browsed(string path) {
+        string app = Path.GetFileNameWithoutExtension(path);
+        Take(app); Know(app, null); Fill();
+        int i = Find(app); if (i >= 0) { right.ClearSelected(); right.SetSelected(i, true); }
+    }
+    // Enter on a list or in the filter moves rows and never presses OK; Delete removes on the right.
+    internal bool Key(Keys key) {
+        Control at = ActiveControl;
+        if (key == Keys.Delete && at == right) { Remove(); return true; }
+        if (key != Keys.Enter || (at != left && at != right && at != filter)) return false;
+        if (at == right) Remove();
+        else {
+            if (at == filter && left.SelectedItems.Count == 0 && left.Items.Count == 1) left.SetSelected(0, true);
+            Add();
+        }
+        return true;
+    }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return Key(keyData) || base.ProcessCmdKey(ref msg, keyData); }
+    static void Draw(object sender, DrawItemEventArgs e) {
+        e.DrawBackground(); if (e.Index < 0) return;
+        TextRenderer.DrawText(e.Graphics, ((ListBox)sender).Items[e.Index].ToString(), e.Font, e.Bounds, e.ForeColor,
+            TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+    }
+    int Px(int v) { return (int)Math.Round(v * k); }
+    void Lay() {
+        int pad = Px(12), gap = Px(8), wide = Px(270), mid = Px(40), bw = Px(88), bh = Math.Max(Px(28), Font.Height + Px(10)), cap = Font.Height + Px(4);
+        foreach (Button b in new Button[] { browse, ok, cancel }) bw = Math.Max(bw, TextRenderer.MeasureText(b.Text, Font).Width + Px(24));
+        int top = pad + cap, x = pad + wide + gap + mid + gap;
+        knowncap.SetBounds(pad, pad, wide, cap); selectedcap.SetBounds(x, pad, wide, cap);
+        filter.SetBounds(pad, top, wide, filter.PreferredHeight);
+        left.ItemHeight = right.ItemHeight = Font.Height + Px(4);
+        int under = top + filter.Height + gap, bottom = under + Px(260);
+        left.SetBounds(pad, under, wide, bottom - under); right.SetBounds(x, top, wide, bottom - top);
+        add.SetBounds(pad + wide + gap, (under + bottom - gap) / 2 - bh, mid, bh); remove.SetBounds(add.Left, add.Bottom + gap, mid, bh);
+        ClientSize = new Size(x + wide + pad, bottom + pad + bh + pad);
+        browse.SetBounds(pad, bottom + pad, bw, bh);
+        cancel.SetBounds(ClientSize.Width - pad - bw, bottom + pad, bw, bh); ok.SetBounds(cancel.Left - gap - bw, bottom + pad, bw, bh);
+    }
+    // For --check: the dialog as it would be at z times this display's scale.
+    internal void Zoom(float z) { k *= z; Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Lay(); }
+}
+
 // A small list of choices that never takes focus, so the text cursor stays put. It closes on a pick,
 // Esc or a front window change; the owner closes it for a click outside, which only its mouse hook sees.
 class ActionPopup : Form {
@@ -2413,6 +2544,7 @@ class SettingsForm : Form {
     RadioButton[] switches = new RadioButton[4]; Zone placed; bool moreOpen; int moreFingers = 1; string arranged;
     internal Zone Selected { get { return placed; } } // for --check
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
+    internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
     TableLayoutPanel main, zonebar, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore;
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
@@ -2578,6 +2710,7 @@ class SettingsForm : Form {
         rows.Name = "gestures"; rows.AutoScroll = true; rows.Dock = DockStyle.Fill;
         list.Dock = DockStyle.Top; rows.Controls.Add(list);
         MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
+        Picker = delegate(AppPicker d) { return d.ShowDialog(this); };
         Across(gesturearea, 1, rows);
 
         banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
@@ -3082,17 +3215,13 @@ class SettingsForm : Form {
         view.Gesture = id; rows.ScrollControlIntoView(r); r.Choice.Focus();
     }
     void PickApp() {
-        ContextMenuStrip m = new ContextMenuStrip(); SortedDictionary<string, string> running = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) { try { if (p.MainWindowTitle.Length > 0) running[p.ProcessName] = p.MainWindowTitle; } catch (Exception) { } p.Dispose(); }
-        foreach (KeyValuePair<string, string> a in running) {
-            string app = a.Key, t = a.Value.Length > 50 ? a.Value.Substring(0, 50) + "..." : a.Value; if (app == "CornerTap") continue;
-            m.Items.Add((app + "  (" + t + ")").Replace("&", "&&"), null, delegate {
-                string old = Pr.Apps.Trim(' ', ';'); Pr.Apps = old.Length == 0 ? app : old + "; " + app; ShowApps(Pr.Apps);
-                if (pname.Text == Fresh) pname.Text = char.ToUpperInvariant(app[0]) + app.Substring(1);
-                FillSide(); Dirty();
-            });
+        using (AppPicker d = new AppPicker(Pr.Apps, AppPicker.Running(), cfg)) {
+            if (Picker(d) != DialogResult.OK || d.Result == Pr.Apps) return;
+            Pr.Apps = d.Result; ShowApps(Pr.Apps);
+            string app = d.First;
+            if (pname.Text == Fresh && app != null) pname.Text = char.ToUpperInvariant(app[0]) + app.Substring(1);
+            FillSide(); Dirty();
         }
-        Theme.Menu(m); m.Show(pick, new Point(0, pick.Height));
     }
     static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
     // Brings up the first profile that still lacks its app, ready to choose one.
@@ -5044,8 +5173,71 @@ class App : Form {
                 }
         }
         Pad.MaxContacts = contacts;
+        CheckPicker(s);
         CheckSidebar(s);
         CheckTuning(s);
+    }
+    static List<KeyValuePair<string, string>> Procs(params string[] pairs) {
+        List<KeyValuePair<string, string>> r = new List<KeyValuePair<string, string>>();
+        for (int i = 0; i < pairs.Length; i += 2) r.Add(new KeyValuePair<string, string>(pairs[i], pairs[i + 1]));
+        return r;
+    }
+    // The app dialog: what it lists, moving rows, what OK gives back, and what the settings window does with it.
+    static void CheckPicker(StringBuilder s) {
+        const System.Reflection.BindingFlags Hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        System.Reflection.MethodInfo press = typeof(Button).GetMethod("OnClick", Hidden), twice = typeof(Control).GetMethod("OnDoubleClick", Hidden);
+        Config c = new Config(); c.Profiles.Clear();
+        Profile one = new Profile(); one.Name = "One"; one.InApps = true; one.Apps = "Notepad.exe; gimp"; c.Profiles.Add(one);
+        List<KeyValuePair<string, string>> fake = Procs("notepad", "notes.txt", "CornerTap", "CornerTap settings", "firefox", "Inbox", "Code", new string('x', 60), "firefox", "second window");
+        Func<AppPicker, string, ListBox> box = delegate(AppPicker d, string n) { return (ListBox)d.Controls.Find(n, true)[0]; };
+        Func<AppPicker, string, string> rows = delegate(AppPicker d, string n) { List<string> r = new List<string>(); foreach (object item in box(d, n).Items) r.Add(item.ToString()); return string.Join(",", r.ToArray()); };
+        string cut = "Code  (" + new string('x', 50) + "...)";
+        using (AppPicker d = new AppPicker("zed; ZED.exe;; NOTEPAD", fake, c))
+        using (Form host = Unshown(d)) {
+            ListBox known = box(d, "known"), chosen = box(d, "selected"); Control filter = d.Controls.Find("filter", true)[0];
+            Expect(s, "known apps from windows and profiles", rows(d, "known"), cut + ",firefox  (Inbox),gimp");
+            Expect(s, "saved apps stay, without duplicates", rows(d, "selected"), "zed,notepad  (notes.txt)");
+            Expect(s, "no change gives the text back as it was", d.Result, "zed; ZED.exe;; NOTEPAD");
+            known.SetSelected(0, true); known.SetSelected(2, true); press.Invoke(d.Controls.Find("add", true)[0], new object[] { EventArgs.Empty });
+            Expect(s, "> adds the chosen rows", d.Result + " | " + rows(d, "known"), "zed; NOTEPAD; Code; gimp | firefox  (Inbox)");
+            chosen.SetSelected(0, true); chosen.SetSelected(2, true); press.Invoke(d.Controls.Find("remove", true)[0], new object[] { EventArgs.Empty });
+            Expect(s, "< removes the chosen rows", d.Result + " | " + rows(d, "known"), "NOTEPAD; gimp | " + cut + ",firefox  (Inbox),zed");
+            known.SetSelected(1, true); twice.Invoke(known, new object[] { EventArgs.Empty });
+            Expect(s, "a double-click adds", d.Result, "NOTEPAD; gimp; firefox");
+            chosen.SetSelected(2, true); twice.Invoke(chosen, new object[] { EventArgs.Empty });
+            Expect(s, "a double-click removes", d.Result, "NOTEPAD; gimp");
+            d.ActiveControl = known; known.SetSelected(1, true);
+            Expect(s, "Enter adds and does not press OK", d.Key(Keys.Enter) + " " + d.Result, "True NOTEPAD; gimp; firefox");
+            d.ActiveControl = chosen; chosen.SetSelected(2, true);
+            Expect(s, "Delete removes", d.Key(Keys.Delete) + " " + d.Result, "True NOTEPAD; gimp");
+            filter.Text = "INB";
+            Expect(s, "the filter looks at names and titles", rows(d, "known") + " | " + rows(d, "selected"), "firefox  (Inbox) | notepad  (notes.txt),gimp");
+            d.ActiveControl = filter;
+            Expect(s, "Enter in the filter adds the only match", d.Key(Keys.Enter) + " " + d.Result, "True NOTEPAD; gimp; firefox");
+            filter.Text = "";
+            d.Browsed(@"C:\Program Files\Some Tool\Tool.exe"); d.Browsed(@"D:\other\GIMP.EXE");
+            Expect(s, "a browsed program is added by name, once", d.Result, "NOTEPAD; gimp; firefox; Tool");
+        }
+        Config fresh = new Config(); fresh.Profiles.Clear(); Profile p = new Profile(); p.InApps = true; p.Apps = "a;b"; fresh.Profiles.Add(p);
+        using (SettingsForm f = new SettingsForm(fresh, "", null, delegate { })) {
+            Control save = f.Controls.Find("save", true)[0], choose = f.Controls.Find("pickapp", true)[0], apps = f.Controls.Find("apps", true)[0], name = f.Controls.Find("profilename", true)[0];
+            Func<bool, string> run = delegate(bool take) {
+                f.Picker = delegate(AppPicker d) { if (take) d.Browsed("tool.exe"); return take ? DialogResult.OK : DialogResult.Cancel; };
+                press.Invoke(choose, new object[] { EventArgs.Empty });
+                return apps.Text + " " + name.Text + " " + save.Enabled;
+            };
+            Expect(s, "Cancel changes nothing", run(false), "a;b New profile False");
+            f.Picker = delegate(AppPicker d) { return DialogResult.OK; }; press.Invoke(choose, new object[] { EventArgs.Empty });
+            Expect(s, "OK with no change changes nothing", apps.Text + " " + name.Text + " " + save.Enabled, "a;b New profile False");
+            Expect(s, "OK takes the apps and names a new profile", run(true), "a; b; tool A True");
+        }
+        float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
+        foreach (float t in new float[] { 1f, 1.25f, 1.5f })
+            using (AppPicker d = new AppPicker("gimp", fake, c))
+            using (Form host = Unshown(d)) {
+                d.Zoom(t / dpi); d.PerformLayout();
+                Expect(s, "app dialog at " + (int)(t * 100) + "%", Laid(d, d.Size) + Sideways(d), "");
+            }
     }
     // One list in priority order: dragged, moved by keys and menu, with Default held in place.
     static void CheckSidebar(StringBuilder s) {
@@ -5323,7 +5515,8 @@ class App : Form {
             }
             Zone zone = c.Profiles.Count > 0 && c.Profiles[0].Zones.Count > 0 ? c.Profiles[0].Zones[0] : new Zone();
             Shot(new SettingsForm(c, ini, null, delegate { }), Path.Combine(dir, "shot1.png")); Shot(new ActionDialog(zone, zone.Act.ContainsKey("1-double") ? "1-double" : null), Path.Combine(dir, "shot2.png"));
-            SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png")); return;
+            SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png"));
+            Shot(new AppPicker("firefox; gimp", Procs("firefox", "Inbox - Gmail - Mozilla Firefox", "notepad", "Untitled - Notepad", "explorer", "Downloads"), c), Path.Combine(dir, "shot4.png")); return;
         }
         bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
             if (!first) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
