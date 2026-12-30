@@ -13,6 +13,7 @@ For example, on YouTube you can tap the bottom corners to change the playback sp
 - **Directional taps:** with two to four fingers, put them down one after another for **Tap left to right** or **Tap right to left**.
 - **Actions:** any key or shortcut, left, right or middle mouse click, or common actions such as volume, play/pause, switching tabs and the F13 to F24 keys.
 - **Hold mouse button:** rest, then drag with one finger while the left, right or middle button stays down.
+- **Scroll:** swipe with two, three or four fingers and the page follows them, with your own speed and coasting.
 - **Open:** a program, folder, file or web address. Tap a corner to open your email.
 - **Type text:** tap a corner to type your home address.
 - **Steps:** several keys, texts and openings in a row, with pauses between them.
@@ -96,6 +97,16 @@ When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row 
 - **Set by Windows** opens Windows' touchpad settings. Point at the row to see what to change there. Once you change it, the gesture works again within a second, without restarting CornerTap.
 - **Override** is offered for the one-finger **Tap** and **Double tap** only, which Windows' **Tap with a single finger to single-click** uses. It unlocks that gesture in that zone, and Windows still clicks too. It applies when you save. Choosing **Nothing** removes it.
 
+To use **Scroll**, change this Windows setting first. **Set by Windows** on the row takes you there.
+
+| Fingers | Change in Windows | To change it back |
+|---|---|---|
+| 2 | Turn off **Drag two fingers to scroll**. | Turn it on again. |
+| 3 | Set three-finger swipes to **Nothing**. | Choose your old setting again. |
+| 4 | Set four-finger swipes to **Nothing**. | Choose your old setting again. |
+
+For three and four fingers, note the old setting before you change it. It affects all swipe directions.
+
 ### Holding a mouse button
 
 **Hold left button**, **Hold right button** and **Hold middle button** keep that button down while you drag. They only work on a **Hold** gesture.
@@ -107,6 +118,49 @@ When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row 
 While the button is held, scrolling is blocked and no other gesture runs. Pressing any mouse button releases it, and that press does nothing else. It is also released when you lock the PC or it sleeps, when you turn CornerTap off or exit it, when you save settings, and after 10 seconds without any report from the trackpad.
 
 If you have swapped the mouse buttons in Windows, **left** and **right** mean the physical buttons, as they do for the **Left click** and **Right click** actions.
+
+### Scrolling
+
+**Scroll** makes the wheel follow your fingers. It works only on **Swipe up**, **Swipe down**, **Swipe left** and **Swipe right**, with two, three or four fingers. It can't be a step, a toggle side or a popup choice.
+
+First [change the Windows setting](#set-by-windows) for that number of fingers. Then choose **Scroll...** from a row's drop-down.
+
+| Setting | What it means | Default | Range |
+|---|---|---|---|
+| **Speed** | How far it scrolls when your fingers cross the whole height of the trackpad. 120 is one notch of a mouse wheel. | 2500 | 500 to 10000 |
+| **Coasting (ms)** | How long scrolling carries on after you lift. This is the time it takes to slow to about a third. 0 stops at once. | 325 | 0 to 1000 |
+
+Each row has its own speed and coasting. So zones and profiles can scroll differently.
+
+**Starting**
+
+- Put your fingers in the zone and swipe. Scrolling starts after a short movement: 1.2% of the trackpad's height. There is no time limit.
+- It then follows your fingers both ways, up and down or left and right, until you lift. It uses the settings of the row that started it. With **Scroll** on **Swipe up** only, start upward. You can then go down.
+- The zone where your fingers start decides, even if they leave it.
+- You can rest your fingers and then carry on. A **Hold** set in the same spot still runs after half a second of rest, and that touch then does not scroll.
+- A touch that scrolls does nothing else: no tap, hold or swipe.
+- Add a finger and the scroll ends. The touch is then judged again with the new number of fingers, and can start a new scroll.
+- It does not start while a popup is open, a mouse button is down or another action is still running.
+
+**Diagonals**
+
+- If a diagonal swipe has an action in that spot, a slanted movement runs the diagonal when you lift. It does not scroll.
+- If the diagonal is empty, the movement scrolls up, down, left or right.
+- Beside a diagonal with an action, you have to move 3% before scrolling starts, so the direction can be told apart.
+- Curving your fingers while scrolling never runs a diagonal.
+
+**Stopping**
+
+- Lift a finger. The scroll ends and coasts. It does not coast if your fingers rested just before you lifted. The fingers still down do nothing more.
+- Touch the trackpad to stop coasting.
+- Press a mouse button. That ends a scroll or a coast, and the press still goes through.
+- It also ends, without coasting, when the active window changes, when you lock the PC, sign out or it sleeps, when you turn CornerTap off or exit it, when you save settings, and after 10 seconds without any report from the trackpad.
+
+While your fingers are scrolling, the pointer is held still and other wheel scrolling is blocked. This includes a separate mouse.
+
+Windows sends the scrolling to a window of its choice, normally the one under the pointer. The speed is still the one set for the active window's profile.
+
+**Scroll** also works while CornerTap's own window is in front, using the **Default** profile only. Other actions don't run there.
 
 ### Tuning
 
@@ -167,8 +221,13 @@ Settings saved by an earlier version are converted so that the same profiles kee
 - **Holds:** a finger resting on the trackpad can trigger one.
 - **Edge swipes:** the zone has to reach that edge of the trackpad.
 - **Four fingers:** some trackpads cannot report four.
-- **Older versions:** an older CornerTap ignores the order of your profiles, and drops the newer gestures, actions and settings if it saves the settings. The first time this version saves over the previous format, it keeps a copy as `CornerTap.v7.ini`.
-- **Administrator windows:** Windows blocks typing into windows that run as administrator. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
+- **Older versions:** an older CornerTap ignores the order of your profiles, and drops the newer gestures, actions and settings if it saves the settings. The first time this version saves over an older format, it keeps a copy of the old file. Over the previous format, the copy is `CornerTap.v8.ini`.
+- **Older programs:** some ignore small scroll steps, or scroll in jumps.
+- **Two fingers:** with **Drag two fingers to scroll** off in Windows, two fingers scroll nothing where **Scroll** is not set.
+- **Ctrl while scrolling:** holding Ctrl while scrolling or coasting zooms in many apps, as with any mouse wheel.
+- **Sliding taps:** where **Scroll** is set, a tap that slides more than 1.2% of the trackpad's height may scroll a little instead.
+- **Sideways swipes beside Scroll:** with **Scroll** on **Swipe up** or **Swipe down** and keys on **Swipe left** and **Swipe right**, a sideways swipe that begins with a small vertical movement scrolls instead.
+- **Administrator windows:** Windows blocks typing into windows that run as administrator. It also blocks scrolling them, unless CornerTap runs as administrator too. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
 - **Ending CornerTap from Task Manager:** while it holds a mouse button, this can leave the button down. Click that button to clear it.
 - **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
 - **Steps:** they stop when the active window changes, including when a step such as Alt+Tab changes it.
