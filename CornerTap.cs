@@ -2219,11 +2219,10 @@ static class Clipped {
     static string Cut(Control c) {
         Label l = c as Label; ButtonBase b = c as ButtonBase; ComboBox list = c as ComboBox; TextBox box = c as TextBox;
         SideList side = c as SideList;
-        if (side != null) { // drawn by hand: a row holds its lines; names and paths end in dots, with a tooltip, headings must fit
+        if (side != null) { // drawn by hand: a row holds one line; names end in dots, with a tooltip
             for (int i = 0; i < side.Items.Count; i++) {
-                bool head = side.Heading(i); Rectangle row = side.GetItemRectangle(i);
-                Size want = new Size(head ? TextRenderer.MeasureText((string)side.Items[i], side.Font).Width : 0, head ? side.Font.Height : side.Font.Height * 2 + 4);
-                if (want.Width > row.Width || want.Height > row.Height) return "row " + i + " needs " + want.Width + "x" + want.Height + ", has " + row.Width + "x" + row.Height;
+                Rectangle row = side.GetItemRectangle(i);
+                if (side.Font.Height > row.Height) return "row " + i + " needs height " + side.Font.Height + ", has " + row.Height;
             }
             return null;
         }
@@ -2246,19 +2245,91 @@ static class Clipped {
     }
 }
 
-// The sidebar's list. A heading row does not take the mouse, and neither does a drag: both would change the profile unasked.
+// A list whose rows can be dragged to a new place. A drag does not change the selection: only Moved changes anything.
 class SideList : ListBox {
-    internal Predicate<int> Heading;
+    internal Action<int, int> Moved; // from, to: the row's index once it has moved
+    internal Action<Point> Menu; // a right click or the menu key, on the row then selected
+    internal int DropAt = -1; // the gap the dragged row would go into, 0..Count; -1: none
+    int from = -1; Point start, pointer;
+    System.Windows.Forms.Timer scroll = new System.Windows.Forms.Timer();
+    public SideList() { scroll.Interval = 80; scroll.Tick += delegate { Scroll(); }; }
+    protected override void Dispose(bool disposing) { if (disposing) scroll.Dispose(); base.Dispose(disposing); }
+    static Point At(IntPtr l) { long at = (long)l; return new Point((short)(at & 0xFFFF), (short)((at >> 16) & 0xFFFF)); }
+    int RowAt(Point at) { int row = IndexFromPoint(at); return row >= 0 && row < Items.Count && GetItemRectangle(row).Contains(at) ? row : -1; }
     protected override void WndProc(ref Message m) {
-        if (m.Msg == 0x200 && ((long)m.WParam & 1) != 0) return; // a move with the left button down
+        if (m.Msg == 0x200 && ((long)m.WParam & 1) != 0) { Drag(At(m.LParam)); return; } // a move with the left button down
         if (m.Msg == 0x201 || m.Msg == 0x203) { // the left button going down
-            long at = (long)m.LParam; int row = IndexFromPoint((short)(at & 0xFFFF), (short)((at >> 16) & 0xFFFF));
-            if (row >= 0 && row < Items.Count && Heading(row)) return;
+            Point at = At(m.LParam); Stop(); int row = RowAt(at);
+            base.WndProc(ref m); from = row; start = at; return;
+        }
+        if (m.Msg == 0x202) { // and up. Stopped first, as letting go of the mouse would cancel
+            int was = from, gap = DropAt; Stop();
+            base.WndProc(ref m);
+            int to = gap > was ? gap - 1 : gap;
+            if (was >= 0 && gap >= 0 && to != was && Moved != null) Moved(was, to);
+            return;
+        }
+        if (m.Msg == 0x215 && m.LParam != Handle) Stop(); // the mouse was taken away
+        if (m.Msg == 0x7B && Menu != null) { // the context menu
+            int row = SelectedIndex; Point at;
+            if ((int)(long)m.LParam == -1) { // from the keyboard
+                if (row < 0) return;
+                Rectangle r = GetItemRectangle(row); at = new Point(r.X + r.Height, r.Bottom);
+            } else { at = PointToClient(At(m.LParam)); row = RowAt(at); }
+            if (row < 0) return;
+            Stop(); Focus(); SelectedIndex = row; Menu(at); return;
         }
         base.WndProc(ref m);
     }
-    // For --check: the message as the mouse would bring it.
+    void Drag(Point at) {
+        if (from < 0) return;
+        pointer = at;
+        if (DropAt < 0) {
+            Size least = SystemInformation.DragSize;
+            if (Math.Abs(at.X - start.X) <= least.Width / 2 && Math.Abs(at.Y - start.Y) <= least.Height / 2) return;
+            Capture = true; scroll.Start();
+        }
+        Aim();
+    }
+    // The gap nearest the pointer, among the rows in view.
+    void Aim() {
+        int y = Math.Max(0, Math.Min(ClientSize.Height, pointer.Y)), gap = TopIndex;
+        while (gap < Items.Count) { Rectangle r = GetItemRectangle(gap); if (y < r.Top + r.Height / 2) break; gap++; }
+        if (gap != DropAt) { DropAt = gap; Invalidate(); }
+    }
+    // While the pointer is near or past an end, the rows come to it.
+    void Scroll() {
+        if (DropAt < 0 || Items.Count == 0) return;
+        int near = GetItemHeight(0), top = TopIndex;
+        if (pointer.Y < near && top > 0) TopIndex = top - 1;
+        else if (pointer.Y > ClientSize.Height - near && GetItemRectangle(Items.Count - 1).Bottom > ClientSize.Height) TopIndex = top + 1;
+        Aim();
+    }
+    void Stop() {
+        scroll.Stop(); from = -1;
+        if (DropAt >= 0) { DropAt = -1; Invalidate(); }
+    }
+    // For the owner's draw handler, after the row: the line where the dragged row would land.
+    internal void DrawDrop(DrawItemEventArgs e, int thick) {
+        int y;
+        if (DropAt == e.Index) y = e.Bounds.Top;
+        else if (DropAt == Items.Count && e.Index == Items.Count - 1) y = e.Bounds.Bottom - thick;
+        else return;
+        using (SolidBrush line = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Highlight : Theme.Accent)) e.Graphics.FillRectangle(line, e.Bounds.X, y, e.Bounds.Width, thick);
+    }
+    // Esc ends a drag and goes no further. Alt+Up and Alt+Down move the row, and the list does not see them.
+    protected override bool ProcessCmdKey(ref Message m, Keys data) {
+        if (data == Keys.Escape && DropAt >= 0) { Stop(); return true; }
+        if (data == (Keys.Alt | Keys.Up) || data == (Keys.Alt | Keys.Down)) {
+            int row = SelectedIndex, to = row + (data == (Keys.Alt | Keys.Up) ? -1 : 1);
+            if (row >= 0 && to >= 0 && to < Items.Count && Moved != null) Moved(row, to);
+            return true;
+        }
+        return base.ProcessCmdKey(ref m, data);
+    }
+    // For --check: the message as the mouse would bring it, and a key.
     internal void Mouse(int msg, Point at) { Message m = Message.Create(Handle, msg, (IntPtr)(msg == 0x202 ? 0 : 1), (IntPtr)((at.Y << 16) | (at.X & 0xFFFF))); WndProc(ref m); }
+    internal bool Key(Keys data) { Message m = Message.Create(Handle, 0x100, IntPtr.Zero, IntPtr.Zero); return ProcessCmdKey(ref m, data); }
 }
 
 // The gesture rows lay themselves out. Tables inside tables take seconds to lay out this many controls.
@@ -2334,7 +2405,7 @@ class SettingsForm : Form {
     internal Func<string, object> Read = Conflicts.Read;
     internal int Updated { get; set; } // rows drawn again, for --check
     Config cfg; string ini; Action<Config> saved; bool loading, dirty; int pi = -1; float k = 1; string liveFull;
-    ContextMenuStrip zonemenu; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
+    ContextMenuStrip zonemenu, profmenu = new ContextMenuStrip(); Label ordernote; SideList profs = new SideList(); DarkCombo mode = new DarkCombo(), zones = new DarkCombo(); TextBox pname = new TextBox(), apps = new TextBox(), title = new TextBox(), name = new TextBox();
     Button padd = new Button(), pick = new Button(), pdup = new Button(), pdel = new Button(), add = new Button(), addfirst = new Button(), zmenu = new Button(), save = new Button(), close = new Button(), moregestures = new Button();
     Panel content = new Panel(), host = new Panel(), rows = new Panel(); TableLayoutPanel banner; Stack list = new Stack("gesturelist"); LinkLabel win = new LinkLabel(); Button open = new Button(); bool ready; // ready: scaled to this screen
     // The gesture rows. placed: the zone they are arranged for. The columns: taps, swipes, then the same two under More gestures.
@@ -2346,7 +2417,7 @@ class SettingsForm : Form {
     const int PadLeast = 160, PadMost = 360, RowsLeast = 170; // heights at 100%
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Label heading; Button toggle = new Button(), details = new Button(); LinkLabel tunelink = new LinkLabel();
-    List<int> sideRows = new List<int>(); int sideAt = -1; string sideTip = "", fullWarning = ""; bool settingsOpen; // sideRows: each sidebar row's profile, -1 for a heading
+    string sideTip = "", fullWarning = ""; bool settingsOpen;
     NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
     MethodInvoker take; // brings in what is typed in the number boxes
     internal ToolTip tip = new ToolTip();
@@ -2526,17 +2597,23 @@ class SettingsForm : Form {
         bar.Controls.Add(Btn(save, "save", "Save"), 1, 0); bar.Controls.Add(Btn(close, "close", "Close"), 2, 0);
         save.Padding = close.Padding = new Padding(22, 4, 22, 4); save.Tag = "accent";
 
-        sidebar = Filled("sidebar", 5, 0, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
+        sidebar = Filled("sidebar", 7, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
         profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
-        profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { if (e.Index >= 0 && e.Index < sideRows.Count) e.ItemHeight = Math.Min(255, sideRows[e.Index] < 0 ? Font.Height + 10 : Font.Height * 2 + 10); };
-        profs.DrawItem += DrawSide; profs.Heading = delegate(int row) { return sideRows[row] < 0; };
+        profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Font.Height + 10); };
+        profs.DrawItem += DrawSide; profs.Moved = MoveProfile; profs.Menu = delegate(Point at) { ProfileMenu().Show(profs, at); };
+        ordernote = Wrap("ordernote", ""); ordernote.Margin = new Padding(3, 0, 3, 6);
+        profmenu.Items.Add("Move up", null, delegate { MoveProfile(pi, pi - 1); });
+        profmenu.Items.Add("Move down", null, delegate { MoveProfile(pi, pi + 1); });
+        profmenu.Items.Add("Duplicate", null, delegate { CopyProfile(); });
+        profmenu.Items.Add("Delete", null, delegate { DeleteProfile(); });
+        Theme.Menu(profmenu);
         Btn(padd, "newprofile", "+ Add");
         tunelink.Name = "tuninglink"; tunelink.Text = "Tuning && log"; tunelink.AutoSize = true; tunelink.Anchor = AnchorStyles.Left; tunelink.Margin = new Padding(3, 10, 3, 6);
         startup.Name = "startup"; startup.Text = "Start CornerTap when I\nsign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left | AnchorStyles.Right; startup.MaximumSize = new Size(200, 0);
         win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Left; win.MaximumSize = new Size(200, 0); win.Margin = new Padding(3, 6, 3, 3);
         win.LinkClicked += delegate { OpenTouchpad(); };
-        Across(sidebar, 0, profs); Across(sidebar, 1, padd); Across(sidebar, 2, tunelink); Across(sidebar, 3, startup); Across(sidebar, 4, win);
+        Across(sidebar, 0, Caption("ordercaption", "Top one wins")); Across(sidebar, 1, profs); Across(sidebar, 2, ordernote); Across(sidebar, 3, padd); Across(sidebar, 4, tunelink); Across(sidebar, 5, startup); Across(sidebar, 6, win);
 
         Tuning(openLog); tuning.Visible = false;
         Panel pages = new Panel(); pages.Name = "area"; pages.Dock = DockStyle.Fill;
@@ -2555,11 +2632,8 @@ class SettingsForm : Form {
         tunelink.LinkClicked += delegate { Page(true); };
         toggle.Click += delegate { Settings(!settingsOpen); };
         padd.Click += delegate { Profile p = new Profile(); p.InApps = true; cfg.Profiles.Insert(0, p); Show(0); Page(false); Settings(true); Dirty(); };
-        pdup.Click += delegate { Profile p = Pr.Clone(); p.Name += " copy"; p.IsDefault = false; cfg.Profiles.Insert(pi + 1, p); Show(pi + 1); Dirty(); };
-        pdel.Click += delegate {
-            if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
-            int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
-        };
+        pdup.Click += delegate { CopyProfile(); };
+        pdel.Click += delegate { DeleteProfile(); };
         pname.TextChanged += delegate { if (loading) return; Pr.Name = pname.Text; heading.Text = Nm(Pr.Name); FillSide(); Dirty(); };
         mode.SelectedIndexChanged += delegate { if (loading) return; Pr.InApps = mode.SelectedIndex == 1; apps.Enabled = pick.Enabled = Pr.InApps; FillSide(); Dirty(); };
         apps.TextChanged += delegate { if (loading) return; Pr.Apps = apps.Text; FillSide(); Dirty(); };
@@ -2596,7 +2670,7 @@ class SettingsForm : Form {
         };
         // Followed as it changes: a window closed while minimized still comes back maximized if it was.
         Resize += delegate { if (ready && WindowState != FormWindowState.Minimized) big = WindowState == FormWindowState.Maximized; };
-        FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); zonemenu.Dispose(); };
+        FormClosed += delegate { kept = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size; tip.Dispose(); zonemenu.Dispose(); profmenu.Dispose(); };
         save.Enabled = false; Listen(); ResumeLayout(false); PerformLayout();
 
         // Sizes from here on are in real pixels.
@@ -2650,6 +2724,7 @@ class SettingsForm : Form {
         Theme.Apply(this); Theme.DarkTitle(this);
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = Theme.Panel;
         foreach (Control c in new Control[] { content, tuning, rows, profs }) Theme.DarkScroll(c);
+        sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
         base.OnSystemColorsChanged(e); if (sidebar == null) return;
@@ -2671,61 +2746,68 @@ class SettingsForm : Form {
     }
     static string Under(Profile p) {
         string t = Profile.Blank(p.Title) ? "" : p.Title.Trim(' ', ';');
-        if (!p.InApps) return t.Length == 0 ? "Default" : "Title: " + t;
+        if (!p.InApps) return t.Length == 0 ? "Everywhere" : "Title: " + t;
         return (Profile.Blank(p.Apps) ? "No app yet" : p.Apps.Trim(' ', ';')) + (t.Length == 0 ? "" : " \u00b7 " + t);
     }
-    // Profiles under the heading of their kind. Only the display is grouped: the saved order breaks ties.
+    // The profiles as they are saved: the list's order is their priority.
     void FillSide() {
-        bool was = loading; loading = true; int top = profs.TopIndex; sideAt = -1;
-        profs.BeginUpdate(); profs.Items.Clear(); sideRows.Clear();
-        for (int kind = 0; kind < 2; kind++) {
-            bool headed = false;
-            for (int i = 0; i < cfg.Profiles.Count; i++) {
-                if (cfg.Profiles[i].InApps != (kind == 1)) continue;
-                if (!headed) { headed = true; sideRows.Add(-1); profs.Items.Add(kind == 0 ? "All apps" : "Apps"); }
-                sideRows.Add(i); profs.Items.Add(Nm(cfg.Profiles[i].Name)); if (i == pi) sideAt = sideRows.Count - 1;
-            }
-        }
+        bool was = loading; loading = true; int top = profs.TopIndex;
+        profs.BeginUpdate(); profs.Items.Clear();
+        foreach (Profile p in cfg.Profiles) profs.Items.Add(Nm(p.Name));
         if (top < profs.Items.Count) profs.TopIndex = top; // first, so that choosing the row can still bring it into view
-        profs.SelectedIndex = sideAt;
+        profs.SelectedIndex = pi;
         profs.EndUpdate(); loading = was;
+        int at = cfg.Profiles.FindIndex(delegate(Profile p) { return p.IsDefault; }), below = at < 0 ? 0 : cfg.Profiles.Count - 1 - at;
+        ordernote.Text = below == 0 ? "" : "Default is above " + below + (below == 1 ? " profile. Its gestures win over that profile's in the same spot." : " profiles. Its gestures win over theirs in the same spot.");
+        ordernote.Visible = below > 0;
     }
     // A click on a profile shows its page, also on the one already chosen.
     internal void SideClick(Point at) {
         int row = profs.IndexFromPoint(at);
-        if (row >= 0 && row < sideRows.Count && sideRows[row] >= 0 && profs.GetItemRectangle(row).Contains(at)) Page(false);
+        if (row >= 0 && row < profs.Items.Count && profs.GetItemRectangle(row).Contains(at)) Page(false);
     }
-    // The keys cannot choose a heading: the choice goes on past it, or stays where it was. The list keeps the mouse off headings.
     void PickRow() {
         int row = profs.SelectedIndex; if (row < 0) return;
-        if (sideRows[row] < 0) {
-            int next = row > sideAt ? row + 1 : row - 1;
-            if (next < 0) next = 1; // Home or Page Up: the first profile, under the first heading
-            if (next >= sideRows.Count) next = sideAt;
-            loading = true; profs.SelectedIndex = next; loading = false; row = next;
-            if (row < 0) return;
-        }
-        sideAt = row; if (sideRows[row] != pi) Show(sideRows[row]);
+        if (row != pi) Show(row);
         Page(false);
     }
+    // The one place a profile changes its place. The moved one is the chosen one afterwards.
+    internal void MoveProfile(int from, int to) {
+        if (from == to || from < 0 || to < 0 || from >= cfg.Profiles.Count || to >= cfg.Profiles.Count) return;
+        Profile p = cfg.Profiles[from]; cfg.Profiles.RemoveAt(from); cfg.Profiles.Insert(to, p);
+        if (pi == from) { pi = to; FillSide(); } else Show(to); // its zone stays chosen
+        Dirty();
+    }
+    // The row's menu, with what cannot be done greyed.
+    internal ContextMenuStrip ProfileMenu() {
+        bool on = pi >= 0, fixedOne = on && Pr.IsDefault;
+        profmenu.Items[0].Enabled = pi > 0; profmenu.Items[1].Enabled = on && pi < cfg.Profiles.Count - 1;
+        profmenu.Items[2].Enabled = on; profmenu.Items[3].Enabled = on && !fixedOne;
+        profmenu.Items[3].ToolTipText = fixedOne ? "Default cannot be deleted" : "";
+        return profmenu;
+    }
+    void CopyProfile() { Profile p = Pr.Clone(); p.Name += " copy"; p.IsDefault = false; cfg.Profiles.Insert(pi + 1, p); Show(pi + 1); Dirty(); }
+    void DeleteProfile() {
+        if (pi < 0 || Pr.IsDefault) return;
+        if (Pr.Zones.Count > 0 && Msg.Show(this, "Delete the profile \"" + Nm(Pr.Name) + "\" and its zones?", "CornerTap", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+        int i = pi; cfg.Profiles.RemoveAt(i); Show(Math.Min(i, cfg.Profiles.Count - 1)); Dirty();
+    }
     void SideTip(int row) {
-        string text = row >= 0 && row < sideRows.Count && sideRows[row] >= 0 ? Nm(cfg.Profiles[sideRows[row]].Name) + "\n" + Under(cfg.Profiles[sideRows[row]]) : "";
+        string text = row >= 0 && row < cfg.Profiles.Count ? Nm(cfg.Profiles[row].Name) + "\n" + Under(cfg.Profiles[row]) : "";
         if (text == sideTip) return;
         sideTip = text; tip.SetToolTip(profs, text);
     }
     void DrawSide(object sender, DrawItemEventArgs e) {
-        if (e.Index < 0 || e.Index >= sideRows.Count) return;
-        int i = sideRows[e.Index], pad = (int)(8 * k); Rectangle r = e.Bounds; bool on = i >= 0 && (e.State & DrawItemState.Selected) != 0;
+        if (e.Index < 0 || e.Index >= cfg.Profiles.Count) return;
+        int pad = (int)(8 * k); Rectangle r = e.Bounds; bool on = (e.State & DrawItemState.Selected) != 0;
         TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         using (SolidBrush fill = new SolidBrush(on ? Theme.Field : Theme.Side)) e.Graphics.FillRectangle(fill, r);
-        if (i < 0) { TextRenderer.DrawText(e.Graphics, (string)profs.Items[e.Index], Font, new Rectangle(r.X, r.Y, r.Width, r.Height), Theme.Secondary, flags); return; }
         if (on) using (SolidBrush mark = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(mark, r.X, r.Y, Math.Max(2, pad / 3), r.Height);
         bool system = on && SystemInformation.HighContrast; // Field is the window colour there: show the choice as the system does
         if (system) using (SolidBrush fill = new SolidBrush(SystemColors.Highlight)) e.Graphics.FillRectangle(fill, r);
-        int half = (r.Height - 4) / 2;
-        TextRenderer.DrawText(e.Graphics, Nm(cfg.Profiles[i].Name), Font, new Rectangle(r.X + pad, r.Y + 2, r.Width - pad, half), system ? SystemColors.HighlightText : Theme.Text, flags);
-        TextRenderer.DrawText(e.Graphics, Under(cfg.Profiles[i]), Font, new Rectangle(r.X + pad, r.Y + 2 + half, r.Width - pad, half), system ? SystemColors.HighlightText : Theme.Secondary, flags);
+        TextRenderer.DrawText(e.Graphics, Nm(cfg.Profiles[e.Index].Name), Font, new Rectangle(r.X + pad, r.Y, r.Width - pad, r.Height), system ? SystemColors.HighlightText : Theme.Text, flags);
         if ((e.State & DrawItemState.Focus) != 0) ControlPaint.DrawBorder(e.Graphics, r, Theme.Accent, ButtonBorderStyle.Solid);
+        profs.DrawDrop(e, Math.Max(2, (int)(2 * k)));
     }
     // For --check: the window as it would be at z times this display's scale.
     internal void Zoom(float z) {
@@ -2762,7 +2844,7 @@ class SettingsForm : Form {
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
         FillSide(); heading.Text = on ? Nm(p.Name) : "No profile"; if (!on) Settings(false);
-        toggle.Enabled = pname.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = pdel.Enabled = add.Enabled = on; apps.Enabled = pick.Enabled = on && p.InApps;
+        toggle.Enabled = mode.Enabled = title.Enabled = pdup.Enabled = add.Enabled = on; pname.Enabled = pdel.Enabled = on && !p.IsDefault; apps.Enabled = pick.Enabled = on && p.InApps;
         pname.Text = on ? p.Name : ""; mode.SelectedIndex = p.InApps ? 1 : 0; apps.Text = p.Apps; title.Text = p.Title;
         view.Zones = p.Zones; loading = false; Fill(p.Zones.Count > 0 ? 0 : -1);
     }
@@ -4965,37 +5047,70 @@ class App : Form {
         CheckSidebar(s);
         CheckTuning(s);
     }
-    // Profiles are grouped for show only; a missing app opens its profile's settings.
+    // One list in priority order: dragged, moved by keys and menu, with Default held in place.
     static void CheckSidebar(StringBuilder s) {
         string ini = Path.Combine(Path.GetTempPath(), "cornertap-side-" + Guid.NewGuid().ToString("N") + ".ini");
-        Config c = new Config(), saved = null;
-        foreach (string n in new string[] { "A", "B", "C", "D" }) { Profile p = new Profile(); p.Name = n; p.InApps = n == "A" || n == "C"; if (p.InApps) p.Apps = "notepad"; c.Profiles.Add(p); }
+        Config c = new Config(), saved = null; c.Profiles.Clear();
+        foreach (string n in new string[] { "A", "Default", "B", "C" }) { Profile p = new Profile(); p.Name = n; p.IsDefault = n == "Default"; p.InApps = n == "A" || n == "C"; if (p.InApps) p.Apps = "notepad"; c.Profiles.Add(p); }
+        Func<string> written = delegate {
+            List<string> r = new List<string>();
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(saved.Text(), "\\[profile\\]\r\nname=([^\r\n]*)")) r.Add(m.Groups[1].Value);
+            return string.Join(",", r.ToArray());
+        };
+        System.Reflection.MethodInfo press = typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
         using (SettingsForm f = new SettingsForm(c, ini, null, delegate(Config got) { saved = got; })) {
-            ListBox side = (ListBox)f.Controls.Find("profile", true)[0]; Control name = f.Controls.Find("profilename", true)[0], panel = f.Controls.Find("profilesettings", true)[0];
-            Func<string> rows = delegate { List<string> r = new List<string>(); foreach (object item in side.Items) r.Add((string)item); return string.Join(",", r.ToArray()); };
-            Expect(s, "profiles are grouped by kind", rows(), "All apps,B,D,Apps,A,C");
-            string seen = "";
-            foreach (int row in new int[] { 1, 2, 3, 4, 5, 3, 0 }) { side.SelectedIndex = row; seen += name.Text; } // 0 and 3 are headings
-            Expect(s, "headings are passed over", seen, "BDAACDB");
-            // The mouse: rows are B (1), D (2), heading (3), A (4).
-            SideList list = (SideList)side; list.Dock = DockStyle.None; list.Size = new Size(300, 600); f.Page(false);
+            SideList list = (SideList)f.Controls.Find("profile", true)[0]; list.Dock = DockStyle.None; list.Size = new Size(300, 600);
+            Control name = f.Controls.Find("profilename", true)[0], panel = f.Controls.Find("profilesettings", true)[0], note = f.Controls.Find("ordernote", true)[0], save = f.Controls.Find("save", true)[0];
+            Button del = (Button)f.Controls.Find("deleteprofile", true)[0];
+            Func<string> rows = delegate { List<string> r = new List<string>(); foreach (object item in list.Items) r.Add((string)item); return string.Join(",", r.ToArray()); };
             Func<int, Point> middle = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Y + b.Height / 2); };
-            Func<int, string> click = delegate(int row) {
-                f.Page(true); list.Mouse(0x201, middle(row)); list.Mouse(0x202, middle(row)); f.SideClick(middle(row));
-                return name.Text + (Clipped.Shown(f.Controls.Find("content", true)[0]) ? " profile" : " tuning");
-            };
-            Expect(s, "a click picks a profile", click(2), "D profile");
-            Expect(s, "a click on the second heading changes nothing", click(3), "D tuning");
-            Expect(s, "a click on the first heading changes nothing", click(0), "D tuning");
-            f.Page(true); list.Mouse(0x201, middle(2)); list.Mouse(0x200, middle(4));
-            Expect(s, "a drag picks nothing more", name.Text + " " + side.SelectedIndex, "D 2");
-            list.Mouse(0x202, middle(4));
+            Func<int, Point> low = delegate(int row) { Rectangle b = list.GetItemRectangle(row); return new Point(b.X + b.Width / 2, b.Bottom - 2); };
+            Func<string> menu = delegate { string r = ""; foreach (ToolStripItem item in f.ProfileMenu().Items) r += item.Enabled ? "1" : "0"; return r; };
+            Expect(s, "one flat list in file order", rows(), "A,Default,B,C");
+            Expect(s, "the list is captioned", f.Controls.Find("ordercaption", true)[0].Text, "Top one wins");
+            Expect(s, "the note counts what is below Default", Clipped.Shown(note) + " " + note.Text, "True Default is above 2 profiles. Its gestures win over theirs in the same spot.");
+            f.Page(true); list.Mouse(0x201, middle(2)); list.Mouse(0x202, middle(2)); f.SideClick(middle(2));
+            Expect(s, "a click picks a profile", name.Text + " " + Clipped.Shown(f.Controls.Find("content", true)[0]), "B True");
+            list.Mouse(0x201, middle(2)); list.Mouse(0x200, low(2)); list.Mouse(0x202, low(2));
+            Expect(s, "a drop in place changes nothing", rows() + " " + save.Enabled, "A,Default,B,C False");
+            list.Mouse(0x201, middle(0)); list.Mouse(0x200, low(2));
+            Expect(s, "a drag shows the gap and keeps the pressed row", list.DropAt + " " + list.SelectedIndex, "3 0");
+            Expect(s, "Esc is taken by the drag", list.Key(Keys.Escape) + " " + list.DropAt, "True -1");
+            list.Mouse(0x202, low(2));
+            Expect(s, "Esc cancels the drag", rows() + " " + save.Enabled, "A,Default,B,C False");
+            list.Mouse(0x201, middle(0)); list.Mouse(0x200, low(2)); list.Mouse(0x202, low(2));
             f.Save();
-            Expect(s, "grouping keeps the saved order", saved.Text() == c.Text() ? "same" : saved.Text(), "same");
-            Expect(s, "profile settings start closed", Clipped.Shown(panel).ToString(), "False");
-            side.SelectedIndex = 4; f.Controls.Find("apps", true)[0].Text = ""; side.SelectedIndex = 1; f.Page(true);
+            Expect(s, "a drag changes the saved order", written(), "Default,B,A,C");
+            Expect(s, "the dragged profile stays chosen", list.SelectedIndex + " " + name.Text, "2 A");
+            list.Key(Keys.Alt | Keys.Up); f.Save();
+            Expect(s, "Alt+Up changes the saved order", written() + " " + list.SelectedIndex, "Default,A,B,C 1");
+            list.Key(Keys.Alt | Keys.Down); f.Save();
+            Expect(s, "Alt+Down changes it back", written(), "Default,B,A,C");
+            list.SelectedIndex = 0;
+            Expect(s, "Default's menu", menu() + " " + f.ProfileMenu().Items[3].ToolTipText, "0110 Default cannot be deleted");
+            Expect(s, "Default cannot be renamed or deleted", name.Enabled + " " + del.Enabled, "False False");
+            list.SelectedIndex = 3;
+            Expect(s, "the last profile's menu", menu(), "1011");
+            f.MoveProfile(0, 3);
+            Expect(s, "no note with nothing below Default", rows() + " " + Clipped.Shown(note), "B,A,C,Default False");
+            f.MoveProfile(3, 2);
+            Expect(s, "the note for one profile", note.Text, "Default is above 1 profile. Its gestures win over that profile's in the same spot.");
+            list.SelectedIndex = 0; press.Invoke(f.Controls.Find("copyprofile", true)[0], new object[] { EventArgs.Empty });
+            Expect(s, "a copy goes just below", rows() + " " + list.SelectedIndex, "B,B copy,A,Default,C 1");
+            press.Invoke(f.Controls.Find("newprofile", true)[0], new object[] { EventArgs.Empty });
+            Expect(s, "a new profile goes on top", rows() + " " + list.SelectedIndex, "New profile,B,B copy,A,Default,C 0");
+            press.Invoke(del, new object[] { EventArgs.Empty });
+            Expect(s, "Delete removes it", rows(), "B,B copy,A,Default,C");
+            f.Settings(false);
+            Expect(s, "profile settings can be closed", Clipped.Shown(panel).ToString(), "False");
+            list.SelectedIndex = 2; f.Controls.Find("apps", true)[0].Text = ""; list.SelectedIndex = 0; f.Page(true);
             Profile lacks = f.NeedsApp();
             Expect(s, "a missing app opens its settings", (lacks == null ? "none" : lacks.Name) + " " + name.Text + " " + Clipped.Shown(panel) + " " + Clipped.Shown(f.Controls.Find("content", true)[0]), "A A True True");
+        }
+        Config alone = new Config(); alone.Profiles.Clear(); Profile only = new Profile(); only.Name = "Default"; only.IsDefault = true; alone.Profiles.Add(only);
+        using (SettingsForm f = new SettingsForm(alone, ini, null, delegate { })) {
+            string r = ""; foreach (ToolStripItem item in f.ProfileMenu().Items) r += item.Enabled ? "1" : "0";
+            Expect(s, "one profile cannot move", r, "0010");
         }
         File.Delete(ini);
     }
