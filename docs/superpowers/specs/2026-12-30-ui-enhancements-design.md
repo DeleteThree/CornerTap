@@ -85,14 +85,15 @@ Four tabs, **1 finger** to **4 fingers**, replace More gestures and the split be
 - If the action editor moves an action to another number of fingers, that tab opens at that row.
 - A tab above what the trackpad reports says "This trackpad reports up to N fingers." It stays usable.
 - Keyboard: Left and Right on the tabs, Ctrl+Tab from anywhere on the page.
-- Set by Windows, Override, the banner and the edge notes work as they do now.
+- Override, the banner and the edge notes work as they do now.
+- A gesture Windows has shows, in place of the drop-down, what Windows does with it (greyed, read only): "Left-click", "Right-click", "Task view", "Switch apps" and so on, or "Windows custom action" when the setting does not name it. A diagonal swipe names both directions it may count as. The **Set by Windows** link stays. The saved action is kept, and the tooltip names it.
 
 ## Heights and sizes
 
 - One height, 28 at 100% scale, for buttons, drop-downs, text and number fields, tabs, list rows and the control line of a gesture row. Text is centred on the same line in all of them. This holds on both pages and in the dialogs. Save and Close match too. A gesture row with a note keeps its second line.
 - WinForms text boxes size themselves to their font, so they sit in a bordered frame of the shared height.
 - Default window 1200x800, least 960x660. Unchanged.
-- From top to bottom: settings, banner if any, pad with zone list, live line, tabs, gesture rows. The pad shrinks first, to 160 high, and the zone list with it. Then the page scrolls. Never sideways.
+- From top to bottom: settings, banner if any, pad with zone list, live line, tabs, gesture rows. The pad is up to 340 high, which it reaches at the default size with the banner. The gesture rows scroll on their own under the tabs, and start at the top on another tab, zone or profile. A shorter window shrinks the pad, keeping at least three rows in view, to 160 at the least; only then does the page scroll. Never sideways.
 - Under 720 wide right of the sidebar, the two gesture columns stack, as now. The zone list stays beside the pad and narrows to 140.
 
 ## Edge cases

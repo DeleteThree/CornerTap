@@ -1839,6 +1839,31 @@ static class Conflicts {
             r.Add(rule.Fingers == 3 || rule.Fingers == 4 ? "set " + (rule.Fingers == 3 ? "three" : "four") + "-finger " + (rule.Swipe ? "swipes" : "taps") + " to \"Nothing\"" : "turn off \"" + rule.Setting + "\"");
         return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
     }
+    public const string Custom = "Windows custom action";
+    // What Windows' values 1 to 4 for a three- or four-finger tap do, and 1 to 3 for their swipes: up, down, left, right.
+    static readonly string[] TapDoes = { "Search", "Action center", "Play/pause", "Middle-click" };
+    static readonly string[][] SwipeDoes = {
+        new string[] { "Task view", "Show desktop", "Switch apps", "Switch apps" },
+        new string[] { "Task view", "Show desktop", "Switch desktops", "Switch desktops" },
+        new string[] { "Volume up", "Volume down", "Previous track", "Next track" }
+    };
+    // What Windows does with a gesture it has taken, or null when it has not.
+    public static string Does(string id, Func<string, object> read) {
+        foreach (Rule rule in Rules) {
+            if (!rule.Warn || !Covers(rule, id) || On(rule, read) != true) continue;
+            if (rule.Fingers == 0) return "Pinch to zoom";
+            if (rule.Fingers == 1) return GestureDef.KindOf(id) == GKind.Double ? "Double-click" : "Left-click";
+            if (rule.Fingers == 2) return "Right-click";
+            object set = read(rule.Value); int v = set is int ? (int)set : 0;
+            if (!rule.Swipe) return v >= 1 && v <= TapDoes.Length ? TapDoes[v - 1] : Custom;
+            if (v < 1 || v > SwipeDoes.Length) return Custom; // 65535: chosen for each direction
+            string way = id.Substring(2); string[] does = SwipeDoes[v - 1];
+            int up = way.StartsWith("up") ? 0 : way.StartsWith("down") ? 1 : -1, side = way.EndsWith("left") ? 2 : way.EndsWith("right") ? 3 : -1;
+            if (up < 0) return does[side];
+            return side < 0 ? does[up] : does[up] + " or " + does[side].ToLowerInvariant(); // Windows has no diagonals: it takes one of the two
+        }
+        return null;
+    }
     // The zones and gestures that clash with a one- or two-finger tap or pinch to zoom.
     class Clash {
         public List<string> Gestures = new List<string>(), Where = new List<string>(); public int More;
@@ -2562,6 +2587,7 @@ class GestureRow : Panel {
     public string Reason; // why a set gesture is warned about, else null
     public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
     public DarkCombo Choice = new DarkCombo(); public Button Edit = new Push(); public Color Ink;
+    public Label Fixed = new Label(); // in the drop-down's place when Windows has the gesture: what Windows does
     public int MarkRoom = 40, EditRoom = 50; // the first and last column
     int Arrange(int width, bool place) {
         int rest = Math.Max(0, width - MarkRoom - EditRoom), named = rest * 45 / 100, inner = Math.Max(1, named - Title.Margin.Horizontal);
@@ -2571,6 +2597,7 @@ class GestureRow : Panel {
             Mark.Location = new Point(0, (high - Mark.Height) / 2);
             Title.SetBounds(MarkRoom + Title.Margin.Left, (high - title.Height) / 2, title.Width, title.Height);
             Choice.SetBounds(MarkRoom + named + Choice.Margin.Left, (high - Choice.Height) / 2, Math.Max(0, rest - named - Choice.Margin.Horizontal), Choice.Height);
+            Fixed.Bounds = Choice.Bounds;
             Edit.SetBounds(MarkRoom + rest + Edit.Margin.Left, (high - edit.Height) / 2, edit.Width, edit.Height);
         }
         bool said = Clipped.Shown(Why), linked = Clipped.Shown(Link);
@@ -2620,7 +2647,7 @@ class SettingsForm : Form {
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
     TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
-    const int PadLeast = 160, PadMost = 360; // the picture's heights at 100%
+    const int PadLeast = 160, PadMost = 340, RowsLeast = 112; // the picture's heights at 100%, and what of the rows stays in view: a column's title and three rows
     PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Push(); LinkLabel tunelink = new LinkLabel();
     string sideTip = "", fullWarning = "";
@@ -2785,7 +2812,7 @@ class SettingsForm : Form {
 
         gesturearea = Filled("gesturearea", 3, 2, 100);
         Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
-        rows.Name = "gestures"; rows.Dock = DockStyle.Fill; // as high as its rows: the page scrolls, not this
+        rows.Name = "gestures"; rows.Dock = DockStyle.Fill; rows.AutoScroll = true; // what is above the rows stays put
         list.Dock = DockStyle.Top; rows.Controls.Add(list);
         MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
         Picker = delegate(AppPicker d) { return d.ShowDialog(this); };
@@ -2801,7 +2828,7 @@ class SettingsForm : Form {
 
         Across(main, 0, settings); Across(main, 1, banner); Across(main, 2, host); Across(main, 3, live); Across(main, 4, gesturearea);
         main.RowStyles[2] = new RowStyle(SizeType.Absolute, PadLeast);
-        foreach (Control part in new Control[] { settings, banner, live, tabstrip, list }) part.SizeChanged += delegate { MinContent(); };
+        foreach (Control part in new Control[] { settings, banner, live, tabstrip }) part.SizeChanged += delegate { MinContent(); };
         main.Layout += delegate { FitPad(); }; // before the rows are placed
         content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
@@ -2924,11 +2951,11 @@ class SettingsForm : Form {
     int Around() {
         return main.Padding.Vertical + host.Margin.Vertical + Tall(settings) + (warning.Text.Length > 0 ? Tall(banner) : 0) + Tall(live);
     }
-    // What the open tab needs to show all its rows.
+    // What the gestures need: their caption and tabs, and the least of the rows, which scroll.
     int RowsHigh() {
-        return Clipped.Shown(gesturearea) ? gesturearea.Margin.Vertical + Tall(gesturearea.Controls["gesturescaption"]) + Tall(tabstrip) + rows.Margin.Vertical + list.Height : 0;
+        return Clipped.Shown(gesturearea) ? gesturearea.Margin.Vertical + Tall(gesturearea.Controls["gesturescaption"]) + Tall(tabstrip) + rows.Margin.Vertical + (int)(RowsLeast * k) : 0;
     }
-    // The picture is as high as its shape allows. It gives up height for the open tab's rows, but not under its least.
+    // The picture is as high as its shape allows. It gives up height for the least of the rows, but not under its own least.
     void FitPad() {
         int h = Math.Min(main.ClientSize.Height - Around() - RowsHigh(),Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
         float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
@@ -2948,7 +2975,7 @@ class SettingsForm : Form {
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this); TabColours();
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
-        foreach (Control c in new Control[] { content, tuning, profs, zones }) Theme.DarkScroll(c);
+        foreach (Control c in new Control[] { content, rows, tuning, profs, zones }) Theme.DarkScroll(c);
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
@@ -3199,12 +3226,13 @@ class SettingsForm : Form {
         r.Link.TabIndex = 2; r.Over.TabIndex = 3; r.Link.Visible = r.Over.Visible = false;
         r.Link.LinkClicked += delegate { OpenTouchpad(); };
         r.Over.LinkClicked += delegate { Override(r.Id); };
+        r.Fixed.Name = "windowsdoes-" + id; r.Fixed.UseMnemonic = false; r.Fixed.AutoSize = false; r.Fixed.AutoEllipsis = true; r.Fixed.Tag = "ellipsis"; r.Fixed.TextAlign = ContentAlignment.MiddleLeft; r.Fixed.Visible = false;
         r.Choice.Items.Add("Nothing"); r.Choice.Items.AddRange(KindNames);
         if (GestureDef.KindOf(id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
-        r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Edit, r.Warn, r.Why, r.Link, r.Over });
+        r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over });
         EventHandler picks = delegate { view.Gesture = id; };
-        r.Enter += picks; r.Click += picks; r.Mark.Click += picks; r.Title.Click += picks;
+        r.Enter += picks; r.Click += picks; r.Mark.Click += picks; r.Title.Click += picks; r.Fixed.Click += picks;
     }
     // Uses a gesture in this zone although Windows has it. Kept when the settings are saved.
     void Override(string id) {
@@ -3234,6 +3262,7 @@ class SettingsForm : Form {
         Lay(false);
         for (int i = 0; i < 4; i++) pages[i].Visible = i == tab - 1;
         Notes(); Lay(true);
+        rows.AutoScrollPosition = Point.Empty;
     }
     void Notes() {
         fingernote.Visible = tab == 2;
@@ -3259,9 +3288,11 @@ class SettingsForm : Form {
         if (!ready) return;
         Zone z = view.Sel >= 0 ? Cur : null;
         Lay(false); // one layout for both
-        if (z != placed) { placed = z; view.Gesture = null; }
+        bool other = z != placed; // another zone's rows are read from the top
+        if (other) { placed = z; view.Gesture = null; }
         Sync();
         Lay(true);
+        if (other) rows.AutoScrollPosition = Point.Empty;
     }
     // What each row shows. Nothing is made or moved here, so the focus stays where it is.
     void Sync() {
@@ -3273,15 +3304,20 @@ class SettingsForm : Form {
             Deed set; placed.Act.TryGetValue(r.Id, out set);
             string blocker = Conflicts.Blocker(r.Id, read), edge = placed.Warning(r.Id);
             bool over = blocker != null && placed.Override.Contains(r.Id), locked = blocker != null && !over;
-            string state = (set == null ? "" : set.Type + "\n" + set.Value + "\n" + set.Label() + "\n" + set.Details()) + "\n\n" + blocker + "\n" + edge + "\n" + over;
+            string does = locked ? Conflicts.Does(r.Id, read) : null;
+            string state = (set == null ? "" : set.Type + "\n" + set.Value + "\n" + set.Label() + "\n" + set.Details()) + "\n\n" + blocker + "\n" + does + "\n" + edge + "\n" + over;
             if (state == r.State) continue;
             if (!held) { held = true; Lay(false); }
             r.State = r.Choice.DroppedDown ? null : state; Updated++;
             string why = !locked ? edge : edge == null ? "Set by Windows" : edge + ". Set by Windows";
             string said = locked ? "This gesture is controlled by Windows. To use it here, " + Conflicts.Fix(r.Id, read) + " in Windows touchpad settings." : over ? "Windows also uses this gesture." : "";
+            if (locked && set != null) said += "\nYour own action, " + set.Label() + ", is kept.";
             bool off = locked || (set == null && edge != null);
             r.Title.ForeColor = off ? Theme.Greyed : Theme.Text;
             r.Choice.Enabled = !locked && (set != null || edge == null);
+            r.Choice.Visible = !locked; r.Fixed.Visible = locked;
+            r.Fixed.Text = does ?? ""; r.Fixed.ForeColor = Theme.Greyed;
+            r.Fixed.AccessibleName = locked ? GestureDef.Full(r.Id) + ": " + does + ", set by Windows" : "";
             int at = -1;
             if (set == null) at = 0;
             else if (set.Type == DeedType.Key) { at = Preset(set.Value); at = at < 0 ? r.Choice.Items.IndexOf(KindNames[0]) : r.Choice.Items.IndexOf(KeySender.Presets[at, 0]); }
@@ -3290,7 +3326,7 @@ class SettingsForm : Form {
             if (!r.Choice.DroppedDown) r.Choice.SelectedIndex = at;
             r.Choice.Shows = set == null ? "Nothing" : set.Label();
             // Every part of the row, as a disabled drop-down shows none of its own.
-            foreach (Control part in new Control[] { r, r.Mark, r.Title, r.Edit, r.Warn, r.Why, r.Link, r.Over }) tip.SetToolTip(part, said);
+            foreach (Control part in new Control[] { r, r.Mark, r.Title, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over }) tip.SetToolTip(part, said);
             tip.SetToolTip(r.Choice, locked || set == null ? said : said.Length == 0 ? set.Details() : set.Details() + "\n" + said);
             r.Choice.AccessibleName = GestureDef.Full(r.Id); 
             string painted = r.Choice.Shows; // read out too, when the chosen entry does not say it
@@ -3362,7 +3398,7 @@ class SettingsForm : Form {
     void Reveal(string id) {
         GestureRow r = gestures[id];
         tabs[id[0] - '1'].Checked = true;
-        view.Gesture = id; content.ScrollControlIntoView(r); r.Choice.Focus();
+        view.Gesture = id; rows.ScrollControlIntoView(r); content.ScrollControlIntoView(r); r.Choice.Focus();
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return Press(keyData) || base.ProcessCmdKey(ref msg, keyData); }
     // Ctrl+Tab and Ctrl+Shift+Tab go round the gesture tabs from anywhere on the profile page. True if the key was that.
@@ -4568,6 +4604,20 @@ class App : Form {
     }
     static void CheckBlocked(StringBuilder s) {
         Expect(s, "two-finger tap greys", Greyed(Only("TwoFingerTapEnabled", "TapsEnabled")), "1-tap 1-double 2-tap 2-double 2-rollright 2-rollleft");
+        Func<string, string, object, string> does = delegate(string id, string value, object v) { return Conflicts.Does(id, delegate(string n) { return n == value ? v : n == "TapsEnabled" ? (object)1 : null; }) ?? "-"; };
+        Expect(s, "what Windows does with taps", does("1-tap", "", null) + "|" + does("1-double", "", null) + "|" + does("2-tap", "TwoFingerTapEnabled", 1) + "|" + does("2-rollright", "ZoomEnabled", 1) + "|" + does("1-hold", "", null),
+            "Left-click|Double-click|Right-click|Pinch to zoom|-");
+        Expect(s, "what Windows does with three- and four-finger taps", does("3-tap", "ThreeFingerTapEnabled", 1) + "|" + does("3-double", "ThreeFingerTapEnabled", 2) + "|" + does("4-tap", "FourFingerTapEnabled", 3) + "|" + does("4-rollleft", "FourFingerTapEnabled", 4) + "|" + does("3-tap", "ThreeFingerTapEnabled", 9) + "|" + does("3-tap", "ThreeFingerTapEnabled", 0),
+            "Search|Action center|Play/pause|Middle-click|Windows custom action|-");
+        Func<string, int, string> swipes = delegate(string fingers, int v) {
+            List<string> got = new List<string>(); foreach (string way in new string[] { "up", "down", "left", "right" }) got.Add(does((fingers == "Three" ? "3-" : "4-") + way, fingers + "FingerSlideEnabled", v));
+            return string.Join("|", got.ToArray());
+        };
+        Expect(s, "what Windows does with swipes: apps", swipes("Three", 1), "Task view|Show desktop|Switch apps|Switch apps");
+        Expect(s, "what Windows does with swipes: desktops", swipes("Four", 2), "Task view|Show desktop|Switch desktops|Switch desktops");
+        Expect(s, "what Windows does with swipes: audio", swipes("Three", 3), "Volume up|Volume down|Previous track|Next track");
+        Expect(s, "what Windows does with swipes: custom", swipes("Four", 65535), "Windows custom action|Windows custom action|Windows custom action|Windows custom action");
+        Expect(s, "a diagonal is one of its two directions", does("3-upleft", "ThreeFingerSlideEnabled", 1) + "|" + does("4-downright", "FourFingerSlideEnabled", 3), "Task view or switch apps|Volume down or next track");
         Expect(s, "two-finger tap needs tapping on", Greyed(Only("TwoFingerTapEnabled")), "");
         Expect(s, "one-finger tapping takes tap and double tap, not hold", Greyed(Only("TapsEnabled")), "1-tap 1-double");
         List<string> taken = new List<string>(Conflicts.Taken(Only("TapsEnabled"))); taken.Sort(StringComparer.Ordinal);
@@ -4998,18 +5048,44 @@ class App : Form {
             float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
             Size small = new Size((int)(960 * k), (int)(660 * k)); Resized(f, small);
             Expect(s, "the picture and the rows keep a least height", (one("pad").Height >= (int)(155 * k)) + " " + (one("gesturearea").Height >= (int)(160 * k)), "True True");
-            // The picture gives up height for the open tab's rows. Only at its least does the page scroll; the rows never do.
-            ScrollableControl page = (ScrollableControl)one("content"); Control pic = one("pad");
-            Func<string> fit = delegate {
-                Control rows = one("gestures"), list = rows.Controls[0];
-                return (rows.Height >= list.Height) + " " + (pic.Height >= (int)(160 * k) - 1) + " " + page.VerticalScroll.Visible + " " + (page.VerticalScroll.Visible && pic.Height > (int)(160 * k) + 1);
-            };
-            Resized(f, new Size((int)(1200 * k), (int)(800 * k))); Expect(s, "at the default size the picture is least and the page scrolls", fit() + " " + (pic.Height <= (int)(160 * k) + 1), "True True True False True");
-            Resized(f, new Size((int)(1200 * k), (int)(1600 * k))); Expect(s, "a tall window gives the picture the rest", fit() + " " + (pic.Height > (int)(200 * k)), "True True False False True");
+            // The rows scroll under the tabs; the page does not. A short window takes height from the picture.
+            ScrollableControl page = (ScrollableControl)one("content"), area = (ScrollableControl)one("gestures"); Control pic = one("pad");
+            Func<string> fit = delegate { return (area.Height >= (int)(112 * k) - 1) + " " + area.VerticalScroll.Visible + " " + page.VerticalScroll.Visible; };
+            Expect(s, "the least size keeps three rows and no page scroll", fit() + " " + (pic.Height >= (int)(160 * k)), "True True False True");
+            Resized(f, new Size((int)(1200 * k), (int)(1600 * k))); Expect(s, "a tall window gives the picture the rest", fit() + " " + (pic.Height > (int)(300 * k)), "True False False True");
             Expect(s, "the drop-down is level with the name box", one("active").Top.ToString(), one("profilenameframe").Top.ToString());
             Expect(s, "the list is beside the pad and as high", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Height == one("pad").Height) + " " + (one("zoneside").Width == (int)(180 * k)), "True True True");
             Resized(f, new Size((int)(800 * k), (int)(660 * k)));
             Expect(s, "a narrow window narrows the list beside the pad", (one("zoneside").Left > one("pad").Right) + " " + (one("zoneside").Width == (int)(140 * k)) + " " + Laid(f, f.Size), "True True ");
+        }
+        // The window as it is used: a gesture Windows also has, so the banner shows.
+        Config taken = new Config(); Profile tp = new Profile(); Zone tz = new Zone(); tz.Name = "Zone 1"; tz.R = tz.B = .5f;
+        tz.Act["3-tap"] = Deed.Key("LWin"); tp.Zones.Add(tz); taken.Profiles.Add(tp);
+        using (SettingsForm f = new SettingsForm(taken, "", null, delegate { }))
+        using (Form host = Unshown(f)) {
+            Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
+            ScrollableControl page = (ScrollableControl)one("content"), area = (ScrollableControl)one("gestures"); Control pic = one("pad");
+            f.Read = delegate(string n) { return 1; }; f.Warn();
+            Resized(f, new Size((int)(1200 * k), (int)(800 * k)));
+            Expect(s, "at the default size the picture is large and the rows scroll", Clipped.Shown(one("banner")) + " " + (pic.Height >= (int)(300 * k) && pic.Height <= (int)(340 * k)) + " " + (area.Height >= (int)(112 * k) - 1) + " " + area.VerticalScroll.Visible + " " + page.VerticalScroll.Visible, "True True True True False");
+            ((RadioButton)one("fingers3")).Checked = true;
+            Func<string> row = delegate { return Clipped.Shown(one("action-3-tap")) + " " + Clipped.Shown(one("windowsdoes-3-tap")) + " " + one("windowsdoes-3-tap").Text; };
+            Expect(s, "a gesture Windows has says what Windows does", row() + " " + Clipped.Shown(one("windows-3-tap")), "False True Search True");
+            f.Read = delegate(string n) { return n == "ThreeFingerTapEnabled" ? 4 : 1; }; f.Warn();
+            Expect(s, "it follows a change in Windows", row(), "False True Middle-click");
+            f.Read = delegate(string n) { return 0; }; f.Warn();
+            Expect(s, "the drop-down comes back", row() + " " + ((DarkCombo)one("action-3-tap")).Shows, "True False  LWin");
+            f.Read = delegate(string n) { return 1; }; f.Warn();
+            ((RadioButton)one("fingers1")).Checked = true;
+            // A scroll position is only taken by a control that has been made, as on a window that is up.
+            typeof(Control).GetMethod("CreateControl", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new Type[] { typeof(bool) }, null).Invoke(area, new object[] { true });
+            area.AutoScrollPosition = new Point(0, 10000); int down = -area.AutoScrollPosition.Y;
+            ((RadioButton)one("fingers2")).Checked = true;
+            Expect(s, "another tab starts at the top", (down > 0) + " " + area.AutoScrollPosition.Y, "True 0");
+            area.AutoScrollPosition = new Point(0, 10000); down = -area.AutoScrollPosition.Y;
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("addzone"), new object[] { EventArgs.Empty });
+            Expect(s, "another zone starts at the top", (down > 0) + " " + area.AutoScrollPosition.Y, "True 0");
         }
         CheckZones(s);
     }

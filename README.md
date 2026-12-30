@@ -91,7 +91,7 @@ Choices ending in **...** open the action editor. When a row has an **Edit** but
 
 ### Set by Windows
 
-When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row is greyed out, and CornerTap does not run its action or block anything for it. An action you saved is kept and still shown.
+When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row is greyed out and shows what Windows does with it, such as **Task view** or **Left-click**, in place of the drop-down. A choice made for each swipe direction in Windows shows as **Windows custom action**. CornerTap does not run its own action or block anything for it. An action you saved is kept; point at the row to see it.
 
 - **Set by Windows** opens Windows' touchpad settings. Point at the row to see what to change there. Once you change it, the gesture works again within a second, without restarting CornerTap.
 - **Override** is offered for the one-finger **Tap** and **Double tap** only, which Windows' **Tap with a single finger to single-click** uses. It unlocks that gesture in that zone, and Windows still clicks too. It applies when you save. Choosing **Nothing** removes it.
