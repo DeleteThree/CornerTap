@@ -44,7 +44,7 @@ class GestureDef {
     public static string Full(string id) { return FN[id[0] - '1'] + ", " + All[Index(id)].Label.ToLowerInvariant(); }
 }
 
-enum DeedType { Key, Open, Text, Steps, Toggle, Popup, Pause, HoldButton }
+enum DeedType { Key, Open, Text, Steps, Toggle, Popup, Pause, HoldButton, Scroll }
 enum Place { Gesture, Choice, Step } // Choice is a toggle side or a popup choice
 
 // What a gesture does. Value holds the keys, the Open target or the text; Kids the steps, sides or choices.
@@ -52,6 +52,15 @@ class Deed {
     public DeedType Type; public string Value = "", Args = "", Name = ""; public bool Enter; public int Wait;
     public List<Deed> Kids = new List<Deed>();
     public const int MaxSteps = 20, MaxChoices = 12, MinWait = 50, MaxWait = 60000;
+    // For Scroll: how fast the wheel follows, and how long it coasts after the lift, in ms.
+    public int Speed = 2500, Coast = 325;
+    public const int MinSpeed = 500, MaxSpeed = 10000, MaxCoast = 1000;
+    // True if this gesture can have this kind of action. A null id is an action inside another.
+    public static bool Fits(DeedType t, string id) {
+        if (t == DeedType.HoldButton) return id != null && GestureDef.KindOf(id) == GKind.Hold;
+        if (t == DeedType.Scroll) return id != null && id[0] != '1' && GestureDef.KindOf(id) == GKind.Swipe;
+        return true;
+    }
     public static Deed Key(string keys) { Deed d = new Deed(); d.Value = keys; return d; }
     public static bool Allowed(Place place, DeedType t) {
         if (t == DeedType.Pause) return place == Place.Step;
@@ -73,6 +82,7 @@ class Deed {
             case DeedType.Popup: return "Popup: " + Count(Kids.Count, "choice");
             case DeedType.Pause: return "Pause " + (Wait / 1000.0).ToString("0.###", CultureInfo.InvariantCulture) + " s";
             case DeedType.HoldButton: return "Hold " + Value + " button";
+            case DeedType.Scroll: return "Scroll, speed " + Speed + ", coasting " + Coast + " ms";
             default: return KeySender.Show(Value);
         }
     }
@@ -264,6 +274,10 @@ class Config {
             if (!int.TryParse(v.Substring(5).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out d.Wait) || d.Wait < Deed.MinWait || d.Wait > Deed.MaxWait) return null;
         } else if (Prefix(v, "hold:")) {
             d.Type = DeedType.HoldButton; d.Value = v.Substring(5).Trim().ToLowerInvariant(); if (d.Value != "left" && d.Value != "right" && d.Value != "middle") return null;
+        } else if (Prefix(v, "scroll:")) {
+            d.Type = DeedType.Scroll; d.Coast = 0; // no .coast line: it stops at the lift
+            if (!int.TryParse(v.Substring(7).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out d.Speed) || d.Speed < Deed.MinSpeed || d.Speed > Deed.MaxSpeed) return null;
+            if (lines.Value.TryGetValue(path + ".coast", out extra) && (!int.TryParse(extra, NumberStyles.None, CultureInfo.InvariantCulture, out d.Coast) || d.Coast > Deed.MaxCoast)) return null;
         } else if (Word(v, "steps")) d.Type = DeedType.Steps;
         else if (Word(v, "toggle")) d.Type = DeedType.Toggle;
         else if (Word(v, "popup")) d.Type = DeedType.Popup;
@@ -307,11 +321,12 @@ class Config {
     static string OneLine(string s) { return s.Replace('\r', ' ').Replace('\n', ' '); }
     static void Write(StringBuilder s, string path, Deed d) {
         string v = d.Type == DeedType.Open ? "open:" + OneLine(d.Value) : d.Type == DeedType.Text ? "text:" + Escape(d.Value)
-            : d.Type == DeedType.Pause ? "wait:" + d.Wait : d.Type == DeedType.HoldButton ? "hold: " + d.Value : d.Type == DeedType.Key ? d.Value : d.Type.ToString().ToLowerInvariant();
+            : d.Type == DeedType.Scroll ? "scroll: " + d.Speed : d.Type == DeedType.Pause ? "wait:" + d.Wait :d.Type == DeedType.HoldButton ? "hold: " + d.Value : d.Type == DeedType.Key ? d.Value : d.Type.ToString().ToLowerInvariant();
         s.Append(path + "=" + v + "\r\n");
         if (d.Type == DeedType.Open && d.Args.Length > 0) s.Append(path + ".args=" + OneLine(d.Args) + "\r\n");
         if (d.Name.Length > 0) s.Append(path + ".name=" + Escape(d.Name) + "\r\n");
         if (d.Type == DeedType.Text && d.Enter) s.Append(path + ".enter=1\r\n");
+        if (d.Type == DeedType.Scroll) s.Append(path + ".coast=" + d.Coast + "\r\n");
         for (int i = 0; i < d.Kids.Count; i++) Write(s, path + "." + (i + 1), d.Kids[i]);
     }
     static Config Starter() {
@@ -367,7 +382,7 @@ class Config {
         c.SetLimits(global);
         foreach (KeyValuePair<Zone, Lines> a in acts) foreach (string id in a.Value.Value.Keys) {
             if (!GestureDef.Valid(id)) continue;
-            Deed d = Read(a.Value, id, Place.Gesture); if (d != null && (d.Type != DeedType.HoldButton || GestureDef.KindOf(id) == GKind.Hold)) a.Key.Act[id] = d;
+            Deed d = Read(a.Value, id, Place.Gesture); if (d != null && Deed.Fits(d.Type, id)) a.Key.Act[id] = d;
         }
         // Version 2 kept the app or title on each zone: group those into profiles.
         Dictionary<string, Profile> by = new Dictionary<string, Profile>();
@@ -406,7 +421,7 @@ class Config {
         Whole(global, "logdays", 1, 90, ref LogDays);
     }
     public string Text() {
-        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=8\r\n");
+        StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=9\r\n");
         for (int f = 1; f <= 4; f++) s.Append("tapms" + f + "=" + Of(f).Tap + "\r\n");
         for (int f = 1; f <= 4; f++) s.Append("swipemin" + f + "=" + P(Of(f).Swipe) + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("rollms" + f + "=" + Of(f).Roll + "\r\n");
@@ -428,7 +443,7 @@ class Config {
             string v = "";
             foreach (string l in File.ReadAllLines(path)) if (l.Trim().StartsWith("version=")) { v = l.Trim().Substring(8).Trim(); break; }
             int n;
-            if (!int.TryParse(v, out n) || n < 8) File.Copy(path, Path.ChangeExtension(path, v == "7" ? ".v7.ini" : v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
+            if (!int.TryParse(v, out n) || n < 9) File.Copy(path, Path.ChangeExtension(path, v == "8" ? ".v8.ini" : v == "7" ?".v7.ini" : v == "6" ? ".v6.ini" : v == "5" ? ".v5.ini" : v == "4" ? ".v4.ini" : v == "3" ? ".v3.ini" : ".v2.ini"), true);
         }
         // Swapped in whole: a crash on the way leaves the old file, not half a new one.
         string tmp = path + ".tmp"; File.WriteAllText(tmp, Text()); if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
@@ -1460,11 +1475,11 @@ class GestureCombo : DarkCombo {
 
 // Edits one action: a gesture's, or a step, toggle side or popup choice inside another. It works on copies, so Cancel drops everything.
 class ActionDialog : Form {
-    static readonly string[] TypeNames = { "Key", "Open", "Type text", "Steps", "Toggle", "Popup", "Pause", "Hold mouse button" }; // in DeedType order
+    static readonly string[] TypeNames = { "Key", "Open", "Type text", "Steps", "Toggle", "Popup", "Pause", "Hold mouse button", "Scroll" }; // in DeedType order
     static readonly string[] Buttons = { "left", "right", "middle" };
     public Deed Result; public string Id;
     ComboBox count, kind, types = new DarkCombo(), list = new DarkCombo(), button = new DarkCombo(); KeyBox box = new KeyBox(); WrapLabel holdNote;
-    TextBox target = new TextBox(), args = new TextBox(), typed = new TextBox(), name = new TextBox(); CheckBox enter = new CheckBox(); NumericUpDown seconds = new NumericUpDown();
+    TextBox target = new TextBox(), args = new TextBox(), typed = new TextBox(), name = new TextBox(); CheckBox enter = new CheckBox(); NumericUpDown seconds = new NumericUpDown(), speed = new NumericUpDown(), coast = new NumericUpDown(); WrapLabel scrollNote;
     DeedList steps, choices; Deed[] sides = new Deed[2]; WrapLabel[] shown = new WrapLabel[2]; WrapLabel note, hint; Zone zone; string old, keptName = ""; bool named, busy, ready;
     List<GestureDef> offered; List<DeedType> allowed = new List<DeedType>(); Control[] panels = new Control[TypeNames.Length];
     Button ok = new Push(); ToolTip tip = new ToolTip();
@@ -1494,6 +1509,7 @@ class ActionDialog : Form {
             case DeedType.Key: case DeedType.Open: case DeedType.Text: return d.Value.Length > 0;
             case DeedType.Pause: return d.Wait >= Deed.MinWait && d.Wait <= Deed.MaxWait;
             case DeedType.HoldButton: return Array.IndexOf(Buttons, d.Value) >= 0;
+            case DeedType.Scroll: return d.Speed >= Deed.MinSpeed && d.Speed <= Deed.MaxSpeed && d.Coast >= 0 && d.Coast <= Deed.MaxCoast;
             default:
                 int least = d.Type == DeedType.Toggle ? 2 : 1, most = d.Type == DeedType.Steps ? Deed.MaxSteps : d.Type == DeedType.Popup ? Deed.MaxChoices : 2;
                 return d.Kids.Count >= least && d.Kids.Count <= most && d.Kids.TrueForAll(Complete);
@@ -1518,8 +1534,10 @@ class ActionDialog : Form {
     // Opens on this type. No effect if the action is of that type already.
     internal void StartAt(DeedType t) {
         int i = allowed.IndexOf(t); if (i < 0 || i == types.SelectedIndex) return;
-        types.SelectedIndex = i; ActiveControl = t == DeedType.Key ? box : t == DeedType.Open ? target : t == DeedType.Text ? typed : (Control)types;
+        types.SelectedIndex = i; ActiveControl = First(t);
     }
+    // Where the focus goes for a type.
+    Control First(DeedType t) { return t == DeedType.Key ? box : t == DeedType.Open ? target : t == DeedType.Text ? typed : t == DeedType.Scroll ? speed : (Control)types; }
     // An action inside another. named: a popup choice, which has a name in the menu.
     public ActionDialog(Deed start, Place place, string title, bool named) { this.named = named; Build(start, place, title, null); }
 
@@ -1581,7 +1599,7 @@ class ActionDialog : Form {
         }
         Controls.Add(body); Controls.Add(bar); // the bar is docked first, so it stays in view
         Colour(); // every type's fields are made by now
-        ActiveControl = Type == DeedType.Key ? box : Type == DeedType.Open ? target : Type == DeedType.Text ? typed : (Control)types;
+        ActiveControl = First(Type);
         ResumeLayout(false); PerformLayout();
 
         // Sizes from here on are in real pixels.
@@ -1666,6 +1684,16 @@ class ActionDialog : Form {
             for (int i = 0; i < c.Length; i++) SettingsForm.Across(p, i, c[i]);
             return p;
         }
+        if (t == DeedType.Scroll) {
+            TableLayoutPanel p = SettingsForm.Grid("scrollpanel", 0, 0, 100);
+            speed.Name = "speed"; coast.Name = "coast"; speed.Anchor = coast.Anchor = AnchorStyles.Left; speed.Width = coast.Width = 90;
+            speed.Minimum = Deed.MinSpeed; speed.Maximum = Deed.MaxSpeed; speed.Increment = 100; speed.Value = mine ? d.Speed : new Deed().Speed;
+            coast.Maximum = Deed.MaxCoast; coast.Increment = 25; coast.Value = mine ? d.Coast : new Deed().Coast;
+            SettingsForm.Line(p, 0, SettingsForm.Caption("speedcaption", "Speed"), new Frame(speed));
+            SettingsForm.Line(p, 1, SettingsForm.Caption("coastcaption", "Coasting"), new Frame(coast), SettingsForm.Caption("coastunit", "ms"));
+            scrollNote = SettingsForm.Wrap("scrollnote", ScrollHelp(true)); SettingsForm.Across(p, 2, scrollNote);
+            return p;
+        }
         TableLayoutPanel pause = SettingsForm.Grid("pausepanel", 0, 100);
         seconds.Name = "seconds"; seconds.Anchor = AnchorStyles.Left; seconds.Width = 90; seconds.DecimalPlaces = mine && d.Wait % 10 != 0 ? 3 : 2;
         seconds.Minimum = Deed.MinWait / 1000m; seconds.Maximum = Deed.MaxWait / 1000m; seconds.Increment = 0.1m; seconds.Value = mine ? d.Wait / 1000m : 1;
@@ -1690,6 +1718,7 @@ class ActionDialog : Form {
             case DeedType.Text: d.Value = Untab(typed.Text.Replace("\r\n", "\n").Replace('\r', '\n')); d.Enter = enter.Checked; break;
             case DeedType.Pause: d.Wait = (int)Math.Round(seconds.Value * 1000); break;
             case DeedType.HoldButton: d.Value = Buttons[button.SelectedIndex]; break;
+            case DeedType.Scroll: d.Speed = (int)Math.Round(speed.Value); d.Coast = (int)Math.Round(coast.Value); break;
             case DeedType.Toggle: foreach (Deed s in sides) if (s != null) d.Kids.Add(s.Clone()); break;
             default: foreach (Deed s in (d.Type == DeedType.Steps ? steps : choices).Items) d.Kids.Add(s.Clone()); break;
         }
@@ -1702,9 +1731,9 @@ class ActionDialog : Form {
     }
     void Check() {
         if (!ready) return;
-        Deed d = Entered(); ok.Enabled = Complete(d) && (d.Type != DeedType.HoldButton || OnHold);
+        Deed d = Entered(); ok.Enabled = Complete(d) && Deed.Fits(d.Type, Id);
     }
-    bool OnHold { get { return Id != null && GestureDef.KindOf(Id) == GKind.Hold; } }
+    static string ScrollHelp(bool fits) { return fits ? "Follows your fingers until you lift them. Coasting 0 stops at once." : "Only works on a straight swipe with 2, 3 or 4 fingers."; }
     static string HoldHelp(bool hold) { return hold ? "Rest for half a second, drag with one finger, then lift to release the button." : "Only works on a Hold gesture."; }
     // After something that can change how tall the content is.
     void Changed() { if (hint != null) Hint(); Check(); Grow(); }
@@ -1777,7 +1806,7 @@ class ActionDialog : Form {
     }
     // Read again on the way back from Windows settings.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); if (kind != null) Offer(Id.Substring(2)); }
-    void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); if (holdNote != null) holdNote.Text = HoldHelp(OnHold); if (ready) { Check(); Grow(); } }
+    void Pick() { Id = (count.SelectedIndex + 1) + "-" + offered[kind.SelectedIndex].Name; note.Text = Notes(zone, old, Id, Pad.MaxContacts); if (holdNote != null) holdNote.Text = HoldHelp(Deed.Fits(DeedType.HoldButton, Id)); if (scrollNote != null) scrollNote.Text = ScrollHelp(Deed.Fits(DeedType.Scroll, Id)); if (ready) { Check(); Grow(); } }
 }
 
 // Windows touchpad gestures that would fire along with ours. Only ever reads the Windows settings.
@@ -3168,8 +3197,8 @@ class SettingsForm : Form {
         name.Parent.Visible = false;
     }
     // The gesture rows. Every valid gesture has one, made once, on the tab of its number of fingers.
-    static readonly DeedType[] Kinds = { DeedType.Key, DeedType.Text, DeedType.Open, DeedType.Steps, DeedType.Toggle, DeedType.Popup };
-    static readonly string[] KindNames = { "Key or shortcut...", "Type text...", "Open...", "Steps...", "Toggle...", "Popup..." };
+    static readonly DeedType[] Kinds = { DeedType.Key, DeedType.Text, DeedType.Open, DeedType.Steps, DeedType.Toggle, DeedType.Popup, DeedType.Scroll };
+    static readonly string[] KindNames = { "Key or shortcut...", "Type text...", "Open...", "Steps...", "Toggle...", "Popup...", "Scroll..." };
     static readonly string[] HoldNames = { "Hold left button", "Hold right button", "Hold middle button" };
     static readonly string[] HoldValues = { "left", "right", "middle" };
     // Taps go in the first column; swipes and edges in the second.
@@ -3224,7 +3253,8 @@ class SettingsForm : Form {
         r.Link.LinkClicked += delegate { OpenTouchpad(); };
         r.Over.LinkClicked += delegate { Override(r.Id); };
         r.Fixed.Name = "windowsdoes-" + id; r.Fixed.UseMnemonic = false; r.Fixed.AutoSize = false; r.Fixed.AutoEllipsis = true; r.Fixed.Tag = "ellipsis"; r.Fixed.TextAlign = ContentAlignment.MiddleLeft; r.Fixed.Visible = false;
-        r.Choice.Items.Add("Nothing"); r.Choice.Items.AddRange(KindNames);
+        r.Choice.Items.Add("Nothing");
+        for (int i = 0; i < Kinds.Length; i++) if (Deed.Fits(Kinds[i], id)) r.Choice.Items.Add(KindNames[i]);
         if (GestureDef.KindOf(id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
         r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over });
@@ -3762,6 +3792,8 @@ class App : Form {
         if (z == null) return "no action set here";
         if (popup != null) return "popup open";
         if (hold.Down) return "mouse button held";
+        // A scroll follows the fingers, so one judged at the lift never runs.
+        if (z.Act[id].Type == DeedType.Scroll) return "scroll did not start";
         GKind kind = GestureDef.KindOf(id);
         if (kind == GKind.Double) gate.Arm(Now); // single taps arm it at their lift, in Done
         else if (kind == GKind.Hold) { if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); }
@@ -4382,7 +4414,7 @@ class App : Form {
         Expect(s, "version 4 keys after saving", Sent(Config.Load(tmp).Profiles[0].Zones[0]), want);
         Expect(s, "version 4 file is copied first", File.Exists(v4) && File.ReadAllText(v4) == old ? "v4" : "wrong", "v4");
         File.Delete(v4); c.Save(tmp);
-        Expect(s, "version 8 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 9 file is not copied", File.Exists(v4) ? "copied" : "not copied", "not copied");
         string v5 = Path.ChangeExtension(tmp, ".v5.ini"), older = head.Replace("version=4", "version=5") + "2-tap=a\r\n";
         File.WriteAllText(tmp, older); c.Save(tmp);
         Expect(s, "version 5 file is copied first", File.Exists(v5) && File.ReadAllText(v5) == older ? "v5" : "wrong", "v5");
@@ -4447,10 +4479,10 @@ class App : Form {
         string old = "# x\r\nversion=3\r\ntapms=300\r\nswipemin=9\r\n\r\n[profile]\r\nname=version=2\r\napps=firefox\r\ntitle=\r\n\r\n[zone]\r\nname=Z\r\nrect=0,70,25,100\r\n1-tap=<\r\n3-down=Win+d\r\n";
         File.WriteAllText(tmp, old); Config c = Config.Load(tmp); c.Save(tmp);
         Expect(s, "version 3 file is copied", File.Exists(v3) && File.ReadAllText(v3) == old && !File.Exists(v2) ? "v3" : "wrong", "v3");
-        Expect(s, "saved as version 8", Array.IndexOf(File.ReadAllLines(tmp), "version=8") >= 0 ? "8" : "other", "8");
+        Expect(s, "saved as version 9", Array.IndexOf(File.ReadAllLines(tmp), "version=9") >= 0 ? "9" : "other", "9");
         Expect(s, "version 3 settings reload the same", Config.Load(tmp).Text() == c.Text() && c.Text().Contains("1-tap=<\r\n3-down=Win+d\r\n") ? "same" : "different", "same");
         File.Delete(v3); c.Save(tmp);
-        Expect(s, "version 8 file is not copied", File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
+        Expect(s, "version 9 file is not copied",File.Exists(v2) || File.Exists(v3) || File.Exists(v4) ? "copied" : "not copied", "not copied");
         File.WriteAllText(tmp, "[zone]\r\nname=version=3\r\nrect=0,0,100,100\r\n1-tap=x\r\n"); c.Save(tmp);
         Expect(s, "file without a version is copied as version 2", File.Exists(v2) && !File.Exists(v3) ? "v2" : "wrong", "v2");
         File.WriteAllText(tmp, "version=4\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n4-upleft=a\r\n1-edgetop=b\r\n2-edgetop=c\r\n5-tap=d\r\n1-nope=e\r\n2-hold=f\r\n1-double=g\r\n");
@@ -4516,7 +4548,7 @@ class App : Form {
         }
         File.Delete(tmp);
         Expect(s, "no file: the starter ends with Default", Names(Config.Load(tmp)), "YouTube Default*");
-        File.Delete(tmp); File.Delete(v7); File.Delete(Path.ChangeExtension(tmp, ".v2.ini"));
+        File.Delete(tmp); File.Delete(v7); File.Delete(Path.ChangeExtension(tmp, ".v2.ini")); File.Delete(Path.ChangeExtension(tmp, ".v8.ini"));
     }
     // Every limit and log setting, rows one to four.
     static string Kept(Config c) {
@@ -4747,6 +4779,7 @@ class App : Form {
         CheckPopup(s);
         CheckEditor(s);
         CheckMouseSettings(s, outPath);
+        CheckScrollConfig(s, outPath);
         CheckTheme(s);
         CheckPicture(s);
         CheckRows(s);
@@ -4831,6 +4864,17 @@ class App : Form {
                 Send(h, 0x100, (IntPtr)(int)Keys.Down, IntPtr.Zero); Send(h, 0x20A, (IntPtr)(-120 << 16), IntPtr.Zero);
                 Expect(s, "arrows and wheel leave the closed " + id + " alone", (d.SelectedIndex == at) + " " + (has(f, id) == before), "True True");
             }
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            string on = "";
+            for (int n = 1; n <= 4; n++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n) && box(get, n + "-" + g.Name).Items.Contains("Scroll...")) on += n + "-" + g.Name + " ";
+            Expect(s, "Scroll is for straight swipes with more than one finger", on, "2-left 2-right 2-up 2-down 3-left 3-right 3-up 3-down 4-left 4-right 4-up 4-down ");
+            string started = ""; f.Editor = delegate(ActionDialog d) {
+                ComboBox types = (ComboBox)d.Controls.Find("type", true)[0]; started = types.GetItemText(types.SelectedItem) + " " + d.ActiveControl.Name;
+                typeof(ActionDialog).GetMethod("Accept", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(d, null); return DialogResult.OK;
+            };
+            ((RadioButton)get("fingers3")).Checked = true; pick(box(get, "3-up"), "Scroll...");
+            Expect(s, "Scroll... opens the editor and sets the gesture", started + " / " + has(f, "3-up").Trim() + " / " + box(get, "3-up").SelectedItem + " " + Clipped.Shown(get("edit-3-up")), "Scroll speed / Scroll / Scroll... True");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             Control row = get("gesture-1-tap").Parent; pick(box(get, "1-tap"), "Left click");
@@ -5754,7 +5798,44 @@ class App : Form {
         Zone r = Config.Load(tmp).Profiles[0].Zones[0]; File.Delete(tmp);
         Expect(s, "bad mouse holds are dropped", string.Join(" ", r.Ids().ToArray()) + " / " + r.Act["1-double"].Label() + " / " + r.Act["3-hold"].Value, "1-double 3-hold / Popup: 1 choice / right");
     }
+    static void CheckScrollConfig(StringBuilder s, string outPath) {
+        string tmp = outPath + ".scroll.ini", v8 = Path.ChangeExtension(tmp, ".v8.ini"); File.Delete(tmp); File.Delete(v8);
+        Config c = new Config(); Profile p = new Profile(); Zone z = new Zone(); z.R = z.B = 1; p.Zones.Add(z); c.Profiles.Add(p);
+        Deed up = Made(DeedType.Scroll, ""), down = Made(DeedType.Scroll, ""); up.Speed = 500; up.Coast = 1000; down.Speed = 10000; down.Coast = 0;
+        z.Act["3-up"] = up; z.Act["2-down"] = down;
+        c.Save(tmp); string file = File.ReadAllText(tmp); Zone back = Config.Load(tmp).Profiles[0].Zones[0];
+        Func<string, string> got = delegate(string id) { Deed d; return back.Act.TryGetValue(id, out d) ? d.Type + " " + d.Speed + " " + d.Coast : "none"; };
+        Expect(s, "scroll survives save and load", got("3-up") + " / " + got("2-down"), "Scroll 500 1000 / Scroll 10000 0");
+        Expect(s, "scroll lines", file.Contains("\r\n3-up=scroll: 500\r\n3-up.coast=1000\r\n") ? "yes" : "no", "yes");
+        Expect(s, "scroll label", new Deed { Type = DeedType.Scroll }.Label() + " / " + new Deed { Type = DeedType.Scroll }.Details(), "Scroll, speed 2500, coasting 325 ms / Scroll, speed 2500, coasting 325 ms");
+        const string head = "version=9\r\n[profile]\r\n[zone]\r\nrect=0,0,100,100\r\n";
+        File.WriteAllText(tmp, head + "2-up=scroll: 499\r\n2-down=scroll: 10001\r\n2-left=scroll: fast\r\n2-right=scroll: 900\r\n2-right.coast=1001\r\n3-up=scroll: 900\r\n3-up.coast=x\r\n3-down=scroll: 900\r\n3-down.coast=-1\r\n"
+            + "1-up=scroll: 900\r\n2-upleft=scroll: 900\r\n2-tap=scroll: 900\r\n4-left=popup\r\n4-left.1=scroll: 900\r\n4-left.2=a\r\n4-up=scroll: 900\r\n");
+        back = Config.Load(tmp).Profiles[0].Zones[0];
+        Expect(s, "bad scrolls are dropped", string.Join(" ", back.Ids().ToArray()) + " / " + back.Act["4-left"].Label(), "4-left 4-up / Popup: 1 choice");
+        Expect(s, "no coast line means no coasting", got("4-up"), "Scroll 900 0");
+        string old = "version=8\r\n" + Marked(Section("Default", "", "", "def")) + Section("app", "firefox", "", "app");
+        Config o = Loaded(tmp, old); o.Save(tmp);
+        Expect(s, "version 8 keeps the profile order", Names(o) + " / " + Names(Config.Load(tmp)), "Default* app / Default* app");
+        Expect(s, "version 8 file is copied first", File.Exists(v8) && File.ReadAllText(v8) == old ? "v8" : "wrong", "v8");
+        Zone three = new Zone(); three.R = three.B = 1; three.Act["3-up"] = Made(DeedType.Scroll, ""); Profile tp = new Profile(); tp.Zones.Add(three); Config t = Of(tp);
+        Expect(s, "a scroll counts as a swipe", three.HasSwipe(3) + " " + three.HoldsPointer(3, .5f, .5f) + " " + t.HasSwipe(3, .5f, .5f, delegate { return true; }), "True True True");
+        File.Delete(tmp); File.Delete(v8);
+    }
     static void CheckEditor(StringBuilder s) {
+        Zone rolled = new Zone(); Deed scroll = Made(DeedType.Scroll, ""); scroll.Speed = 4000; scroll.Coast = 50; rolled.Act["3-up"] = scroll;
+        using (ActionDialog e = new ActionDialog(rolled, "3-up", Only())) {
+            Control yes = e.Controls.Find("ok", true)[0];
+            Func<string> state = delegate { return e.Id + " " + yes.Enabled + " " + e.Controls.Find("scrollnote", true)[0].Text.StartsWith("Only"); };
+            Expect(s, "the editor keeps a scroll", Flat(e.Entered()), Flat(scroll));
+            string seen = state();
+            ComboBox gesture = (ComboBox)e.Controls.Find("gesture", true)[0];
+            gesture.SelectedIndex = gesture.Items.IndexOf("Tap"); seen += " / " + state();
+            gesture.SelectedIndex = gesture.Items.IndexOf("Swipe up-left"); seen += " / " + state();
+            gesture.SelectedIndex = gesture.Items.IndexOf("Swipe left"); seen += " / " + state();
+            ((ComboBox)e.Controls.Find("fingers", true)[0]).SelectedIndex = 0; seen += " / " + state();
+            Expect(s, "a scroll needs a straight swipe with more than one finger", seen, "3-up True False / 3-tap False True / 3-upleft False True / 3-left True False / 1-left False True");
+        }
         using (ActionDialog e = new ActionDialog(new Zone(), null, Only())) {
             ComboBox types = (ComboBox)e.Controls.Find("type", true)[0], gesture = (ComboBox)e.Controls.Find("gesture", true)[0]; Control yes = e.Controls.Find("ok", true)[0];
             types.SelectedIndex = types.Items.IndexOf("Hold mouse button");
