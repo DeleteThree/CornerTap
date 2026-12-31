@@ -174,6 +174,16 @@ Windows sends the scrolling to a window of its choice, normally the one under th
 
 **Scroll** also works while CornerTap's own window is in front, using the **Default** profile only. Other actions don't run there.
 
+#### Apps that only move when you lift
+
+Some apps, Excel among them, do not redraw CornerTap's scrolling while your fingers are moving. The page moves only once you lift. Let Windows scroll there instead:
+
+1. Keep **Drag two fingers to scroll** turned on in Windows. CornerTap then leaves two-finger scrolling to Windows, shown as **Set by Windows**.
+2. For each app where you want CornerTap's speed and coasting, add a profile with **Scroll** on **Swipe up** and **Swipe down**, and use **Override** on both rows.
+3. In Firefox, also set `apz.windows.use_direct_manipulation` to `false` in `about:config` and restart it. Otherwise Firefox follows Windows' scrolling at the same time as CornerTap's.
+
+Apps without such a profile scroll at Windows' own speed.
+
 ### Tuning
 
 Click **Tuning & log** in the sidebar. It sets how CornerTap reads your fingers and whether touches are logged. Change a limit only if a gesture misfires. Click a profile to go back.

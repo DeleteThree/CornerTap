@@ -217,7 +217,8 @@ class Config {
     // The gestures Windows has taken; null: none. A zone's action for one is ignored unless the zone overrides it.
     // Asked on the input path, so it must not read the registry.
     public Func<string, bool> Locked;
-    bool Off(Zone z, string id) { return Locked != null && Locked(id) && !z.Override.Contains(id); }
+    public Func<Zone, string, bool> Barred; // what may not run where the fingers are now
+    bool Off(Zone z, string id) { return Barred != null && Barred(z, id) || Locked != null && Locked(id) && !z.Override.Contains(id); }
     bool Has(Zone z, string id) { return z.Act.ContainsKey(id) && !Off(z, id); }
     public Zone Find(string g, float x, float y, Func<Profile, bool> ok) {
         return First(delegate(Zone z) { return Has(z, g) && z.Contains(x, y); }, ok);
@@ -524,7 +525,41 @@ static class KeySender {
     // Only the presses, or only the releases: for a held click that turns into a drag.
     public static void Press(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(0, a.Count / 2)); }
     public static void LetGo(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(a.Count / 2, a.Count / 2)); }
-    static void Put(List<INPUT> a) { SendInput((uint)a.Count, a.ToArray(), Marshal.SizeOf(typeof(INPUT))); }
+    static void Put(List<INPUT> a) { INPUT[] all = a.ToArray(); Post(delegate { SendInput((uint)all.Length, all, Marshal.SizeOf(typeof(INPUT))); }); }
+    // Input goes out in order from a thread of its own. Sent from the thread that owns the mouse hook, it
+    // waits for that hook while Windows' own tap click is waiting for it too: after 300 ms that click gets through.
+    static readonly Queue<Action> outbox = new Queue<Action>();
+    static Thread sender; static bool sending;
+    public static void Post(Action act) {
+        if (Thread.CurrentThread == sender) { act(); return; } // already in turn
+        lock (outbox) {
+            outbox.Enqueue(act);
+            if (sender == null) { sender = new Thread(Sending); sender.IsBackground = true; sender.Start(); }
+            Monitor.PulseAll(outbox);
+        }
+    }
+    static void Sending() {
+        for (;;) {
+            Action act;
+            lock (outbox) {
+                sending = false; Monitor.PulseAll(outbox);
+                while (outbox.Count == 0) Monitor.Wait(outbox);
+                act = outbox.Dequeue(); sending = true;
+            }
+            try { act(); } catch (Exception) { } // one failed send must not stop the later ones
+        }
+    }
+    // Waits, at most ms, until everything posted has gone out: before the program ends, or a release would be lost.
+    public static bool Flush(int ms) {
+        long until = DateTime.UtcNow.Ticks + ms * TimeSpan.TicksPerMillisecond;
+        lock (outbox) {
+            while (outbox.Count > 0 || sending) {
+                int left = (int)((until - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond);
+                if (left <= 0 || !Monitor.Wait(outbox, left)) return false;
+            }
+        }
+        return true;
+    }
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
@@ -541,11 +576,11 @@ static class KeySender {
     // Moves the pointer by real mouse input, so that drags follow. An absolute position, as Windows
     // would scale and speed up a relative one.
     public static void Move(Point by) {
-        Physical(delegate {
+        Post(delegate { Physical(delegate { // the position is read in turn, after the moves before this one
             Point at; if (!GetCursorPos(out at)) return;
             Rectangle all = new Rectangle(GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)); // the virtual screen
             if (all.Width > 0 && all.Height > 0) Put(new List<INPUT> { MoveTo(new Point(at.X + by.X, at.Y + by.Y), all) });
-        });
+        }); });
     }
     // Windows reads a position as 65536ths of all screens together, rounding down.
     static INPUT MoveTo(Point to, Rectangle all) {
@@ -3528,6 +3563,13 @@ class SettingsForm : Form {
     // What the last touch measured and, with the values in the boxes, what it counts as.
     void ShowLast() {
         if (touched == null) return;
+        // Each text set below would lay the whole window out again, which takes long enough to delay the next click.
+        List<Control> held = new List<Control>(); // innermost first
+        foreach (Control from in new Control[] { last, measures[0, 0], activates })
+            for (Control c = from == activates ? from : from.Parent; c != null; c = c.Parent) if (!held.Contains(c)) { c.SuspendLayout(); held.Add(c); }
+        try { Judge(); } finally { foreach (Control c in held) c.ResumeLayout(true); }
+    }
+    void Judge() {
         counted = touched.Counts(touchedAt, cfg);
         string name;
         if (counted != null) name = GestureDef.All[GestureDef.Index(counted)].Label + (touched.Took != null && !counted.EndsWith("-hold") ? " (scrolled)" : "");
@@ -4333,7 +4375,7 @@ class App : Form {
     public static long Now { get { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency; } }
 
     public App(string iniPath) {
-        ini = iniPath; cfg = Config.Load(ini); active = Front.Active;
+        ini = iniPath; cfg = Config.Load(ini); active = delegate(Profile p) { return Front.Mine ? p.IsDefault : Front.Active(p); }; OwnWindow(cfg);
         // What Windows has is read once a second, so the hook never waits for the registry.
         taken = Conflicts.Taken(Conflicts.Read); cfg.Locked = Taken;
         look.Interval = 1000; look.Tick += delegate { taken = Conflicts.Taken(Conflicts.Read); }; look.Start();
@@ -4361,7 +4403,7 @@ class App : Form {
             try { LetGoHeld("exit"); hold.LastTry(); ClosePopup(); runner.Stop(); seq.Cancel(); }
             finally {
                 Microsoft.Win32.SystemEvents.SessionSwitch -= left; Microsoft.Win32.SystemEvents.SessionEnding -= ending; Microsoft.Win32.SystemEvents.PowerModeChanged -= power;
-                UnhookWindowsHookEx(hook); tray.Visible = false; gestures.Flush();
+                KeySender.Flush(1000); UnhookWindowsHookEx(hook); tray.Visible = false; gestures.Flush();
             }
         };
         seq.Cfg = cfg; seq.Ok = active; seq.Run = Ran; seq.Send = SendClick;
@@ -4375,7 +4417,7 @@ class App : Form {
     void ShowSettings() {
         if (ui != null) { ui.Show(); ui.Restore(); ui.Activate(); return; }
         Opening.While(delegate {
-            ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; cfg = seq.Cfg = c; ApplyLog(); }, OpenLog);
+            ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; OwnWindow(c); cfg = seq.Cfg = c; ApplyLog(); }, OpenLog);
             ui.FormClosed += delegate { ui = null; };
             ui.Restart = Restart;
             ui.Show(); ui.Restore(); ui.Activate(); ui.Refresh();
@@ -4634,14 +4676,20 @@ class App : Form {
                 if (popup != null) p.Rec.UseUp(); // zones pause while it is open
                 scroll.Do(delegate(Scroller s) { s.Stop(); }); // any touch ends a coast
             }
-            if (on.Checked) scroll.Do(delegate(Scroller s) { s.Update(p.Rec, t, cfg, ScrollsIn, RefuseScroll); });
+            if (on.Checked) scroll.Do(delegate(Scroller s) { s.Update(p.Rec, t, cfg, active, RefuseScroll); });
             Watch(p.Rec, t);
             if ((was || same) && p.Rec.Active.Count == 0) Done(p.Rec, t);
         }
         if (ui != null) ui.Touch();
     }
-    // Scrolling also works in CornerTap's own window, with the Default profile.
-    bool ScrollsIn(Profile p) { return Front.Mine ? p.IsDefault : active(p); }
+    // In CornerTap's own window only the Default profile applies, and only to scrolling and to taps that click:
+    // with Windows' own tap turned off, there would otherwise be no way to tap anything there.
+    static void OwnWindow(Config c) { c.Barred = delegate(Zone z, string id) { return Front.Mine && !InOwnWindow(z, id); }; }
+    static bool InOwnWindow(Zone z, string id) {
+        Deed d; if (!z.Act.TryGetValue(id, out d)) return false;
+        GKind k = GestureDef.KindOf(id);
+        return d.Type == DeedType.Scroll || (k == GKind.Tap || k == GKind.Double) && d.Type == DeedType.Key && KeySender.Clicks(d.Value);
+    }
     // Asked when a scroll is about to start: why it may not, or null.
     string RefuseScroll() {
         seq.Scrolling(Front.Window); // first, as the waiting tap may open a popup or start an action
@@ -4727,7 +4775,7 @@ class App : Form {
     }
     void SendClick(Click c) {
         if (!gate.Pass(c)) SendAt(c.At, c.Keys);
-        else { SetCursorPos(c.At.X, c.At.Y); KeySender.Press(c.Keys); } // still held: drag from where it was pressed
+        else KeySender.Post(delegate { SetCursorPos(c.At.X, c.At.Y); KeySender.Press(c.Keys); }); // still held: drag from where it was pressed
     }
     // Opens it as a double click would. Called on the Runner's thread.
     bool OpenTarget(string target, string args) {
@@ -4740,7 +4788,9 @@ class App : Form {
         }
     }
     static void SendAt(Point at, string keys) {
-        Point back; GetCursorPos(out back); SetCursorPos(at.X, at.Y); KeySender.Send(keys); SetCursorPos(back.X, back.Y);
+        KeySender.Post(delegate { // the pointer stays there until the click has gone
+            Point back; GetCursorPos(out back); SetCursorPos(at.X, at.Y); KeySender.Send(keys); SetCursorPos(back.X, back.Y);
+        });
     }
 
     // ---- self-checks ----
@@ -5163,6 +5213,13 @@ class App : Form {
         tapped(); q.Start(200, w); q.Result(new string[] { "1-tap" }, .7f, .5f, Point.Empty, 280, w);
         Expect(s, "double is not late", log + " " + q.Late, "1-double b; False");
         Expect(s, "click actions", KeySender.Clicks("LButton") + " " + KeySender.Clicks("Ctrl+RButton") + " " + KeySender.Clicks("a"), "True True False");
+
+        int caller = Thread.CurrentThread.ManagedThreadId; bool away = true; string sent = "";
+        KeySender.Post(delegate { Thread.Sleep(20); away &= Thread.CurrentThread.ManagedThreadId != caller; sent += "a"; KeySender.Post(delegate { sent += "b"; }); sent += "c"; });
+        KeySender.Post(delegate { throw new InvalidOperationException(); });
+        KeySender.Post(delegate { sent += "d"; });
+        bool drained = KeySender.Flush(2000);
+        Expect(s, "input is sent from its own thread, in order", drained + " " + away + " " + sent, "True True abcd");
 
         Config only = Of(Full(0, "1-double=b")); ClickGate gate = new ClickGate();
         q = Seq(only); q.Start(0, w); q.Keep(gate.Keep(0x201, Point.Empty), true); q.Keep(gate.Keep(0x204, Point.Empty), true);
@@ -5776,6 +5833,11 @@ class App : Form {
         string kept = Path.GetTempFileName(); Deed saved; w.Save(kept);
         Expect(s, "scrolling locks a swipe and saving keeps its action", w.HasSwipe(2, .5f, .5f, any) + " " + (w.Find("2-left", .5f, .5f, any) != null) + " " + (Config.Load(kept).Profiles[0].Zones[0].Act.TryGetValue("2-left", out saved) ? saved.Value : "lost"), "False False x");
         File.Delete(kept);
+
+        Zone mine = new Zone(); mine.R = mine.B = 1; mine.Act["1-tap"] = Deed.Key("LButton"); mine.Act["2-tap"] = Deed.Key("Ctrl+C"); mine.Act["3-up"] = Deed.Key("LButton");
+        Config o = new Config(); Profile op = new Profile(); op.Zones.Add(mine); o.Profiles.Add(op);
+        o.Barred = delegate(Zone q, string g) { return !InOwnWindow(q, g); };
+        Expect(s, "only a tap that clicks works in CornerTap's own window", (o.Find("1-tap", .5f, .5f, any) != null) + " " + (o.Find("2-tap", .5f, .5f, any) != null) + " " + (o.Find("3-up", .5f, .5f, any) != null), "True False False");
 
         z.Override.Add("1-tap");
         Expect(s, "an overridden gesture is warned about as a clash", Banner(c, 1).Contains("It clashes with one-finger tap in: P > Z1") + " " + Banner(c, 1).Contains("Turned off here: one-finger double tap"), "True True");
@@ -7388,8 +7450,8 @@ class App : Form {
                 using (ThreadExceptionDialog box = new ThreadExceptionDialog(e.Exception))
                     if (box.ShowDialog() == DialogResult.Abort) { Application.Exit(); Environment.Exit(0); }
             };
-            AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); };
-            AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); };
+            AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); KeySender.Flush(1000); };
+            AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); KeySender.Flush(1000); };
             try {
                 string shared = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap");
                 AsUser.Do(delegate { ini = SharedIni(dir, shared); });
