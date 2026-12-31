@@ -192,6 +192,7 @@ class Profile {
 // Spacing: the least gap between landings for a roll, as a share of the pad width; 0 is off.
 class Limits {
     public int Tap = 350; public int Roll; public float Spacing; public float Swipe = 0.07f;
+    public int Hold = 500; // how long the fingers rest before a hold runs, in ms
     public Limits Clone() { return (Limits)MemberwiseClone(); }
 }
 
@@ -367,7 +368,7 @@ class Config {
             try {
                 if (cur != null) {
                     if (k == "name") cur.Name = v; else if (k == "rect") SetRect(cur, v.Split(','), 0); else if (k == "when") cur.When = v;
-                    else if (k == "override") { foreach (string id in v.Split(',')) if (Conflicts.Overridable(id.Trim())) cur.Override.Add(id.Trim()); }
+                    else if (k == "override") { foreach (string id in v.Split(',')) if (GestureDef.Valid(id.Trim())) cur.Override.Add(id.Trim()); }
                     else if (ActLine(k)) {
                         Lines lines; if (!acts.TryGetValue(cur, out lines)) acts[cur] = lines = new Lines();
                         lines.Add(k, v);
@@ -414,6 +415,7 @@ class Config {
             Limits r = Of(f);
             Whole(global, "tapms", 150, 600, ref r.Tap); Whole(global, "tapms" + f, 150, 600, ref r.Tap);
             Percent(global, "swipemin", .05f, .25f, ref r.Swipe); Percent(global, "swipemin" + f, .05f, .25f, ref r.Swipe);
+            Whole(global, "holdms" + f, 200, 1500, ref r.Hold);
             if (f == 1) continue;
             Whole(global, "rollms" + f, 10, 200, ref r.Roll); Percent(global, "spacing" + f, 0, .4f, ref r.Spacing);
         }
@@ -426,6 +428,7 @@ class Config {
         for (int f = 1; f <= 4; f++) s.Append("swipemin" + f + "=" + P(Of(f).Swipe) + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("rollms" + f + "=" + Of(f).Roll + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("spacing" + f + "=" + P(Of(f).Spacing) + "\r\n");
+        for (int f = 1; f <= 4; f++) s.Append("holdms" + f + "=" + Of(f).Hold + "\r\n");
         s.Append("log=" + (Log ? "1" : "0") + "\r\nlogdays=" + LogDays + "\r\n");
         foreach (Profile p in Profiles) {
             s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n" + (p.IsDefault ? "default=1\r\n" : ""));
@@ -437,7 +440,8 @@ class Config {
         }
         return s.ToString();
     }
-    public void Save(string path) {
+    public void Save(string path) { AsUser.Do(delegate { Write(path); }); }
+    void Write(string path) {
         // Keep a copy of a file from an older version before writing over it.
         if (File.Exists(path)) {
             string v = "";
@@ -521,6 +525,38 @@ static class KeySender {
     public static void Press(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(0, a.Count / 2)); }
     public static void LetGo(string keys) { List<INPUT> a = Build(keys); Put(a.GetRange(a.Count / 2, a.Count / 2)); }
     static void Put(List<INPUT> a) { SendInput((uint)a.Count, a.ToArray(), Marshal.SizeOf(typeof(INPUT))); }
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
+    // Runs this in real screen pixels, also with monitors at different scales.
+    static void Physical(Action act) {
+        IntPtr old = IntPtr.Zero;
+        try { old = SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { } // -4: per monitor, from Windows 10 1703
+        try { act(); } finally { if (old != IntPtr.Zero) SetThreadDpiAwarenessContext(old); }
+    }
+    // The pixels a move across the whole trackpad is worth: the main screen's width at Windows' middle pointer speed, 10.
+    public static float DragWidth() {
+        float width = 0; Physical(delegate { width = GetSystemMetrics(0) * SystemInformation.MouseSpeed / 10f; }); return width;
+    }
+    // Moves the pointer by real mouse input, so that drags follow. An absolute position, as Windows
+    // would scale and speed up a relative one.
+    public static void Move(Point by) {
+        Physical(delegate {
+            Point at; if (!GetCursorPos(out at)) return;
+            Rectangle all = new Rectangle(GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)); // the virtual screen
+            if (all.Width > 0 && all.Height > 0) Put(new List<INPUT> { MoveTo(new Point(at.X + by.X, at.Y + by.Y), all) });
+        });
+    }
+    // Windows reads a position as 65536ths of all screens together, rounding down.
+    static INPUT MoveTo(Point to, Rectangle all) {
+        INPUT i = new INPUT(); i.u.mi.flags = 0xC001; i.u.mi.extra = Tag; // move, absolute, virtual desktop
+        long x = Math.Max(0, Math.Min(all.Width - 1, to.X - all.X)), y = Math.Max(0, Math.Min(all.Height - 1, to.Y - all.Y));
+        i.u.mi.dx = (int)((x * 65536 + all.Width - 1) / all.Width); i.u.mi.dy = (int)((y * 65536 + all.Height - 1) / all.Height);
+        return i;
+    }
+    public static string DescribeMove(Point to, Rectangle all) {
+        INPUT i = MoveTo(to, all); return "m" + i.u.mi.flags + " " + i.u.mi.dx + " " + i.u.mi.dy + (i.u.mi.extra == Tag ? "" : "?");
+    }
     public const int ChunkSize = 32;
     // Long text in pieces that can each be sent as one unit, never splitting an emoji.
     public static List<string> Chunks(string text) {
@@ -648,15 +684,16 @@ class GestureLog {
                 while (queue.Count == 0) Monitor.Wait(queue);
                 items = queue.ToArray(); queue.Clear(); busy = true;
             }
-            try {
-                StringBuilder add = new StringBuilder(); bool trim = false;
-                foreach (string line in items) if (line == null) trim = true; else add.Append(line).Append("\r\n");
-                if (add.Length > 0) File.AppendAllText(path, add.ToString());
-                if (!File.Exists(path)) continue;
-                if (trim && days > 0) Prune();
-                if (new FileInfo(path).Length > MaxBytes) Halve();
-            } catch (Exception) { } // the lines are dropped; gestures carry on
+            try { AsUser.Do(delegate { Keep(items); }); } catch (Exception) { } // the lines are dropped; gestures carry on
         }
+    }
+    void Keep(string[] items) {
+        StringBuilder add = new StringBuilder(); bool trim = false;
+        foreach (string line in items) if (line == null) trim = true; else add.Append(line).Append("\r\n");
+        if (add.Length > 0) File.AppendAllText(path, add.ToString());
+        if (!File.Exists(path)) return;
+        if (trim && days > 0) Prune();
+        if (new FileInfo(path).Length > MaxBytes) Halve();
     }
     void Prune() {
         DateTime oldest = Now().AddHours(-24 * days), at;
@@ -680,8 +717,8 @@ class GestureLog {
     public static string Line(Recognizer q, string end) {
         StringBuilder s = new StringBuilder();
         s.Append(q.Fingers + (q.Fingers == 1 ? " finger  " : " fingers  ") + q.Duration + " ms");
-        if (q.RollTime != null) s.Append("  roll " + q.RollTime.Value + " ms");
-        if (q.Spacing != null) s.Append("  spacing " + Recognizer.Share(q.Spacing.Value));
+        if (q.RollTime != null) s.Append("  first-to-last " + q.RollTime.Value + " ms");
+        if (q.Spacing != null) s.Append("  gap " + Recognizer.Share(q.Spacing.Value));
         s.Append("  moved " + Recognizer.Share(q.Travel) + "  landed");
         foreach (Recognizer.Landing l in q.Landings) s.Append(" " + l.Ms + "@" + At(l.X) + "," + At(l.Y));
         return s.Append("  -> " + end).ToString();
@@ -751,29 +788,89 @@ class Runner {
 
 // Turns finger positions (0..1) into gestures. No Windows calls, so it can be self-tested.
 class Recognizer {
-    public const int SwipeMs = 500, HoldMs = 500; public const float Tall = 1.4f; // the pad is wider than tall
+    public const int SwipeMs = 500; public const float Tall = 1.4f; // the pad is wider than tall
     public Dictionary<int, Pt> Active = new Dictionary<int, Pt>();
     public Point Cursor0; public int MaxFingers; public long Start; public float SX, SY, LX, LY; bool moved;
     public const int QuietMs = 500, StaleMs = 2000; long seen, heldAt; // the last report, and when the hold fired
     public bool Moved { get { return moved; } }
     long landed; bool lifted, palm, canceled, fired;
     public const int RollMs = 700; // the whole touch at most
-    readonly List<float> landX = new List<float>(), landY = new List<float>(); long firstLanded, ended; // where each finger of this touch landed, in order
-    readonly List<long> landT = new List<long>(); // and when; fingers of one report have the same time and no order
+    List<float> landX = new List<float>(), landY = new List<float>(); long firstLanded, ended; // where each finger of this touch landed, in order
+    List<long> landT = new List<long>(); // and when; fingers of one report have the same time and no order
+    long movedAt; // when it first counted as moved
     // What was measured of the touch, from its lift until the next one starts.
     public class Landing { public long Ms; public float X, Y; } // ms after the first
     public int Fingers { get { return MaxFingers; } }
     public long Duration { get { return ended - Start; } }
     public long? RollTime { get { return landX.Count < 2 ? (long?)null : landed - firstLanded; } }
-    public float? Spacing { // the smallest gap across the pad between neighbouring landings
+    // The two landings with the smallest gap across the pad, as indexes into Landings, left one first. Null for one finger.
+    public int[] Narrowest {
         get {
             if (landX.Count < 2) return null;
-            float[] x = landX.ToArray(); Array.Sort(x); float gap = 1;
-            for (int i = 1; i < x.Length; i++) gap = Math.Min(gap, x[i] - x[i - 1]);
-            return gap;
+            float[] x = landX.ToArray(); int[] at = new int[x.Length]; for (int i = 0; i < at.Length; i++) at[i] = i;
+            Array.Sort(x, at); int best = 1;
+            for (int i = 2; i < x.Length; i++) if (x[i] - x[i - 1] < x[best] - x[best - 1]) best = i;
+            return new int[] { at[best - 1], at[best] };
         }
     }
+    public float? Spacing { // the smallest gap across the pad between neighbouring landings
+        get { int[] p = Narrowest; return p == null ? (float?)null : landX[p[1]] - landX[p[0]]; }
+    }
     public float Travel { get { float dx = LX - SX, dy = (LY - SY) / Tall; return (float)Math.Sqrt(dx * dx + dy * dy); } }
+    bool Diagonal { get { float ax = Math.Abs(LX - SX), ay = Math.Abs((LY - SY) / Tall); return Math.Min(ax, ay) >= Math.Max(ax, ay) * 0.41421356f; } } // within 22.5 degrees of 45
+    // How far the touch moved, as Swipe length is measured: along the pad, or straight line when diagonal.
+    public float Distance { get { return Diagonal ? Travel : Math.Max(Math.Abs(LX - SX), Math.Abs((LY - SY) / Tall)); } }
+    // How long the fingers rested after the last one landed, before they moved or lifted.
+    public long Rest { get { return Math.Max(0, (moved ? movedAt : ended) - landed); } }
+    // The tests a touch is judged by. The settings window marks its measurements with the same ones.
+    static bool TooLong(long ms, Limits l) { return ms > l.Tap; }
+    static bool TooSlow(long ms) { return ms > SwipeMs; }
+    static bool Rested(long ms, Limits l) { return ms >= l.Hold; }
+    static bool Far(float distance, Limits l) { return distance >= l.Swipe; }
+    bool TooQuick(Limits l) { return landed - firstLanded < l.Roll; }
+    bool TooClose(Limits l) { return l.Spacing > 0 && Spacing < l.Spacing - .0005f; }
+    // A copy of what was measured, which the next touch does not change.
+    public Recognizer Snapshot() {
+        Recognizer r = (Recognizer)MemberwiseClone();
+        r.Active = new Dictionary<int, Pt>(); r.gone = null; r.landX = new List<float>(landX); r.landY = new List<float>(landY); r.landT = new List<long>(landT);
+        return r;
+    }
+    // The gesture a finished touch counts as when every one has an action, or null.
+    public string Counts(long now, Config c) {
+        if (Held) return MaxFingers + "-hold";
+        if (Took != null) return Took;
+        string[] g = Finish(now, c, false, delegate { return true; });
+        return g == null ? null : g[0];
+    }
+    // For each measurement of a finished touch, its value, the limit and the verdict: touch length, time
+    // from first to last finger, narrowest gap, distance moved and rest. "-" where it does not apply.
+    public string[][] Report(long now, Config c) {
+        const string yes = "\u2713 ", no = "\u2717 ", none = "\u2013 ";
+        string[][] r = new string[5][]; for (int i = 0; i < r.Length; i++) r[i] = new string[] { "-", "-", "-" };
+        long d = now - Start; r[0][0] = d + " ms";
+        if (MaxFingers < 1 || MaxFingers > 4) return r;
+        Limits l = c.Of(MaxFingers); string id = Counts(now, c);
+        bool held = Held || (Took != null && Took.EndsWith("-hold")), scroll = Took != null && !held;
+        string off = held ? none + "held" : Used && !scroll ? none + "not judged" : null;
+        bool side = id != null && GestureDef.KindOf(id) == GKind.Roll;
+        r[0][1] = "at most " + (moved ? SwipeMs : side ? RollMs : l.Tap) + " ms";
+        r[0][2] = off ?? (moved ? (TooSlow(d) ? no + "too slow to swipe" : yes + "quick enough") : side ? yes + "side-to-side tap" : TooLong(d, l) ? no + "too long" : yes + "tap");
+        if (RollTime != null) {
+            r[1][0] = RollTime.Value + " ms"; r[1][1] = "at least " + l.Roll + " ms";
+            r[1][2] = off ?? (moved ? none + "it moved" : TooQuick(l) ? no + "too quick" : yes + "long enough");
+            r[2][0] = Share(Spacing.Value); r[2][1] = l.Spacing > 0 ? "at least " + Share(l.Spacing) : "off";
+            r[2][2] = off ?? (moved ? none + "it moved" : l.Spacing <= 0 ? none + "off" : TooClose(l) ? no + "too close" : yes + "wide enough");
+        }
+        r[3][0] = Share(Distance); r[3][1] = "at least " + Share(l.Swipe);
+        r[3][2] = off ?? (!moved ? none + "not a swipe" : Far(Distance, l) ? yes + "far enough" : no + "too short");
+        r[4][0] = Rest + " ms"; r[4][1] = l.Hold + " ms to hold";
+        r[4][2] = held ? yes + "hold" : off ?? (!scroll && Rested(Rest, l) ? yes + "long enough to hold" : none + "not a hold");
+        if (scroll) { // it followed the fingers: no length or distance to pass
+            r[0][1] = r[3][1] = "none for a scroll"; r[0][2] = r[3][2] = yes + "scrolled";
+            if (RollTime != null) r[1][2] = r[2][2] = none + "it scrolled";
+        }
+        return r;
+    }
     public Landing[] Landings {
         get {
             Landing[] r = new Landing[landX.Count];
@@ -785,8 +882,8 @@ class Recognizer {
     // after another across the pad and are all down together.
     public string Roll(long now, Config c) {
         int n = landX.Count;
-        if (Used || Held || moved || n < 2 || n > 4 || n != MaxFingers || now - Start > RollMs || landed - firstLanded < c.Of(n).Roll) return null;
-        if (c.Of(n).Spacing > 0 && Spacing < c.Of(n).Spacing - .0005f) return null;
+        if (Used || Held || moved || n < 2 || n > 4 || n != MaxFingers || now - Start > RollMs || TooQuick(c.Of(n))) return null;
+        if (TooClose(c.Of(n))) return null;
         bool right = true, left = true;
         for (int i = 1; i < n; i++) for (int j = 0; j < i; j++) if (landT[i] > landT[j]) { right &= landX[i] > landX[j]; left &= landX[i] < landX[j]; }
         return right ? n + "-rollright" : left ? n + "-rollleft" : null;
@@ -800,7 +897,11 @@ class Recognizer {
     public void UseUp() { Used = true; scrolled = false; }
     // A scroll takes the touch too, but only until another finger lands: then it is judged again.
     bool scrolled;
-    public void Scroll() { Used = scrolled = true; }
+    // ran: the gesture whose scroll started, and ids what was looked for; null when it was refused.
+    public void Scroll(string ran = null, string[] ids = null) { Used = scrolled = true; Took = ran; TookIds = ids; }
+    // The gesture that used the touch up and did run something, or null.
+    public string Took { get; private set; }
+    public string[] TookIds { get; private set; }
     public bool Lifted { get { return lifted; } }
     public bool Palm { get { return palm; } }
     public long Seen { get { return seen; } } // the last report
@@ -818,29 +919,29 @@ class Recognizer {
         if (!down) { if (gone != null && gone.Remove(id)) lifted = true; if (Active.Remove(id)) { lifted = true; if (Active.Count == 0) { gone = null; ended = now; } } return; }
         Pt old; bool back = gone != null && gone.TryGetValue(id, out old) && Math.Abs(x - old.X) <= 0.04f && Math.Abs(y - old.Y) <= 0.05f;
         if (back) { gone.Remove(id); if (Active.Count == 0) Held = goneHeld; }
-        else if (Active.Count == 0) { MaxFingers = 0; landX.Clear(); landY.Clear(); landT.Clear(); Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = scrolled = false; }
+        else if (Active.Count == 0) { MaxFingers = 0; landX.Clear(); landY.Clear(); landT.Clear(); Start = now; gone = null; lifted = palm = canceled = fired = Held = Used = scrolled = false; Took = null; TookIds = null; }
         if (isPalm) palm = true;
         Pt p; if (!Active.TryGetValue(id, out p)) { p = new Pt(); Active[id] = p; if (!back) { landed = now; if (landX.Count == 0) firstLanded = now; landX.Add(x); landY.Add(y); landT.Add(now); } }
         p.X = x; p.Y = y;
         if (Active.Count < MaxFingers) return;
         float cx = 0, cy = 0; foreach (Pt q in Active.Values) { cx += q.X; cy += q.Y; }
         LX = cx / Active.Count; LY = cy / Active.Count;
-        if (Active.Count > MaxFingers) { MaxFingers = Active.Count; SX = LX; SY = LY; moved = false; if (scrolled) Used = scrolled = false; }
-        if (Math.Abs(LX - SX) > 0.04f || Math.Abs(LY - SY) > 0.05f) moved = true;
+        if (Active.Count > MaxFingers) { MaxFingers = Active.Count; SX = LX; SY = LY; moved = false; if (scrolled) { Used = scrolled = false; Took = null; TookIds = null; } }
+        if (!moved && (Math.Abs(LX - SX) > 0.04f || Math.Abs(LY - SY) > 0.05f)) { moved = true; movedAt = now; }
     }
     // True while this touch could still become a swipe with this many fingers.
     public bool MaybeSwipe(Config c, int fingers, long now, Func<Profile, bool> ok) {
         return !Used && Active.Count > 0 && Active.Count <= fingers && MaxFingers == fingers && now - Start <= SwipeMs && c.HasSwipe(fingers, SX, SY, ok);
     }
     // True once, when all fingers have rested still long enough to be a hold.
-    public bool HoldDue(long now) {
-        if (Used || fired || canceled || lifted || palm || moved || Active.Count == 0 || MaxFingers > 4 || now - landed < HoldMs) return false;
+    public bool HoldDue(long now, Config c = null) { // no settings: the default wait
+        if (Used || fired || canceled || lifted || palm || moved || Active.Count == 0 || MaxFingers > 4 || now - landed < (c == null ? new Limits() : c.Of(MaxFingers)).Hold) return false;
         heldAt = now; return fired = Held = true;
     }
     public void CancelHold() { canceled = true; }
     public void Unhold() { Held = false; } // the hold does nothing here, so the touch counts as usual
     // A held touch that is given up: it blocks the mouse no longer and triggers nothing more.
-    public void Free() { UseUp(); Held = goneHeld = false; }
+    public void Free() { if (Held) { Took = MaxFingers + "-hold"; TookIds = new string[] { Took }; } UseUp(); Held = goneHeld = false; }
     // The gesture ids this touch can count as, preferred first, or null. holdSet: a hold is set
     // where it started, so a touch that lasted that long is no tap. rollSet: an action is set there
     // for this tap in a direction; without one the touch counts as if it had no direction.
@@ -858,30 +959,51 @@ class Recognizer {
         if (why != null) return null;
         string roll = Roll(now, c); if (roll != null && rollSet != null && rollSet(roll)) return new string[] { roll };
         long d = now - Start; string n = MaxFingers + "-";
-        int tapMs = c.Of(MaxFingers).Tap; float swipeMin = c.Of(MaxFingers).Swipe;
+        Limits l = c.Of(MaxFingers); float swipeMin = l.Swipe;
         if (!moved) {
-            if (d > tapMs) why = d + " ms is over Tap max " + tapMs;
-            else if (holdSet && now - landed >= HoldMs) why = palm ? "palm" : "hold time passed"; // a palm never becomes a hold
+            if (TooLong(d, l)) why = d + " ms is over Longest tap " + l.Tap;
+            else if (holdSet && Rested(now - landed, l)) why = palm ? "palm" : "hold time passed"; // a palm never becomes a hold
             return why == null ? new string[] { n + "tap" } : null;
         }
-        if (d > SwipeMs) { why = "swipe took " + d + " ms, over " + SwipeMs; return null; }
+        if (TooSlow(d)) { why = "swipe took " + d + " ms, over " + SwipeMs; return null; }
         float dx = LX - SX, dy = (LY - SY) / Tall, ax = Math.Abs(dx), ay = Math.Abs(dy), big = Math.Max(ax, ay);
         List<string> r = new List<string>();
-        if (MaxFingers == 1 && big >= swipeMin) { // from an edge, moving inward
+        if (MaxFingers == 1 && Far(big, l)) { // from an edge, moving inward
             string edge = ax > ay ? (dx > 0 ? "edgeleft" : "edgeright") : (dy > 0 ? "edgetop" : "edgebottom");
             if (Zone.InStrip(edge, SX, SY)) r.Add(n + edge);
         }
-        bool diagonal = Math.Min(ax, ay) >= big * 0.41421356f; // within 22.5 degrees of 45
-        if (diagonal && Math.Sqrt(dx * dx + dy * dy) >= swipeMin)
+        if (Diagonal && Far(Travel, l))
             r.Add(n + (dy > 0 ? "down" : "up") + (dx > 0 ? "right" : "left"));
-        if (big >= swipeMin) r.Add(n + (ax > ay ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up")));
+        if (Far(big, l)) r.Add(n + (ax > ay ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up")));
         if (r.Count > 0) return r.ToArray();
-        why = "moved " + Share(diagonal ? Travel : big) + " is under Swipe " + Share(swipeMin); return null;
+        why = "moved " + Share(Distance) + " is under Swipe length " + Share(swipeMin); return null;
+    }
+}
+
+// Moves the pointer for a drag with two or more fingers, as Windows moves it for one finger only.
+// No Windows calls, so it can be self-tested.
+class DragMover {
+    Dictionary<int, PointF> last = new Dictionary<int, PointF>(); float restX, restY; // the part of a pixel not yet moved
+    public void Start(Dictionary<int, Pt> fingers) { restX = restY = 0; Keep(fingers); }
+    void Keep(Dictionary<int, Pt> fingers) {
+        last.Clear(); foreach (KeyValuePair<int, Pt> f in fingers) last[f.Key] = new PointF(f.Value.X, f.Value.Y);
+    }
+    // The pixels to move after a report. width: the pixels a move across the whole pad is worth.
+    // Only fingers in this report and the last one count, so one landing or lifting never jumps.
+    public Point Step(Dictionary<int, Pt> fingers, float width) {
+        float x = 0, y = 0; int n = 0; PointF was;
+        foreach (KeyValuePair<int, Pt> f in fingers) if (last.TryGetValue(f.Key, out was)) { x += f.Value.X - was.X; y += f.Value.Y - was.Y; n++; }
+        Keep(fingers);
+        if (fingers.Count < 2 || n == 0) return Point.Empty;
+        restX += x / n * width; restY += y / n * width / Recognizer.Tall;
+        Point by = new Point((int)restX, (int)restY); restX -= by.X; restY -= by.Y;
+        return by;
     }
 }
 
 // The mouse button a hold keeps down. It must never stay down. No Windows calls, so it can be self-tested.
 class ButtonHold {
+    readonly DragMover drag = new DragMover();
     const int SilenceMs = 10000; // no report for this long, as from a removed trackpad
     readonly Action<string, bool> send; readonly Func<string, bool?> isDown; readonly Action<string> released; // isDown: null while it cannot be told
     Recognizer owner; string button; long start, last; bool pending; // pending: the up is sent but not yet confirmed
@@ -895,15 +1017,18 @@ class ButtonHold {
     }
     public bool Begin(Recognizer owner, string button, long now) {
         if (Down || pending) return false;
-        this.owner = owner; this.button = button; start = owner.Start; last = now; Down = true; send(button, true);
+        this.owner = owner; this.button = button; start = owner.Start; last = now; Down = true; drag.Start(owner.Active); send(button, true);
         return true;
     }
-    // After each report has been applied.
-    public void After(Recognizer q, long now) {
-        if (!Down || q != owner) return;
+    // After each report has been applied. Gives the pixels to move the pointer while the button is
+    // down; width: see DragMover.Step.
+    public Point After(Recognizer q, long now, float width = 0) {
+        if (!Down || q != owner) return Point.Empty;
         last = now;
         if (q.Start != start) Let("lift report lost");
         else if (q.Active.Count == 0) Let("fingers lifted");
+        else return drag.Step(q.Active, width);
+        return Point.Empty;
     }
     // A release can fail, as on the lock or UAC screen, so it stays pending until the button reports
     // up. Nothing is sent while that cannot be told; once it can, a button still down gets another up.
@@ -974,11 +1099,12 @@ class Scroller {
         fingers = n;
         bool slanted = Math.Min(ax, ay) >= Math.Max(ax, ay) * 0.41421356f;
         if (beside && slanted && cfg.Resolve(new string[] { diagonal }, q.SX, q.SY, ok, out id) != null) return;
-        Zone z = cfg.Resolve(slanted ? new string[] { diagonal, straight } : new string[] { straight }, q.SX, q.SY, ok, out id);
+        string[] wanted = slanted ? new string[] { diagonal, straight } : new string[] { straight };
+        Zone z = cfg.Resolve(wanted, q.SX, q.SY, ok, out id);
         if (z == null || z.Act[id].Type != DeedType.Scroll) return;
         string no = refuse == null ? null : refuse();
-        q.Scroll();
-        if (no != null) { said = id + ", " + no; return; }
+        if (no != null) { q.Scroll(); said = id + ", " + no; return; }
+        q.Scroll(id, wanted);
         Profile p = cfg.Profiles.Find(delegate(Profile a) { return a.Zones.Contains(z); });
         said = id + ", profile " + (p == null ? "?" : p.Name) + ", ran " + DeedType.Scroll;
         Active = true; sideways = across; speed = z.Act[id].Speed; coast = z.Act[id].Coast;
@@ -1446,7 +1572,7 @@ class PadView : Control {
         int d = Width / 24;
         if (Pads != null) using (Brush b = new SolidBrush(Theme.Accent)) foreach (Pad p in Pads.Values) foreach (Pt t in p.Rec.Active.Values) g.FillEllipse(b, t.X * Width - d / 2, t.Y * Height - d / 2, d, d);
     }
-    static GraphicsPath Rounded(RectangleF r, float radius) {
+    internal static GraphicsPath Rounded(RectangleF r, float radius) {
         GraphicsPath p = new GraphicsPath(); float d = Math.Max(1, Math.Min(2 * radius, Math.Min(r.Width, r.Height)));
         p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90); p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         p.CloseFigure(); return p;
@@ -1505,11 +1631,70 @@ class PadView : Control {
     }
     static void Disc(Graphics g, Brush b, float x, float y, float d) { g.FillEllipse(b, x - d / 2, y - d / 2, d, d); }
     static void Circle(Graphics g, Pen p, float x, float y, float d) { g.DrawEllipse(p, x - d / 2, y - d / 2, d, d); }
-    static void Arrow(Graphics g, Pen p, float x0, float y0, float x1, float y1, float head) {
+    internal static void Arrow(Graphics g, Pen p, float x0, float y0, float x1, float y1, float head) {
         float dx = x1 - x0, dy = y1 - y0, len = (float)Math.Sqrt(dx * dx + dy * dy); if (len <= 0) return;
         float ux = dx / len, uy = dy / len;
         g.DrawLine(p, x0, y0, x1, y1);
         g.DrawLines(p, new PointF[] { new PointF(x1 - (ux - uy) * head, y1 - (uy + ux) * head), new PointF(x1, y1), new PointF(x1 - (ux + uy) * head, y1 - (uy - ux) * head) });
+    }
+}
+
+// The last touch on a small trackpad: a numbered dot where each finger landed, an arrow where they went,
+// and the narrowest sideways gap between two of them.
+class TouchView : Control {
+    Recognizer q;
+    public TouchView() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false); TabStop = false; Size = new Size(280, 164); AccessibleName = "Last touch: none yet";
+    }
+    internal void Set(Recognizer touch) { q = touch; Invalidate(); }
+    // The number on each dot: the order of landing. Fingers of one report have no order and share a number.
+    internal static int[] Order(Recognizer.Landing[] f) {
+        int[] n = new int[f.Length];
+        for (int i = 0; i < f.Length; i++) n[i] = i == 0 ? 1 : f[i].Ms == f[i - 1].Ms ? n[i - 1] : i + 1;
+        return n;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Window); g.SmoothingMode = SmoothingMode.AntiAlias;
+        float u = g.DpiX / 96;
+        using (GraphicsPath surface = PadView.Rounded(new RectangleF(1, 1, Width - 3, Height - 3), 10 * u)) {
+            using (Brush b = new SolidBrush(Theme.Panel)) g.FillPath(b, surface);
+            using (Pen p = new Pen(Theme.Border, 1)) g.DrawPath(p, surface);
+        }
+        if (q == null) return;
+        Recognizer.Landing[] f = q.Landings; if (f.Length == 0) return;
+        float line = Font.GetHeight(g), d = Math.Max(Width / 13f, line + 2);
+        Func<float, float> x = delegate(float v) { return Math.Max(d / 2 + 2, Math.Min(Width - d / 2 - 3, v * Width)); };
+        Func<float, float> y = delegate(float v) { return Math.Max(d / 2 + 2, Math.Min(Height - d / 2 - 3, v * Height)); };
+        int[] pair = q.Narrowest;
+        if (pair != null) { // a measure across, clear of both dots
+            float ax = x(f[pair[0]].X), bx = x(f[pair[1]].X), ay = y(f[pair[0]].Y), by = y(f[pair[1]].Y);
+            float at = Math.Max(ay, by) + d * .8f; bool above = at + line + 4 > Height;
+            if (above) at = Math.Max(line + 4, Math.Min(ay, by) - d * .8f);
+            using (Pen p = new Pen(Theme.Text, Math.Max(1, u))) {
+                g.DrawLine(p, ax, at, bx, at); g.DrawLine(p, ax, at - 4 * u, ax, at + 4 * u); g.DrawLine(p, bx, at - 4 * u, bx, at + 4 * u);
+                p.DashStyle = DashStyle.Dot; g.DrawLine(p, ax, ay, ax, at); g.DrawLine(p, bx, by, bx, at);
+            }
+            string text = Recognizer.Share(q.Spacing.Value); float wide = g.MeasureString(text, Font).Width;
+            using (Brush ink = new SolidBrush(Theme.Text))
+                g.DrawString(text, Font, ink, Math.Max(2, Math.Min(Width - wide - 2, (ax + bx - wide) / 2)), above ? at - line - 2 : at + 2);
+        }
+        int[] order = Order(f);
+        using (Brush dot = new SolidBrush(Theme.Accent))
+        using (Brush ink = new SolidBrush(Theme.OnAccent))
+        using (Pen rim = new Pen(Theme.Panel, Math.Max(1, u)))
+        using (StringFormat mid = new StringFormat()) {
+            mid.Alignment = mid.LineAlignment = StringAlignment.Center;
+            for (int i = 0; i < f.Length; i++) {
+                RectangleF r = new RectangleF(x(f[i].X) - d / 2, y(f[i].Y) - d / 2, d, d);
+                g.FillEllipse(dot, r); g.DrawEllipse(rim, r);
+                g.DrawString(order[i].ToString(), Font, ink, RectangleF.Inflate(r, d / 2, d / 2), mid);
+            }
+        }
+        if (q.Moved) using (Pen p = new Pen(Theme.Text, 3 * u)) { // the middle of the fingers, from where to where
+            p.StartCap = p.EndCap = LineCap.Round;
+            PadView.Arrow(g, p, q.SX * Width, q.SY * Height, q.LX * Width, q.LY * Height, 9 * u);
+        }
     }
 }
 
@@ -1527,6 +1712,10 @@ class Frame : Panel {
         Inner = inner; Name = inner.Name + "frame"; Anchor = inner.Anchor; Dock = inner.Dock; Margin = inner.Margin;
         TextBox text = inner as TextBox; if (text != null) text.BorderStyle = BorderStyle.None; else ((UpDownBase)inner).BorderStyle = BorderStyle.None;
         Width = inner.Width + 8; DoubleBuffered = true; ResizeRedraw = true; Cursor = Cursors.IBeam;
+        if (text == null) { // the arrow buttons would inherit the text cursor, which makes them hard to aim at
+            inner.Cursor = Cursors.Default;
+            foreach (Control part in inner.Controls) part.Cursor = part is TextBoxBase ? Cursors.IBeam : Cursors.Default;
+        }
         inner.Dock = DockStyle.None; inner.Anchor = AnchorStyles.Top | AnchorStyles.Left; inner.Margin = Padding.Empty; Controls.Add(inner);
         EventHandler look = delegate { Invalidate(); };
         inner.Enter += look; inner.Leave += look; inner.EnabledChanged += look; inner.BackColorChanged += look;
@@ -1757,7 +1946,7 @@ class ActionDialog : Form {
         SettingsForm.Btn(ok, "ok", "OK"); ok.Click += delegate { Accept(); };
         SettingsForm.Btn(no, "cancel", "Cancel"); no.DialogResult = DialogResult.Cancel;
         ok.Padding = no.Padding = new Padding(22, 1, 22, 1); ok.Tag = "accent";
-        bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8);
+        bar = SettingsForm.Grid("dialogbar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 8); Theme.EdgeAbove(bar);
         bar.Controls.Add(ok, 1, 0); bar.Controls.Add(no, 2, 0);
 
         types.SelectedIndex = Math.Max(0, allowed.IndexOf(d.Type)); panels[(int)Type].Visible = true;
@@ -1779,7 +1968,6 @@ class ActionDialog : Form {
     }
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this);
-        foreach (Control c in new Control[] { body, typed, steps == null ? null : steps.Box, choices == null ? null : choices.Box }) if (c != null) Theme.DarkScroll(c);
     }
     protected override void OnSystemColorsChanged(EventArgs e) { base.OnSystemColorsChanged(e); if (!ready) return; Colour(); Invalidate(true); }
     // The fields for one type, filled from d if that is its type.
@@ -1904,7 +2092,7 @@ class ActionDialog : Form {
         Deed d = Entered(); ok.Enabled = Complete(d) && Deed.Fits(d.Type, Id);
     }
     static string ScrollHelp(bool fits) { return fits ? "Follows your fingers until you lift them. Coasting 0 stops at once." : "Only works on a straight swipe with 2, 3 or 4 fingers."; }
-    static string HoldHelp(bool hold) { return hold ? "Rest for half a second, drag with one finger, then lift to release the button." : "Only works on a Hold gesture."; }
+    static string HoldHelp(bool hold) { return hold ? "Rest until the button goes down, drag, then lift to release the button." : "Only works on a Hold gesture."; }
     // After something that can change how tall the content is.
     void Changed() { if (hint != null) Hint(); Check(); Grow(); }
     void SwitchType() {
@@ -2014,8 +2202,6 @@ static class Conflicts {
         if (!(v is int) || !(also is int)) return null;
         return (int)v != 0 && (int)also != 0;
     }
-    // The locked gestures that may be used anyway.
-    public static bool Overridable(string id) { return id == "1-tap" || id == "1-double"; }
     // Every gesture Windows has taken, for Config.Locked. Each setting is read once.
     public static HashSet<string> Taken(Func<string, object> read) {
         Dictionary<string, object> known = new Dictionary<string, object>();
@@ -2034,8 +2220,12 @@ static class Conflicts {
     public static string Fix(string id, Func<string, object> read) {
         List<string> r = new List<string>();
         foreach (Rule rule in Rules) if (Covers(rule, id) && On(rule, read) == true)
-            r.Add(rule.Fingers == 3 || rule.Fingers == 4 ? "set " + (rule.Fingers == 3 ? "three" : "four") + "-finger " + (rule.Swipe ? "swipes" : "taps") + " to \"Nothing\"" : "turn off \"" + rule.Setting + "\"");
+            r.Add(Stop(rule));
         return r.Count == 0 ? null : string.Join(" and ", r.ToArray());
+    }
+    // What to do in Windows to end one rule.
+    static string Stop(Rule rule) {
+        return rule.Fingers == 3 || rule.Fingers == 4 ? "set " + (rule.Fingers == 3 ? "three" : "four") + "-finger " + (rule.Swipe ? "swipes" : "taps") + " to \"Nothing\"" : "turn off \"" + rule.Setting + "\"";
     }
     public const string Custom = "Windows custom action";
     // What Windows' values 1 to 4 for a three- or four-finger tap do, and 1 to 3 for their swipes: up, down, left, right.
@@ -2079,26 +2269,29 @@ static class Conflicts {
 
     // Empty text means there is nothing to say, and then warn is false.
     public static string Evaluate(Config c, Func<string, object> read, out bool warn) { return Evaluate(c, read, false, out warn); }
-    // full keeps the profile and zone names whole.
-    public static string Evaluate(Config c, Func<string, object> read, bool full, out bool warn) {
+    // full keeps the profile and zone names whole. fingers 1 to 4 looks only at gestures with that many; 0 at all.
+    public static string Evaluate(Config c, Func<string, object> read, bool full, out bool warn, int fingers = 0) {
         bool taps3 = false, swipes3 = false, taps4 = false, swipes4 = false, unknown = false; int more = 0;
         List<string> where = new List<string>(); Clash[] off = new Clash[Rules.Length], both = new Clash[Rules.Length]; // both: overridden
         foreach (Profile p in c.Profiles) foreach (Zone z in p.Zones) {
             bool clash = false; string place = Short(p.Name, full) + " > " + Short(z.Name, full);
             for (int i = 0; i < Rules.Length; i++) {
                 Rule r = Rules[i];
-                List<string> used = z.Ids().FindAll(delegate(string id) { return Covers(r, id); });
+                List<string> used = z.Ids().FindAll(delegate(string id) { return (fingers == 0 || id[0] - '0' == fingers) && Covers(r, id); });
                 if (used.Count == 0) continue;
                 bool? on = On(r, read);
                 bool own = r.Fingers == 3 || r.Fingers == 4; // these are set to "Nothing", and warn when unreadable
                 if (own && on == null) unknown = true;
                 else if (on != true) continue;
-                else if (own) {
-                    clash = true;
-                    if (r.Fingers == 3) { if (r.Swipe) swipes3 = true; else taps3 = true; }
-                    else { if (r.Swipe) swipes4 = true; else taps4 = true; }
-                } else foreach (string id in used) {
-                    Clash[] to = z.Override.Contains(id) ? both : off;
+                else foreach (string id in used) {
+                    bool over = z.Override.Contains(id);
+                    if (own && !over) {
+                        clash = true;
+                        if (r.Fingers == 3) { if (r.Swipe) swipes3 = true; else taps3 = true; }
+                        else { if (r.Swipe) swipes4 = true; else taps4 = true; }
+                        continue;
+                    }
+                    Clash[] to = over ? both : off;
                     (to[i] ?? (to[i] = new Clash())).Add(id, place);
                 }
             }
@@ -2120,7 +2313,7 @@ static class Conflicts {
             clashes = true;
         }
         for (int i = 0; i < Rules.Length; i++) if (both[i] != null) {
-            lines.Add("In Windows, turn off \"" + Rules[i].Setting + "\". It clashes with " + both[i].Named());
+            lines.Add("In Windows, " + Stop(Rules[i]) + ". It clashes with " + both[i].Named());
             clashes = true;
         }
         if (unknown) lines.Add(Unknown);
@@ -2150,7 +2343,6 @@ static class Theme {
     public static Color OnAccent { get { return Pick(0x17181A, SystemColors.HighlightText); } }
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
-    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
 
     // Containers keep the colour they have or inherit, so a side bar or a panel can have its own.
     public static void Apply(Control root) {
@@ -2186,11 +2378,17 @@ static class Theme {
         try { int on = SystemInformation.HighContrast ? 0 : 1; if (DwmSetWindowAttribute(h, 20, ref on, 4) != 0) DwmSetWindowAttribute(h, 19, ref on, 4); }
         catch (Exception) { } // the title bar stays as it is
     }
-    public static void DarkScroll(Control c) { WhenMade(c, Scrollbar); }
-    static void Scrollbar(object sender, EventArgs e) { DarkScroll(((Control)sender).Handle); }
-    internal static void DarkScroll(IntPtr h) {
-        if (h == IntPtr.Zero) return;
-        try { SetWindowTheme(h, SystemInformation.HighContrast ? null : "DarkMode_Explorer", null); } catch (Exception) { } // the native scroll bar
+    // Scroll bars keep Windows' own light look on purpose: its dark one cannot be told from these backgrounds.
+    // A line along the top of the bar under a scrolling area, to show where that ends.
+    public static void EdgeAbove(Control bar) {
+        bar.Paint += delegate(object s, PaintEventArgs e) { using (Pen p = new Pen(Border)) e.Graphics.DrawLine(p, 0, 0, bar.Width, 0); };
+        bar.SizeChanged += delegate { bar.Invalidate(); };
+    }
+    // And a frame round a scrolling area, in its parent's margin.
+    public static void EdgeAround(Control area) {
+        Control parent = area.Parent; EventHandler moved = delegate { parent.Invalidate(); };
+        parent.Paint += delegate(object s, PaintEventArgs e) { using (Pen p = new Pen(Border)) e.Graphics.DrawRectangle(p, area.Left - 1, area.Top - 1, area.Width + 1, area.Height + 1); };
+        area.SizeChanged += moved; area.LocationChanged += moved;
     }
     // Now if there is a window already, and again for every new one. Subscribed once, however often the colours are set.
     static void WhenMade(Control c, EventHandler act) {
@@ -2226,39 +2424,36 @@ static class Theme {
 
 // A dark drop-down list. With ConfirmOnly, nothing changes the choice but a pick in the open list, told by Chosen.
 class DarkCombo : ComboBox {
-    [StructLayout(LayoutKind.Sequential)] struct Box { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)] struct Info { public int Size; public Box Item, Button; public int State; public IntPtr Combo, Edit, List; }
-    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr h, ref Info info);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
     public bool ConfirmOnly { get; set; }
     public event EventHandler Chosen;
     int before; bool confirmed;
 
-    public DarkCombo() {
+    // later: setting ItemHeight makes the window at once, which is slow when there are many (the gesture rows, most of them
+    // on hidden tabs). Such a box is measured when its window is made; until then Tall says how high it will be.
+    readonly bool later;
+    public DarkCombo(bool later = false) {
+        this.later = later;
         DropDownStyle = ComboBoxStyle.DropDownList; DrawMode = DrawMode.OwnerDrawFixed; FlatStyle = FlatStyle.Flat;
+        IntegralHeight = false; // or the first DropDownHeight turns it off itself and makes the window again
         BackColor = Theme.Field; ForeColor = Theme.Text;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); // DrawToBitmap shows it too
-        Measure();
+        if (!later) Measure();
     }
+    int Entry { get { return Math.Max(Font.Height + 2, Theme.High(this) - 6); } }
+    internal int Tall { get { return IsHandleCreated || !later ? Height : Entry + 6; } }
     // As tall as its entries. A long list scrolls after 16 of them instead of running down the screen.
-    void Measure() { ItemHeight = Math.Max(Font.Height + 2, Theme.High(this) - 6); /* the closed box is this and its edges */ DropDownHeight = ItemHeight * Math.Max(1, Math.Min(16, Items.Count)) + 2; }
+    void Measure() { ItemHeight = Entry; /* the closed box is this and its edges */ DropDownHeight = ItemHeight * Math.Max(1, Math.Min(16, Items.Count)) + 2; }
     protected override void OnDropDown(EventArgs e) { Measure(); base.OnDropDown(e); }
-    // Zero where Windows does not tell.
-    internal IntPtr ListHandle {
-        get {
-            try { Info i = new Info(); i.Size = Marshal.SizeOf(typeof(Info)); return GetComboBoxInfo(Handle, ref i) ? i.List : IntPtr.Zero; }
-            catch (Exception) { return IntPtr.Zero; }
-        }
-    }
     string shows; // the closed box's text, when it is not just the chosen entry's
     internal string Shows { get { return shows; } set { if (shows == value) return; shows = value; Invalidate(); } }
     // What a confirmed pick does.
     internal void Confirm(int index) { SelectedIndex = index; Picked(); }
     void Picked() { if (Chosen != null) Chosen(this, EventArgs.Empty); }
 
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.DarkScroll(ListHandle); }
-    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Measure(); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); if (later) Measure(); }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); if (!later || IsHandleCreated) Measure(); }
     protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
@@ -2280,7 +2475,7 @@ class DarkCombo : ComboBox {
             }
         }
         int note = m.Msg == 0x2111 ? (int)((long)m.WParam >> 16) & 0xFFFF : 0; // the list's notifications, sent back to us
-        if (note == 7) { before = SelectedIndex; confirmed = false; Theme.DarkScroll(ListHandle); } // CBN_DROPDOWN
+        if (note == 7) { before = SelectedIndex; confirmed = false; } // CBN_DROPDOWN
         if (note == 9) confirmed = true; // CBN_SELENDOK
         base.WndProc(ref m);
         if (note == 8 && IsHandleCreated) BeginInvoke((MethodInvoker)Closed); // CBN_CLOSEUP; the rest of the news may still be coming
@@ -2347,23 +2542,30 @@ class MsgBox : Form {
     readonly Panel body = new Panel(), bar = new Panel(); readonly WrapLabel say = new WrapLabel(); readonly List<Button> row = new List<Button>();
     float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it
 
-    public MsgBox(Form owner, string text, string caption, MessageBoxButtons set) {
+    // own: buttons of the caller's own, in place of set's. The first is the default and what Esc and the close box answer.
+    public MsgBox(Form owner, string text, string caption, MessageBoxButtons set, params Button[] own) {
         buttons = set; over = owner;
         using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96;
         SuspendLayout(); Font = SettingsForm.UiFont; AutoScaleMode = AutoScaleMode.None; Text = caption;
         FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowIcon = false; ShowInTaskbar = owner == null; StartPosition = FormStartPosition.Manual;
         body.Name = "body"; bar.Name = "bar"; say.Name = "say"; say.AutoSize = false; say.Text = text;
         body.Controls.Add(say); Controls.Add(bar); Controls.Add(body);
-        if (set == MessageBoxButtons.YesNo || set == MessageBoxButtons.YesNoCancel) { Add("yes", "&Yes", DialogResult.Yes); Add("no", "&No", DialogResult.No); }
-        else Add("ok", "OK", DialogResult.OK);
-        if (set == MessageBoxButtons.OKCancel || set == MessageBoxButtons.YesNoCancel) Add("cancel", "Cancel", DialogResult.Cancel);
+        if (own.Length > 0) foreach (Button b in own) { row.Add(b); bar.Controls.Add(b); }
+        else {
+            if (set == MessageBoxButtons.YesNo || set == MessageBoxButtons.YesNoCancel) { Add("yes", "&Yes", DialogResult.Yes); Add("no", "&No", DialogResult.No); }
+            else Add("ok", "OK", DialogResult.OK);
+            if (set == MessageBoxButtons.OKCancel || set == MessageBoxButtons.YesNoCancel) Add("cancel", "Cancel", DialogResult.Cancel);
+        }
         row[0].Tag = "accent"; AcceptButton = row[0];
-        if (set != MessageBoxButtons.YesNo) CancelButton = row[row.Count - 1];
-        Theme.Apply(this); bar.BackColor = Theme.Panel; Theme.DarkTitle(this); Theme.DarkScroll(body);
+        if (set != MessageBoxButtons.YesNo) CancelButton = row[own.Length > 0 ? 0 : row.Count - 1];
+        Theme.Apply(this); bar.BackColor = Theme.Panel; Theme.DarkTitle(this);
         ResumeLayout(false); Lay();
     }
+    internal static Button Answer(string name, string text, DialogResult result) {
+        Button b = new Push(); b.Name = name; b.Text = text; b.DialogResult = result; return b;
+    }
     void Add(string name, string text, DialogResult result) {
-        Button b = new Push(); b.Name = name; b.Text = text; b.DialogResult = result; row.Add(b); bar.Controls.Add(b);
+        Button b = Answer(name, text, result); row.Add(b); bar.Controls.Add(b);
     }
     bool Seen { get { return over != null && over.Visible && over.WindowState != FormWindowState.Minimized; } }
     Rectangle Area { get { return !Room.IsEmpty ? Room : (Seen ? Screen.FromControl(over) : Screen.FromPoint(Cursor.Position)).WorkingArea; } }
@@ -2371,16 +2573,16 @@ class MsgBox : Form {
     Size Measured(int width) { return say.GetPreferredSize(new Size(width, 0)); }
     void Lay() {
         Rectangle area = Area; Size frame = SizeFromClientSize(Size.Empty);
-        int pad = Px(16), gap = Px(8), bw = Px(88), bh = Theme.High(this), barH = bh + 2 * Px(12);
-        foreach (Button b in row) bw = Math.Max(bw, TextRenderer.MeasureText(b.Text, Font).Width + Px(24));
-        int most = area.Width - frame.Width - 2 * pad, buttonsW = row.Count * bw + (row.Count - 1) * gap;
+        int pad = Px(16), gap = Px(8), bh = Theme.High(this), barH = bh + 2 * Px(12);
+        List<int> bw = row.ConvertAll(delegate(Button b) { return Math.Max(Px(88), TextRenderer.MeasureText(b.Text, Font).Width + Px(24)); });
+        int most = area.Width - frame.Width - 2 * pad, buttonsW = (row.Count - 1) * gap; foreach (int w in bw) buttonsW += w;
         int wide = Math.Min(most, Math.Max(Math.Max(Measured(Math.Min(most, Px(420))).Width, buttonsW), Px(260) - 2 * pad));
         int tall = Measured(wide).Height, high = Math.Min(tall, area.Height - frame.Height - barH - 2 * pad), text = wide;
         if (tall > high) { text = wide - SystemInformation.VerticalScrollBarWidth; tall = Measured(text).Height; }
         body.AutoScroll = false; body.SetBounds(pad, pad, wide, high); say.SetBounds(0, 0, text, tall); body.AutoScroll = tall > high;
         ClientSize = new Size(wide + 2 * pad, high + 2 * pad + barH); bar.SetBounds(0, high + 2 * pad, ClientSize.Width, barH);
         int x = ClientSize.Width - pad - buttonsW;
-        foreach (Button b in row) { b.SetBounds(x, Px(12), bw, bh); x += bw + gap; }
+        for (int i = 0; i < row.Count; i++) { row[i].SetBounds(x, Px(12), bw[i], bh); x += bw[i] + gap; }
     }
     // For --check: the box as it would be at z times this display's scale.
     internal void Zoom(float z) { k *= z; Font = new Font(SettingsForm.UiFont.FontFamily, SettingsForm.UiFont.Size * z); Lay(); }
@@ -2432,7 +2634,7 @@ class AppPicker : Form {
         knowncap.AutoSize = selectedcap.AutoSize = false; knowncap.Anchor = selectedcap.Anchor = AnchorStyles.Top | AnchorStyles.Left; // Lay places them
         filter.Name = "filter"; filter.AccessibleName = "Filter known apps"; left.Name = "known"; left.AccessibleName = "Known apps"; right.Name = "selected"; right.AccessibleName = "Selected";
         foreach (ListBox l in new ListBox[] { left, right }) {
-            l.SelectionMode = SelectionMode.MultiExtended; l.IntegralHeight = false; l.DrawMode = DrawMode.OwnerDrawFixed; l.DrawItem += Draw; Theme.DarkScroll(l);
+            l.SelectionMode = SelectionMode.MultiExtended; l.IntegralHeight = false; l.DrawMode = DrawMode.OwnerDrawFixed; l.DrawItem += Draw;
         }
         add.Name = "add"; add.Text = ">"; add.AccessibleName = "Add"; remove.Name = "remove"; remove.Text = "<"; remove.AccessibleName = "Remove";
         browse.Name = "browse"; browse.Text = "Browse..."; ok.Name = "ok"; ok.Text = "OK"; ok.Tag = "accent"; ok.DialogResult = DialogResult.OK;
@@ -2562,7 +2764,7 @@ class ActionPopup : Form {
             list.Controls.Add(c, 0, i);
         }
         scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true; scroll.BackColor = Theme.Panel;
-        scroll.Controls.Add(list); Controls.Add(scroll); Theme.DarkScroll(scroll); // only restyles the scroll bar, no activation
+        scroll.Controls.Add(list); Controls.Add(scroll);
         watch.Interval = 30; watch.Tick += delegate { if (Front.Window != Under) Close(); };
     }
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -2774,29 +2976,74 @@ class Stack : Panel {
     protected override void OnLayout(LayoutEventArgs e) { int h = Arrange(ClientSize.Width, true); if (Height != h) Height = h; }
 }
 
+// What the last touch would run in one profile: who, the gesture's symbol and its name, on two lines where one is too
+// narrow. Without a gesture, just the words.
+class ActionLine : Control {
+    const TextFormatFlags Flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
+    readonly string who, id, what;
+    public ActionLine(string who, string id = null, string what = "") {
+        this.who = who; this.id = id; this.what = what;
+        SetStyle(ControlStyles.ResizeRedraw, true); TabStop = false;
+        Margin = new Padding(3, 2, 3, 2); Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        AccessibleRole = AccessibleRole.StaticText; AccessibleName = id == null ? who : who + " " + what;
+    }
+    Size Measure(string text, int width) { return TextRenderer.MeasureText(text, Font, new Size(Math.Max(1, width), int.MaxValue), Flags); }
+    // Where the three parts go in this width, and the height they take.
+    int Arrange(int width, out Rectangle first, out Rectangle mark, out Rectangle second) {
+        mark = second = Rectangle.Empty;
+        if (id == null) { first = new Rectangle(0, 0, width, Measure(who, width).Height); return first.Height; }
+        int h = Font.Height, w = h * 2, tall = h * 3 / 2, gap = h / 3;
+        Size a = Measure(who, int.MaxValue), b = Measure(what, int.MaxValue);
+        if (a.Width + w + b.Width + 2 * gap <= width) {
+            int high = Math.Max(tall, a.Height);
+            first = new Rectangle(0, (high - a.Height) / 2, a.Width, a.Height);
+            mark = new Rectangle(a.Width + gap, (high - tall) / 2, w, tall);
+            second = new Rectangle(mark.Right + gap, (high - b.Height) / 2, b.Width, b.Height);
+            return high;
+        }
+        a = Measure(who, width); b = Measure(what, width - w - gap); int line = Math.Max(tall, b.Height);
+        first = new Rectangle(0, 0, width, a.Height);
+        mark = new Rectangle(0, a.Height + (line - tall) / 2, w, tall);
+        second = new Rectangle(w + gap, a.Height + (line - b.Height) / 2, Math.Max(1, width - w - gap), b.Height);
+        return a.Height + line;
+    }
+    public override Size GetPreferredSize(Size proposed) {
+        int w = proposed.Width <= 1 || proposed.Width >= short.MaxValue ? Width : proposed.Width;
+        Rectangle a, m, b; return new Size(w, Arrange(w, out a, out m, out b));
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Rectangle a, m, b; Arrange(Width, out a, out m, out b);
+        TextRenderer.DrawText(e.Graphics, who, Font, a, ForeColor, Flags);
+        if (id == null) return;
+        PadView.DrawMark(e.Graphics, m, id, Theme.Accent);
+        TextRenderer.DrawText(e.Graphics, what, Font, b, ForeColor, Flags);
+    }
+}
+
 // One gesture's line in the settings window: diagram, name, drop-down and Edit, and under them why it is restricted.
 // Made once, and stays in its column.
 class GestureRow : Panel {
     public string Id;
-    public LinkLabel Link = new LinkLabel(), Over = new LinkLabel(); // on a line under the row when Windows has the gesture
+    public LinkLabel Link = new LinkLabel(), Over = new LinkLabel(), Undo = new LinkLabel(); // on a line under the row when Windows has the gesture
     public string State; // what the row was last drawn for; null: draw it again
     public string Reason; // why a set gesture is warned about, else null
     public Panel Mark = new Panel(), Warn = new Panel(); public WrapLabel Title, Why;
-    public DarkCombo Choice = new DarkCombo(); public Button Edit = new Push(); public Color Ink;
+    public DarkCombo Choice = new DarkCombo(true); public Button Edit = new Push(); public Color Ink;
     public Label Fixed = new Label(); // in the drop-down's place when Windows has the gesture: what Windows does
     public int MarkRoom = 40, EditRoom = 50; // the first and last column
     int Arrange(int width, bool place) {
         int rest = Math.Max(0, width - MarkRoom - EditRoom), named = rest * 45 / 100, inner = Math.Max(1, named - Title.Margin.Horizontal);
         Size title = new Size(inner, Title.GetPreferredSize(new Size(inner, 0)).Height), edit = Edit.GetPreferredSize(Size.Empty);
-        int high = Math.Max(Math.Max(Mark.Height + Mark.Margin.Vertical, title.Height + Title.Margin.Vertical), Math.Max(Choice.Height + Choice.Margin.Vertical, edit.Height + Edit.Margin.Vertical));
+        int chosen = Choice.Tall;
+        int high = Math.Max(Math.Max(Mark.Height + Mark.Margin.Vertical, title.Height + Title.Margin.Vertical), Math.Max(chosen + Choice.Margin.Vertical, edit.Height + Edit.Margin.Vertical));
         if (place) {
             Mark.Location = new Point(0, (high - Mark.Height) / 2);
             Title.SetBounds(MarkRoom + Title.Margin.Left, (high - title.Height) / 2, title.Width, title.Height);
-            Choice.SetBounds(MarkRoom + named + Choice.Margin.Left, (high - Choice.Height) / 2, Math.Max(0, rest - named - Choice.Margin.Horizontal), Choice.Height);
-            Fixed.Bounds = Choice.Bounds;
+            Choice.SetBounds(MarkRoom + named + Choice.Margin.Left, (high - chosen) / 2, Math.Max(0, rest - named - Choice.Margin.Horizontal), chosen);
+            Fixed.SetBounds(Choice.Left, Choice.Top, Choice.Width, chosen);
             Edit.SetBounds(MarkRoom + rest + Edit.Margin.Left, (high - edit.Height) / 2, edit.Width, edit.Height);
         }
-        bool said = Clipped.Shown(Why), linked = Clipped.Shown(Link);
+        bool said = Clipped.Shown(Why), undo = Clipped.Shown(Undo), linked = undo || Clipped.Shown(Link);
         if (!said && !linked) return high;
         int below = 0, left = MarkRoom + Why.Margin.Left;
         if (said) {
@@ -2805,8 +3052,9 @@ class GestureRow : Panel {
             below = why + Why.Margin.Vertical;
         }
         if (linked) {
-            Size one = Link.GetPreferredSize(Size.Empty), two = Over.GetPreferredSize(Size.Empty);
-            if (place) { Link.SetBounds(left, high + below, one.Width, one.Height); Over.SetBounds(left + one.Width + Why.Margin.Horizontal * 2, high + below, two.Width, two.Height); }
+            Size one = (undo ? Undo : Link).GetPreferredSize(Size.Empty), two = Over.GetPreferredSize(Size.Empty);
+            if (place && undo) Undo.SetBounds(left, high + below, one.Width, one.Height);
+            else if (place) { Link.SetBounds(left, high + below, one.Width, one.Height); Over.SetBounds(left + one.Width + Why.Margin.Horizontal * 2, high + below, two.Width, two.Height); }
             below += one.Height + Why.Margin.Vertical;
         }
         if (place) Warn.Location = new Point(Math.Max(0, MarkRoom - Warn.Width - Mark.Margin.Right), high);
@@ -2825,9 +3073,264 @@ static class AppIcon {
     internal static Icon Load(Size size) { using (Stream s = typeof(AppIcon).Assembly.GetManifestResourceStream("CornerTap.ico")) return new Icon(s, size); }
 }
 
+// "Opening settings..." while that window is made, which takes about a second. It never takes the focus.
+class Opening : Form {
+    static bool busy;
+    Opening() {
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+        Text = "CornerTap"; Font = SettingsForm.UiFont; BackColor = Theme.Border;
+        float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
+        Label text = new Label(); text.Text = "Opening settings\u2026"; text.TextAlign = ContentAlignment.MiddleCenter; text.BackColor = Theme.Panel; text.ForeColor = Theme.Text;
+        text.SetBounds(1, 1, (int)(240 * k), (int)(64 * k)); Controls.Add(text); ClientSize = new Size(text.Width + 2, text.Height + 2);
+        Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea; Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams { get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x80; return p; } } // NOACTIVATE, TOOLWINDOW
+    // Painted before the work starts, and gone when it ends, however it ends. A call made meanwhile does nothing.
+    internal static void While(Action open) {
+        if (busy) return;
+        busy = true;
+        try { using (Opening note = new Opening()) { note.Show(); note.Refresh(); open(); } } finally { busy = false; }
+    }
+}
+// Files in the user's own folders are written with the user's rights only, so a link planted there cannot
+// lead an elevated CornerTap to a protected file. Without elevation it just does the work.
+static class AsUser {
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint offCount, IntPtr off, uint privCount, IntPtr privs, uint sidCount, IntPtr sids, out IntPtr made);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int what, ref IntPtr value, int size);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool ImpersonateLoggedOnUser(IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool RevertToSelf();
+
+    public static void Do(Action act) { Do(Launch.Raised, act); }
+    internal static void Do(bool restrict, Action act) {
+        if (!restrict) { act(); return; }
+        IntPtr own, limited;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x008F, out own)) throw new System.ComponentModel.Win32Exception(); // duplicate, impersonate, query, assign, adjust default
+        try {
+            if (!CreateRestrictedToken(own, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out limited)) throw new System.ComponentModel.Win32Exception(); // 4: LUA_TOKEN
+            try {
+                // New files belong to the user, not to Administrators, which this token may not name.
+                using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent()) {
+                    byte[] sid = new byte[me.User.BinaryLength]; me.User.GetBinaryForm(sid, 0);
+                    GCHandle pin = GCHandle.Alloc(sid, GCHandleType.Pinned);
+                    try { IntPtr p = pin.AddrOfPinnedObject(); if (!SetTokenInformation(limited, 4, ref p, IntPtr.Size)) throw new System.ComponentModel.Win32Exception(); } // 4: TokenOwner
+                    finally { pin.Free(); }
+                }
+                if (!ImpersonateLoggedOnUser(limited)) throw new System.ComponentModel.Win32Exception();
+                try { act(); } finally { if (!RevertToSelf()) Environment.FailFast("CornerTap could not return to its own rights."); }
+            } finally { CloseHandle(limited); }
+        } finally { CloseHandle(own); }
+    }
+}
+
+// The one place anything is opened. An elevated CornerTap asks the desktop's own shell to open it, so it
+// runs as the user. It never falls back to opening it elevated.
+static class Launch {
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    internal static bool Raised = App.Elevated((uint)System.Diagnostics.Process.GetCurrentProcess().Id) == true;
+    internal static string Folder; // the working folder of what an elevated CornerTap opens
+    internal static Action<System.Diagnostics.ProcessStartInfo> Direct = delegate(System.Diagnostics.ProcessStartInfo i) { using (System.Diagnostics.Process.Start(i)) { } };
+    internal static Action<string, string, string> Shell = delegate(string target, string args, string folder) { Desktop(target, args, folder, 1); };
+
+    // Throws if it cannot be opened.
+    public static void Open(string target, string args) {
+        if (Raised) { Shell(target, args, Folder ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); return; }
+        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(target, args); i.UseShellExecute = true;
+        Direct(i);
+    }
+    // IShellDispatch2.ShellExecute on the desktop's folder view, which lives in Explorer.
+    internal static void Desktop(string target, string args, string folder, int show) {
+        const System.Reflection.BindingFlags get = System.Reflection.BindingFlags.GetProperty, call = System.Reflection.BindingFlags.InvokeMethod;
+        object windows = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"))); // ShellWindows
+        System.Reflection.ParameterModifier byRef = new System.Reflection.ParameterModifier(5); byRef[3] = true; // the window handle comes back
+        object desktop = windows.GetType().InvokeMember("FindWindowSW", call, null, windows, new object[] { 0, null, 8, 0, 1 }, new System.Reflection.ParameterModifier[] { byRef }, null, null); // 8: the desktop, 1: its dispatch
+        if (desktop == null) throw new Exception("Windows has no desktop to open it from.");
+        object view = desktop.GetType().InvokeMember("Document", get, null, desktop, null);
+        object shell = view.GetType().InvokeMember("Application", get, null, view, null);
+        AllowSetForegroundWindow(-1);
+        shell.GetType().InvokeMember("ShellExecute", call, null, shell, new object[] { target, args ?? "", folder, "", show });
+    }
+}
+
+// Running as administrator. An elevated start only ever runs the copy under Program Files, through a
+// scheduled task; both need an administrator to change. The state file beside the copy says it is on.
+class AdminMode {
+    const string Exe = "CornerTap.exe", RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    public const int Cancelled = -1, BadArguments = 2, OtherUser = 3, CopyFailed = 4, TaskFailed = 5, NotElevated = 6, OffFailed = 7;
+    public enum Begin { Run, HandOff, Update, Stale }
+    internal string Dir, Sid, Self, Was; // Was: the user's exe, as Disable found it
+    // What reaches Windows; --check gives its own.
+    internal Func<string, int> Tasks = Schtasks;
+    internal Func<string> RunEntry;
+    internal Action<string> SetRunEntry;
+    internal Func<string, int> Elevate;
+    internal Action<string, string> Later = DeleteLater;
+
+    static AdminMode current;
+    internal static AdminMode Current {
+        get {
+            if (current != null) return current;
+            AdminMode m = new AdminMode();
+            m.Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "CornerTap");
+            using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent()) m.Sid = me.User.Value;
+            m.Self = Application.ExecutablePath;
+            m.RunEntry = delegate { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k == null ? null : k.GetValue("CornerTap") as string; };
+            m.SetRunEntry = delegate(string v) {
+                AsUser.Do(delegate { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) if (v != null) k.SetValue("CornerTap", v); else k.DeleteValue("CornerTap", false); });
+            };
+            m.Elevate = m.RunAs;
+            return current = m;
+        }
+        set { current = value; }
+    }
+
+    internal string Copy { get { return Path.Combine(Dir, Exe); } }
+    internal string StatePath { get { return Path.Combine(Dir, "admin-" + Sid + ".txt"); } }
+    string TaskName { get { return "CornerTap " + Sid; } }
+    public bool On { get { return File.Exists(StatePath) && File.Exists(Copy); } }
+    string State(string key) {
+        try {
+            foreach (string l in File.ReadAllLines(StatePath)) if (l.StartsWith(key + "=", StringComparison.Ordinal)) return l.Substring(key.Length + 1);
+        } catch (Exception) { }
+        return null;
+    }
+    public bool Signin { get { return State("signin") == "1"; } }
+    public string Origin { get { return State("origin"); } } // the user's exe it was copied from; only ever run as the user
+    bool Inside(string path) { return string.Equals(Path.GetFullPath(path), Path.GetFullPath(Copy), StringComparison.OrdinalIgnoreCase); }
+    // False when either cannot be read.
+    static bool Differs(string a, string b) {
+        try {
+            byte[] x = File.ReadAllBytes(a), y = File.ReadAllBytes(b); if (x.Length != y.Length) return true;
+            for (int i = 0; i < x.Length; i++) if (x[i] != y[i]) return true;
+        } catch (Exception) { }
+        return false;
+    }
+    // What a start of this exe has to do.
+    public Begin Plan(bool raised) {
+        if (!On) return Begin.Run;
+        if (raised) { string o = Origin; return Inside(Self) && o != null && File.Exists(o) && Differs(o, Copy) ? Begin.Stale : Begin.Run; }
+        return Inside(Self) || !Differs(Self, Copy) ? Begin.HandOff : Begin.Update;
+    }
+    public bool Start() { try { return Tasks("/run /tn \"" + TaskName + "\"") == 0; } catch (Exception) { return false; } }
+
+    internal string TaskXml(bool signin) {
+        string sid = System.Security.SecurityElement.Escape(Sid);
+        return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+            // the user may see and start it, not change it
+            + "<RegistrationInfo><Description>Runs CornerTap as administrator.</Description><SecurityDescriptor>D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;" + sid + ")</SecurityDescriptor></RegistrationInfo>\r\n"
+            + (signin ? "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + sid + "</UserId></LogonTrigger></Triggers>\r\n" : "<Triggers />\r\n")
+            + "<Principals><Principal id=\"Author\"><UserId>" + sid + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+            + "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+            + "<AllowHardTerminate>true</AllowHardTerminate><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>\r\n"
+            + "<Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(Copy) + "</Command><WorkingDirectory>" + System.Security.SecurityElement.Escape(Dir) + "</WorkingDirectory></Exec></Actions>\r\n</Task>\r\n";
+    }
+    // Needs elevation. Copies this exe, registers the task and takes the sign-in entry away. Returns 0 or why not.
+    internal int Enable(bool signin) {
+        bool was = On; string next = Copy + ".new", xml = Path.Combine(Dir, "task.xml");
+        string origin = Inside(Self) ? Origin : Self;
+        try {
+            Directory.CreateDirectory(Dir);
+            if ((File.GetAttributes(Dir) & FileAttributes.ReparsePoint) != 0) return CopyFailed;
+            if (!Inside(Self)) File.Copy(Self, next, true);
+        } catch (Exception) { Tidy(); return CopyFailed; }
+        try {
+            File.WriteAllText(xml, TaskXml(signin), Encoding.Unicode); // here, where only an administrator can change it
+            if (Tasks("/create /tn \"" + TaskName + "\" /xml \"" + xml + "\" /f") != 0) { Tidy(); return TaskFailed; }
+        } catch (Exception) { Tidy(); return TaskFailed; }
+        try {
+            if (File.Exists(next))
+                for (int i = 0; ; i++) // a copy that is just exiting is still locked
+                    try { if (File.Exists(Copy)) File.Delete(Copy); File.Move(next, Copy); break; }
+                    catch (Exception) { if (i >= 20) throw; Thread.Sleep(250); }
+            File.WriteAllText(StatePath, "signin=" + (signin ? "1" : "0") + "\r\norigin=" + origin + "\r\n");
+        } catch (Exception) {
+            if (!was) try { Tasks("/delete /tn \"" + TaskName + "\" /f"); } catch (Exception) { }
+            Tidy(); return CopyFailed;
+        }
+        try { File.Delete(xml); if (RunEntry() != null) SetRunEntry(null); } catch (Exception) { } // a second start only finds it running
+        return 0;
+    }
+    bool Shared() { return Directory.Exists(Dir) && Directory.GetFiles(Dir, "admin-*.txt").Length > 0; }
+    // Removes what a failed or finished setup leaves, unless someone still uses the folder.
+    void Tidy() {
+        try {
+            File.Delete(Copy + ".new"); File.Delete(Path.Combine(Dir, "task.xml"));
+            if (!Shared()) { File.Delete(Copy); Directory.Delete(Dir); }
+        } catch (Exception) { }
+    }
+    // Needs elevation.
+    internal int Disable() {
+        bool signin = Signin; Was = Origin;
+        try {
+            if (Tasks("/query /tn \"" + TaskName + "\"") == 0 && Tasks("/delete /tn \"" + TaskName + "\" /f") != 0) return OffFailed;
+            File.Delete(StatePath);
+        } catch (Exception) { return OffFailed; }
+        try { if (signin && Was != null && File.Exists(Was)) SetRunEntry("\"" + Was + "\""); } catch (Exception) { }
+        if (Inside(Self) && !Shared()) {
+            try { File.Delete(Path.Combine(Dir, "task.xml")); File.Delete(Copy + ".new"); Later(Copy, Dir); } catch (Exception) { }
+        } else Tidy();
+        return 0;
+    }
+    // --admin on|off 0|1 sid. It takes no path: the only file it copies is this exe.
+    public int Helper(string[] a, bool raised) {
+        if (a.Length != 4 || a[0] != "--admin" || (a[1] != "on" && a[1] != "off") || (a[2] != "0" && a[2] != "1")) return BadArguments;
+        if (a[3] != Sid) return OtherUser; // another administrator's password was typed
+        if (!raised) return NotElevated;
+        return a[1] == "on" ? Enable(a[2] == "1") : Disable();
+    }
+    // Turns it on or off, or changes the sign-in start. Null, or a plain message saying why not.
+    public string Change(bool on, bool signin) {
+        int code;
+        try {
+            if (Launch.Raised) code = on ? Enable(signin) : Disable();
+            else {
+                if (!on) Was = Origin;
+                code = Elevate("--admin " + (on ? "on " : "off ") + (signin ? "1 " : "0 ") + Sid);
+            }
+        } catch (Exception x) { return "Windows could not make the change: " + x.Message; }
+        return Why(code);
+    }
+    internal static string Why(int code) {
+        return code == 0 ? null : code == Cancelled ? "Nothing was changed. Windows did not get permission."
+            : code == OtherUser || code == NotElevated ? "Nothing was changed. This needs your own Windows account to be an administrator."
+            : code == CopyFailed ? "Nothing was changed. The copy in Program Files could not be written. If CornerTap is still running as administrator, exit it first."
+            : code == TaskFailed ? "Nothing was changed. Windows did not accept the scheduled task."
+            : code == OffFailed ? "Nothing was changed. The scheduled task could not be removed."
+            : "Nothing was changed (error " + code + ").";
+    }
+    // The one elevated start of a file the user can write: this exe, after Windows has asked.
+    int RunAs(string args) {
+        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Self, args); i.UseShellExecute = true; i.Verb = "runas";
+        try {
+            using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(i)) {
+                while (!p.WaitForExit(15)) Application.DoEvents(); // the mouse hook lives on this thread
+                return p.ExitCode;
+            }
+        } catch (System.ComponentModel.Win32Exception x) { if (x.NativeErrorCode == 1223) return Cancelled; throw; }
+    }
+    static int Schtasks(string args) {
+        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args);
+        i.UseShellExecute = false; i.CreateNoWindow = true;
+        using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(i)) return p.WaitForExit(30000) ? p.ExitCode : -1;
+    }
+    // A running exe cannot delete itself: a command prompt does it once we have gone.
+    internal static void DeleteLater(string file, string dir) {
+        string sys = Environment.SystemDirectory;
+        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Path.Combine(sys, "cmd.exe"),
+            "/d /c for /l %i in (1,1,30) do @if exist \"" + file + "\" (\"" + Path.Combine(sys, "ping.exe") + "\" -n 2 127.0.0.1 >nul & del /f /q \"" + file + "\" 2>nul) & rmdir \"" + dir + "\" 2>nul");
+        i.UseShellExecute = false; i.CreateNoWindow = true; i.WorkingDirectory = sys;
+        using (System.Diagnostics.Process.Start(i)) { }
+    }
+}
+
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
+    const string Fresh = "New profile";
+    internal Func<bool, string> Restart = delegate { return null; }; // the app's, after the administrator box; null or why not
+    CheckBox runadmin = new CheckBox();
     static Size kept; internal static bool big; // the window as it was last closed, until the app exits
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
@@ -2842,13 +3345,20 @@ class SettingsForm : Form {
     internal Zone Selected { get { return placed; } } // for --check
     internal Func<ActionDialog, DialogResult> Editor; // opens the action dialog; --check gives its own
     internal Func<AppPicker, DialogResult> Picker; // opens the app dialog; --check gives its own
+    internal Func<MsgBox, DialogResult> Asker; // shows the Override warning; --check gives its own
+    internal Action Touchpad = OpenTouchpad; // the warning's way to Windows; --check gives its own
+    internal const string OverrideWarning = "Adding a custom gesture action to a gesture controlled by Windows could cause this gesture and other similar gesture actions to not function as desired. It is recommended that you disable Windows' control of this gesture in Windows touchpad settings before proceeding.";
     TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
     const int PadLeast = 160, PadMost = 340, RowsLeast = 112; // the picture's heights at 100%, and what of the rows stays in view: a column's title and three rows
-    PadView view = new PadView(); WrapLabel live, last; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
+    PadView view = new PadView(); WrapLabel live, last, lastname; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
+    Stack activates = new Stack("activates"); Profile front; // what the last touch would run, and the profile then in front
+    internal Func<Profile, bool> InFront = Front.Active;
+    TouchView lastpad = new TouchView(); Panel lastmark = new Panel();Label[,] measures = new Label[5, 3]; // measurement, then value, limit and verdict
+    Recognizer touched; long touchedAt; string counted; // the last touch, when it ended and the gesture it counts as
     Panel tuning = new Panel(), icon = new Panel(); TableLayoutPanel sidebar, settings; Button details = new Push(); LinkLabel tunelink = new LinkLabel();
     string sideTip = "", fullWarning = "";
     const string DefaultWhy = "Default applies everywhere";
-    NumericUpDown[,] boxes = new NumericUpDown[4, 4]; // boxes: limit, fingers
+    NumericUpDown[,] boxes = new NumericUpDown[5, 4]; // boxes: limit, fingers
     MethodInvoker take; // brings in what is typed in the number boxes
     internal ToolTip tip = new ToolTip();
     Sequencer seq = new Sequencer(); System.Windows.Forms.Timer wait = new System.Windows.Forms.Timer();
@@ -2900,67 +3410,137 @@ class SettingsForm : Form {
         n.Leave += delegate { done(); }; take += done;
         return n;
     }
+    // What each limit is called and what it says, by its row in boxes; and the order they are shown in.
+    static readonly string[] LimitNames = { "Longest tap (ms)", "Side-to-side tap: time (ms)", "Side-to-side tap: finger gap (%)", "Swipe length (%)", "Hold wait (ms)" };
+    static readonly string[] LimitHelp = {
+        "A longer touch is not a tap. Taps ignored? Raise it.",
+        "Least time from first to last finger. Missed? Lower it. Plain taps counted? Raise it.",
+        "Smallest sideways gap between neighbouring fingers, % of pad width, 0 = off. Missed? Lower it.",
+        "How far to move, as % of pad width. Swipes missed? Lower it.",
+        "Rest this long to hold. Holding by accident? Raise it." };
+    static readonly int[] LimitOrder = { 0, 4, 3, 1, 2 };
     // The second page: the limits for each number of fingers, what the last touch measured, and the log.
     void Tuning(Action openLog) {
         tuning.Name = "tuning"; tuning.Dock = DockStyle.Fill; tuning.AutoScroll = true;
         TableLayoutPanel page = Grid("tuningrows", 100); page.Dock = DockStyle.Top; page.Padding = new Padding(10, 8, 10, 8);
         TableLayoutPanel limits = Grid("limits", 0, 0, 0, 0, 0, 100);
+        tuning.SuspendLayout(); page.SuspendLayout(); limits.SuspendLayout(); // one layout at the end, not one per control
         for (int f = 1; f <= 4; f++) limits.Controls.Add(Caption("fingers" + f, f == 1 ? "1 finger" : f + " fingers"), f, 0);
-        string[] captions = { "Tap max (ms)", "Roll min (ms)", "Spacing min (%)", "Swipe distance (%)" };
-        for (int row = 0; row < 4; row++) limits.Controls.Add(Caption("limit" + row, captions[row]), 0, row + 1);
-        limits.Controls.Add(Caption("spacingoff", "0 = off"), 5, 3);
         for (int f = 1; f <= 4; f++) {
             Limits r = cfg.Of(f);
-            boxes[0, f - 1] = Number("tap" + f, 150, 600, 10, r.Tap, delegate(float v) { r.Tap = (int)Math.Round(v); });
-            boxes[3, f - 1] = Number("swipe" + f, 5, 25, 1, r.Swipe * 100, delegate(float v) { r.Swipe = v / 100f; });
+            boxes[0, f - 1] = Number("tap" + f, 150, 600, 10, r.Tap, delegate(float v) { r.Tap = (int)Math.Round(v); ShowLast(); });
+            boxes[3, f - 1] = Number("swipe" + f, 5, 25, 1, r.Swipe * 100, delegate(float v) { r.Swipe = v / 100f; ShowLast(); });
+            boxes[4, f - 1] = Number("hold" + f, 200, 1500, 50, r.Hold, delegate(float v) { r.Hold = (int)Math.Round(v); ShowLast(); });
             if (f == 1) continue;
-            boxes[1, f - 1] = Number("roll" + f, 10, 200, 5, r.Roll, delegate(float v) { r.Roll = (int)Math.Round(v); });
-            boxes[2, f - 1] = Number("spacing" + f, 0, 40, 1, r.Spacing * 100, delegate(float v) { r.Spacing = v / 100f; });
+            boxes[1, f - 1] = Number("roll" + f, 10, 200, 5, r.Roll, delegate(float v) { r.Roll = (int)Math.Round(v); ShowLast(); });
+            boxes[2, f - 1] = Number("spacing" + f, 0, 40, 1, r.Spacing * 100, delegate(float v) { r.Spacing = v / 100f; ShowLast(); });
         }
-        for (int row = 0; row < 4; row++) for (int f = 0; f < 4; f++) if (boxes[row, f] != null) limits.Controls.Add(new Frame(boxes[row, f]), f + 1, row + 1);
-        int at = 0; Across(page, at++, limits);
-        Across(page, at++, Wrap("taphelp", "Tap max: a touch that lasts longer than this is not a tap."));
-        Across(page, at++, Wrap("rollhelp", "Roll min: the least time from the first finger landing to the last, for a tap from one side to the other."));
-        Across(page, at++, Wrap("spacinghelp", "Spacing min: the smallest sideways gap between neighbouring fingers, as a share of the pad's width."));
-        Across(page, at++, Wrap("swipehelp", "Swipe distance: how far the fingers must move for a swipe, as a share of the pad's width."));
+        // A limit's boxes, and under them what it is for.
+        for (int i = 0; i < 5; i++) {
+            int row = LimitOrder[i], line = 2 * i + 1;
+            limits.Controls.Add(Caption("limit" + row, LimitNames[row]), 0, line);
+            for (int f = 0; f < 4; f++) if (boxes[row, f] != null) limits.Controls.Add(new Frame(boxes[row, f]), f + 1, line);
+            WrapLabel help = Wrap("help" + row, LimitHelp[row]); help.Margin = new Padding(3, 0, 3, 8);
+            limits.Controls.Add(help, 0, line + 1); limits.SetColumnSpan(help, 6);
+        }
+        int at = 0; Across(page, at++, Wrap("intro", "How CornerTap reads your fingers. Change one only if a gesture misfires."));
+        Across(page, at++, limits);
         Button reset = Btn(new Push(), "resetlimits", "Reset limits"), openlog = Btn(new Push(), "openlog", "Open log");
         reset.Margin = new Padding(3, 8, 3, 8); reset.Click += delegate { ResetLimits(); };
         Across(page, at++, reset);
-        last = Wrap("last", "Last touch: none yet"); Across(page, at++, last);
-        TableLayoutPanel logrow = Grid("logrow", 0, 0, 0, 0); logrow.Anchor = AnchorStyles.Left; logrow.Margin = new Padding(0, 10, 0, 0);
+        // The log comes before the last touch: that changes height with every touch, so nothing to click may be below it.
+        TableLayoutPanel logrow = Grid("logrow", 0, 0, 0, 0); logrow.Anchor = AnchorStyles.Left; logrow.Margin = new Padding(0, 4, 0, 0); logrow.SuspendLayout();
         logon.Name = "logon"; logon.Text = "Keep a log for"; logon.AutoSize = true; logon.Anchor = AnchorStyles.Left; logon.Checked = cfg.Log;
         logon.CheckedChanged += delegate { if (loading) return; cfg.Log = logon.Checked; Dirty(); };
         NumericUpDown days = Number("logdays", 1, 90, 1, cfg.LogDays, delegate(float v) { cfg.LogDays = (int)Math.Round(v); });
         openlog.Margin = new Padding(12, 3, 3, 3); openlog.Click += delegate { if (openLog != null) openLog(); };
         Line(logrow, 0, logon, new Frame(days), Caption("dayscaption", "days"), openlog);
         Across(page, at++, logrow);
+        WrapLabel loghelp = Wrap("loghelp", "The log notes each touch and what it did. Read it when a gesture misfires.");
+        loghelp.Margin = new Padding(3, 3, 3, 12); Across(page, at++, loghelp);
+        // The picture of the last touch, and beside it what it counts as.
+        TableLayoutPanel head = Grid("lasthead", 0, 100), what = Grid("lastwhat", 100); head.SuspendLayout(); what.SuspendLayout();
+        lastpad.Name = "lastpad"; lastpad.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+        last = Wrap("last", "Last touch: none yet"); lastname = Wrap("lastname", "Touch the trackpad to see it here.");
+        lastmark.Name = "lastmark"; lastmark.Size = new Size(56, 40); lastmark.Visible = false;
+        lastmark.Paint += delegate(object s, PaintEventArgs e) { PadView.DrawMark(e.Graphics, lastmark.ClientRectangle, counted, Theme.Accent); };
+        Across(what, 0, last); Across(what, 1, lastmark); Across(what, 2, lastname);
+        what.Margin = new Padding(9, 0, 0, 0); Line(head, 0, lastpad, what);
+        Across(page, at++, head);
+        activates.Margin = new Padding(0, 6, 0, 0); Across(page, at++, activates);
+        TableLayoutPanel table = Grid("measures", 0, 0, 0, 0); table.Anchor = AnchorStyles.Left; table.Margin = new Padding(0, 8, 0, 0); table.SuspendLayout();
+        string[] columns = { "Measured", "Last touch", "Your limit", "Verdict" }, names = { "Touch length", "Time, first to last finger", "Narrowest finger gap", "Distance moved", "Rest before moving (hold wait)" };
+        for (int i = 0; i < 4; i++) table.Controls.Add(Caption("measurehead" + i, columns[i]), i, 0);
+        for (int row = 0; row < 5; row++) {
+            table.Controls.Add(Caption("measure" + row, names[row]), 0, row + 1);
+            for (int i = 0; i < 3; i++) { measures[row, i] = Caption("measure" + row + "-" + i, "-"); table.Controls.Add(measures[row, i], i + 1, row + 1); }
+        }
+        Across(page, at++, table);
         tuning.Controls.Add(page);
+        foreach (Control part in new Control[] { limits, head, what, table, logrow, page, tuning }) part.ResumeLayout(true);
     }
     // Puts the defaults in the boxes. Save applies them.
     void ResetLimits() {
         Config d = new Config(); loading = true;
         for (int f = 1; f <= 4; f++) {
-            Limits r = cfg.Of(f), to = d.Of(f); r.Tap = to.Tap; r.Roll = to.Roll; r.Spacing = to.Spacing; r.Swipe = to.Swipe;
-            float[] values = { to.Tap, to.Roll, to.Spacing * 100, to.Swipe * 100 };
-            for (int row = 0; row < 4; row++) {
+            Limits r = cfg.Of(f), to = d.Of(f); r.Tap = to.Tap; r.Roll = to.Roll; r.Spacing = to.Spacing; r.Swipe = to.Swipe; r.Hold = to.Hold;
+            float[] values = { to.Tap, to.Roll, to.Spacing * 100, to.Swipe * 100, to.Hold };
+            for (int row = 0; row < 5; row++) {
                 NumericUpDown n = boxes[row, f - 1]; if (n == null) continue;
                 decimal typed = n.Value; // reading it takes in typed text; setting the old value would leave that shown
                 n.DecimalPlaces = 0; n.Value = Math.Round((decimal)values[row]);
             }
         }
-        loading = false; Dirty();
+        loading = false; Dirty(); ShowLast();
+    }
+    // Keeps the last touch, so that a changed limit can judge it again.
+    internal void Last(Recognizer q, long now) {
+        touched = q.Snapshot(); touchedAt = now; lastpad.Set(touched);
+        // Asked now: CornerTap's own window is usually in front by the time the list is read.
+        front = cfg.Profiles.Find(delegate(Profile p) { return !p.IsDefault && InFront(p); }) ?? cfg.Profiles.Find(delegate(Profile p) { return InFront(p); });
+        ShowLast();
+    }
+    // Under the last touch, what each profile would run for it: found as the app finds it at a lift.
+    void ShowActivates() {
+        activates.SuspendLayout();
+        while (activates.Controls.Count > 0) activates.Controls[0].Dispose();
+        List<ActionLine> lines = new List<ActionLine>();
+        if (counted != null) {
+            HashSet<string> taken = Conflicts.Taken(Read); Func<string, bool> was = cfg.Locked; cfg.Locked = taken.Contains;
+            float x = touched.SX, y = touched.SY;
+            foreach (Profile each in cfg.Profiles) {
+                Profile p = each; Func<Profile, bool> ok = delegate(Profile a) { return a == p || a.IsDefault; }; // p in front
+                string[] ids = touched.Held ? new string[] { counted } : touched.TookIds ?? touched.Finish(touchedAt, cfg,
+                    cfg.Find(touched.MaxFingers + "-hold", x, y, ok) != null, delegate(string r) { return cfg.Find(r, x, y, ok) != null; });
+                if (ids == null) continue;
+                string id; Zone z = cfg.Resolve(ids, x, y, ok, out id); if (z == null) continue;
+                Profile owner = cfg.Profiles.Find(delegate(Profile a) { return a.Zones.Contains(z); });
+                string label = GestureDef.All[GestureDef.Index(id)].Label;
+                lines.Add(new ActionLine(Nm(p.Name) + " \u2192 " + Nm(z.Name) + (owner == p ? "" : " (from " + Nm(owner.Name) + ")") + " :", id,
+                    (id[0] == '1' ? label : id[0] + "-finger " + label.ToLowerInvariant()) + (p == front ? " (in front)" : "")));
+            }
+            cfg.Locked = was;
+            if (lines.Count == 0) lines.Add(new ActionLine(taken.Contains(counted) ? "Set by Windows" : "Nothing is set for it in any profile."));
+        }
+        for (int i = 0; i < lines.Count; i++) { lines[i].Name = "activate" + i; activates.Controls.Add(lines[i]); }
+        activates.ResumeLayout(true);
     }
     // What the last touch measured and, with the values in the boxes, what it counts as.
-    void Last(Recognizer q, long now) {
-        string end = "hold";
-        if (!q.Held) {
-            string[] g = q.Finish(now, cfg, false, delegate { return true; });
-            if (g == null) end = "nothing: " + q.Why(now, cfg);
-            else { GestureDef def = GestureDef.All[GestureDef.Index(g[0])]; end = def.Kind == GKind.Roll ? def.Label.Substring(4) : def.Label.ToLowerInvariant(); }
+    void ShowLast() {
+        if (touched == null) return;
+        counted = touched.Counts(touchedAt, cfg);
+        string name;
+        if (counted != null) name = GestureDef.All[GestureDef.Index(counted)].Label + (touched.Took != null && !counted.EndsWith("-hold") ? " (scrolled)" : "");
+        else {
+            string why = touched.Why(touchedAt, cfg);
+            name = "No gesture: " + (why == "touch already used" ? "a popup or another action had this touch" : why);
         }
-        last.Text = "Last touch: " + q.Fingers + (q.Fingers == 1 ? " finger, " : " fingers, ") + q.Duration + " ms"
-            + (q.RollTime == null ? "" : ", roll " + q.RollTime.Value + " ms") + (q.Spacing == null ? "" : ", spacing " + Recognizer.Share(q.Spacing.Value))
-            + (q.Moved ? ", moved " + Recognizer.Share(q.Travel) : "") + " -> " + end;
+        last.Text = "Last touch: " + touched.Fingers + (touched.Fingers == 1 ? " finger" : " fingers");
+        lastname.Text = name; lastmark.Visible = counted != null; lastmark.Invalidate();
+        lastpad.AccessibleName = last.Text + ", " + name;
+        string[][] r = touched.Report(touchedAt, cfg);
+        for (int row = 0; row < 5; row++) for (int i = 0; i < 3; i++) measures[row, i].Text = r[row][i];
+        ShowActivates();
     }
 
     public SettingsForm(Config c, string iniPath, Dictionary<IntPtr, Pad> pads, Action<Config> onSave, Action openLog = null) {
@@ -3010,14 +3590,13 @@ class SettingsForm : Form {
         Across(gesturearea, 0, Caption("gesturescaption", "Gestures in this zone"));
         rows.Name = "gestures"; rows.Dock = DockStyle.Fill; rows.AutoScroll = true; // what is above the rows stays put
         list.Dock = DockStyle.Top; rows.Controls.Add(list);
-        MakeRows(); Lay(false); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); };
+        MakeRows(); Editor = delegate(ActionDialog d) { return d.ShowDialog(this); }; Asker = delegate(MsgBox b) { return b.ShowDialog(this); };
         Picker = delegate(AppPicker d) { return d.ShowDialog(this); };
-        Across(gesturearea, 1, tabstrip); Across(gesturearea, 2, rows); tabstrip.TabIndex = 1; rows.TabIndex = 2;
+        Across(gesturearea, 1, tabstrip); Across(gesturearea, 2, rows); Theme.EdgeAround(rows); tabstrip.TabIndex = 1; rows.TabIndex = 2;
 
         banner = Grid("banner", 0, 100, 0, 0); banner.Padding = new Padding(8, 2, 8, 2); banner.Margin = new Padding(3, 6, 3, 0);
         icon.Name = "warnicon"; icon.Size = new Size(16, 16); icon.Anchor = AnchorStyles.Left; icon.Paint += delegate(object s, PaintEventArgs e) { Triangle(e.Graphics, icon.ClientSize); };
-        warning = new Label(); warning.Name = "warning"; warning.UseMnemonic = false; warning.AutoSize = false; warning.AutoEllipsis = true; warning.Tag = "ellipsis";
-        warning.Height = 18; warning.TextAlign = ContentAlignment.MiddleLeft; warning.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        warning = Wrap("warning", ""); // as many lines as it needs, between the icon and the buttons
         Line(banner, 0, icon, warning, Btn(details, "details", "Details"), Btn(open, "touchpad", "Open touchpad settings"));
         details.Click += delegate { Msg.Show(this, fullWarning, "CornerTap", MessageBoxButtons.OK); };
         open.Click += delegate { OpenTouchpad(); };
@@ -3029,11 +3608,11 @@ class SettingsForm : Form {
         content.SizeChanged += delegate { if (ready) Columns(); };
         content.Controls.Add(main);
 
-        TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6);
+        TableLayoutPanel bar = Grid("bottombar", 100, 0, 0); bar.Dock = DockStyle.Bottom; bar.Padding = new Padding(10, 4, 10, 6); Theme.EdgeAbove(bar);
         bar.Controls.Add(Btn(save, "save", "Save"), 1, 0); bar.Controls.Add(Btn(close, "close", "Close"), 2, 0);
         save.Padding = close.Padding = new Padding(22, 1, 22, 1); save.Tag = "accent"; // more above and below clips the text at the shared height
 
-        sidebar = Filled("sidebar", 7, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
+        sidebar = Filled("sidebar", 8, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
         profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
         profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Theme.High(profs)); };
@@ -3047,16 +3626,23 @@ class SettingsForm : Form {
         Btn(padd, "newprofile", "+ Add");
         tunelink.Name = "tuninglink"; tunelink.Text = "Tuning && log"; tunelink.AutoSize = true; tunelink.Anchor = AnchorStyles.Left; tunelink.Margin = new Padding(3, 10, 3, 6);
         startup.Name = "startup"; startup.Text = "Start CornerTap when I\nsign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left | AnchorStyles.Right; startup.MaximumSize = new Size(200, 0);
+        runadmin.Name = "runadmin"; runadmin.AutoSize = true; runadmin.Anchor = AnchorStyles.Left | AnchorStyles.Right; runadmin.MaximumSize = new Size(200, 0);
+        tip.SetToolTip(runadmin, "Lets gestures work over windows that run as administrator, such as Task Manager.");
         win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Left; win.MaximumSize = new Size(200, 0); win.Margin = new Padding(3, 6, 3, 3);
         win.LinkClicked += delegate { OpenTouchpad(); };
-        Across(sidebar, 0, Caption("ordercaption", "Top one wins")); Across(sidebar, 1, profs); Across(sidebar, 2, ordernote); Across(sidebar, 3, padd); Across(sidebar, 4, tunelink); Across(sidebar, 5, startup); Across(sidebar, 6, win);
+        Across(sidebar, 0, Caption("ordercaption", "Top one wins")); Across(sidebar, 1, profs); Across(sidebar, 2, ordernote); Across(sidebar, 3, padd); Across(sidebar, 4, tunelink); Across(sidebar, 5, startup); Across(sidebar, 6, runadmin); Across(sidebar, 7, win);
 
         Tuning(openLog); tuning.Visible = false;
         Panel pages = new Panel(); pages.Name = "area"; pages.Dock = DockStyle.Fill;
+        // Joining the window passes the font down to every control: again, one layout each at the end.
+        Control[] parts = { settings, host, gesturearea, main, content, sidebar, pages };
+        foreach (Control part in parts) part.SuspendLayout();
         pages.Controls.Add(content); pages.Controls.Add(tuning); pages.Controls.Add(bar); // the bar is docked first, so it stays in view
         sidebar.TabIndex = 0; pages.TabIndex = 1; content.TabIndex = 0; tuning.TabIndex = 1; bar.TabIndex = 2;
         Controls.Add(pages); Controls.Add(sidebar);
+        foreach (Control part in parts) part.ResumeLayout(true);
 
+        ShowAdmin();
         loading = true; startup.Checked = StartsUp();
         loading = false; Show(cfg.Profiles.Count > 0 ? 0 : -1);
         Colour();
@@ -3099,6 +3685,7 @@ class SettingsForm : Form {
             e.Handled = e.SuppressKeyPress = true; EndRename(e.KeyCode == Keys.Escape); zones.Focus();
         };
         startup.CheckedChanged += delegate { Dirty(); };
+        runadmin.CheckedChanged += delegate { if (!loading) AdminClicked(runadmin.Checked); };
         save.Click += delegate { Save(); }; close.Click += delegate { Close(); };
         FormClosing += delegate(object s, FormClosingEventArgs e) {
             if (e.CloseReason != CloseReason.UserClosing) return;
@@ -3171,7 +3758,6 @@ class SettingsForm : Form {
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this); TabColours();
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
-        foreach (Control c in new Control[] { content, rows, tuning, profs, zones }) Theme.DarkScroll(c);
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
     protected override void OnSystemColorsChanged(EventArgs e) {
@@ -3278,15 +3864,36 @@ class SettingsForm : Form {
         while (n > 0 && live.GetPreferredSize(new Size(live.Width, 0)).Height > live.Height) live.Text = liveFull.Substring(0, --n).TrimEnd() + "...";
         tip.SetToolTip(live, n < liveFull.Length ? liveFull : "");
     }
-    internal static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
+    internal static void OpenTouchpad() {
+        try { Launch.Open("ms-settings:devices-touchpad", ""); }
+        catch (Exception x) { if (Launch.Raised) Msg.Show(null, "Could not open the touchpad settings without administrator rights: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
+    }
+    // Checked only when it is in force: on, and this CornerTap elevated.
+    void ShowAdmin() {
+        bool was = loading, on = AdminMode.Current.On; loading = true;
+        runadmin.Text = on && !Launch.Raised ? "Run as administrator\n(off for now: tick to retry)" : "Run as administrator";
+        runadmin.Checked = on && Launch.Raised; loading = was;
+    }
+    DialogResult Ask(string text, MessageBoxButtons buttons) { using (MsgBox b = new MsgBox(this, text, "CornerTap", buttons)) return Asker(b); }
+    // Takes effect at once, not at Save: Windows asks, then CornerTap restarts.
+    void AdminClicked(bool want) {
+        take();
+        if (dirty && (Ask("CornerTap restarts to change this. Save your changes first?", MessageBoxButtons.YesNo) != DialogResult.Yes || !Save())) { ShowAdmin(); return; }
+        string why;
+        Enabled = false; // Windows may take a moment, and messages go on meanwhile
+        try { why = AdminMode.Current.Change(want, StartsUp()) ?? Restart(want); } finally { Enabled = true; }
+        if (why != null) Ask(why, MessageBoxButtons.OK);
+        ShowAdmin();
+    }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
     internal void Warn() {
         HashSet<string> taken = Conflicts.Taken(Read); cfg.Locked = taken.Contains; // for the live line
-        bool amber; string text = Conflicts.Evaluate(cfg, Read, out amber), full = Conflicts.Evaluate(cfg, Read, true, out amber);
+        // The banner is about the open finger tab only.
+        bool amber; string text = Conflicts.Evaluate(cfg, Read, false, out amber, tab), full = Conflicts.Evaluate(cfg, Read, true, out amber, tab);
         string first = text.Split('\n')[0]; // one line here; Details and the tooltip have the rest
         warning.Text = text.Length == 0 || first == Conflicts.Unknown ? first
-            : first.StartsWith("Turned off") ? "Windows has turned off some of your gestures." : "Windows also uses some of your gestures.";
+            : first.StartsWith("Turned off") ? "Some of your gestures are set by Windows. You can disable individual gestures in Windows touchpad settings to control them here without conflict." : "Windows also uses some of your gestures.";
         banner.Visible = text.Length > 0; fullWarning = full;
         tip.SetToolTip(warning, full);
         Sync(); // the rows too: what Windows uses may have changed
@@ -3296,7 +3903,7 @@ class SettingsForm : Form {
     Profile Pr { get { return cfg.Profiles[pi]; } }
     Zone Cur { get { return Pr.Zones[view.Sel]; } }
     public static string Nm(string s) { return s.Length == 0 ? "(no name)" : s; }
-    void Dirty() { dirty = true; save.Enabled = true; view.Describe(); view.Invalidate(); Warn(); }
+    void Dirty() { dirty = true; save.Enabled = true; view.Describe(); view.Invalidate(); Warn(); ShowLast(); }
     void Show(int i) {
         loading = true; pi = i; bool on = i >= 0; Profile p = on ? Pr : new Profile();
         FillSide(); bool free = on && !p.IsDefault; // Default can only be copied
@@ -3371,11 +3978,14 @@ class SettingsForm : Form {
     static readonly string[] KindNames = { "Key or shortcut...", "Type text...", "Open...", "Steps...", "Toggle...", "Popup...", "Scroll..." };
     static readonly string[] HoldNames = { "Hold left button", "Hold right button", "Hold middle button" };
     static readonly string[] HoldValues = { "left", "right", "middle" };
+    const string DragHint = "Drag with the fingers you're holding, or lift all but one for normal pointer speed.";
     // Taps go in the first column; swipes and edges in the second.
     internal static int Column(string id) { return GestureDef.KindOf(id) <= GKind.Roll ? 0 : 1; }
     // A tab for each number of fingers, and on it all of that number's gestures: taps, then swipes and edges. No row ever moves.
     void MakeRows() {
         tabstrip = Grid("tabs", 0, 0, 0, 0, 100);
+        // Everything made here stays suspended until Lay(true): laying out at each row added takes seconds.
+        list.SuspendLayout(); tabstrip.SuspendLayout();
         for (int i = 0; i < 4; i++) {
             int n = i + 1; RadioButton t = tabs[i] = new Tab(); t.Name = "fingers" + n; t.Text = FingerTab(n); t.Appearance = Appearance.Button;
             t.AutoSize = true; t.Anchor = AnchorStyles.Left; t.Margin = new Padding(3, 0, 0, 3); t.Padding = new Padding(6, 1, 6, 1);
@@ -3383,16 +3993,16 @@ class SettingsForm : Form {
             t.CheckedChanged += delegate {
                 TabColours();
                 if (!t.Checked || tab == n) return;
-                tab = n; view.Gesture = null; ShowTab();
+                tab = n; view.Gesture = null; ShowTab(); Warn();
             };
             tabstrip.Controls.Add(t, i, 0);
         }
         reported = Wrap("fingersreported", ""); fingernote = Wrap("help", "Two fingers: a tap replaces right-click in the zone.");
         foreach (WrapLabel note in new WrapLabel[] { reported, fingernote }) { note.AutoSize = false; note.Margin = new Padding(3, 0, 3, 4); list.Controls.Add(note); }
         for (int i = 0; i < 4; i++) {
-            pages[i] = new Stack("page" + (i + 1)); pages[i].Across = true; pages[i].TabIndex = i + 2; list.Controls.Add(pages[i]);
+            pages[i] = new Stack("page" + (i + 1)); pages[i].SuspendLayout(); pages[i].Across = true; pages[i].TabIndex = i + 2; list.Controls.Add(pages[i]);
             for (int side = 0; side < 2; side++) {
-                Stack col = columns[i * 2 + side] = new Stack("column" + (i + 1) + "-" + side); col.TabIndex = side; pages[i].Controls.Add(col);
+                Stack col = columns[i * 2 + side] = new Stack("column" + (i + 1) + "-" + side); col.SuspendLayout(); col.TabIndex = side; pages[i].Controls.Add(col);
                 col.Controls.Add(Caption("column-title" + (i + 1) + "-" + side, side == 0 ? "Taps" : "Swipes and edges"));
             }
         }
@@ -3401,10 +4011,10 @@ class SettingsForm : Form {
             Stack to = columns[(f - 1) * 2 + Column(id)]; gestures[id].TabIndex = to.Controls.Count; to.Controls.Add(gestures[id]);
         }
         for (int i = 0; i < 4; i++) pages[i].Visible = i == tab - 1;
-        Notes();
+        Notes(); tabstrip.ResumeLayout(false);
     }
     void MakeRow(string id) {
-        GestureRow r = new GestureRow(); r.Id = id; gestures[id] = r;
+        GestureRow r = new GestureRow(); r.SuspendLayout(); r.Id = id; gestures[id] = r;
         r.Name = "gesture-" + id; r.Margin = Padding.Empty; r.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         r.Mark.Name = "mark-" + id;
         r.Mark.Paint += delegate(object s, PaintEventArgs e) { PadView.DrawMark(e.Graphics, r.Mark.ClientRectangle, id, r.Ink); };
@@ -3419,22 +4029,36 @@ class SettingsForm : Form {
         r.Why = Wrap("why-" + id, ""); r.Title.AutoSize = r.Why.AutoSize = false; // the row gives them their size
         r.Link.Name = "windows-" + id; r.Link.Text = "Set by Windows"; r.Link.AccessibleName = "Set by Windows, touchpad settings: " + GestureDef.Full(id);
         r.Over.Name = "override-" + id; r.Over.Text = "Override"; r.Over.AccessibleName = "Override: " + GestureDef.Full(id);
-        r.Link.TabIndex = 2; r.Over.TabIndex = 3; r.Link.Visible = r.Over.Visible = false;
+        r.Undo.Name = "undo-" + id; r.Undo.Text = "Undo override"; r.Undo.AccessibleName = "Undo override: " + GestureDef.Full(id);
+        r.Link.TabIndex = 2; r.Over.TabIndex = 3; r.Undo.TabIndex = 4; r.Link.Visible = r.Over.Visible = r.Undo.Visible = false;
         r.Link.LinkClicked += delegate { OpenTouchpad(); };
         r.Over.LinkClicked += delegate { Override(r.Id); };
+        r.Undo.LinkClicked += delegate { UndoOverride(r.Id); };
         r.Fixed.Name = "windowsdoes-" + id; r.Fixed.UseMnemonic = false; r.Fixed.AutoSize = false; r.Fixed.AutoEllipsis = true; r.Fixed.Tag = "ellipsis"; r.Fixed.TextAlign = ContentAlignment.MiddleLeft; r.Fixed.Visible = false;
         r.Choice.Items.Add("Nothing");
         for (int i = 0; i < Kinds.Length; i++) if (Deed.Fits(Kinds[i], id)) r.Choice.Items.Add(KindNames[i]);
         if (GestureDef.KindOf(id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
-        r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over });
+        r.Controls.AddRange(new Control[] { r.Mark, r.Title, r.Choice, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over, r.Undo });
         EventHandler picks = delegate { view.Gesture = id; };
         r.Enter += picks; r.Click += picks; r.Mark.Click += picks; r.Title.Click += picks; r.Fixed.Click += picks;
     }
-    // Uses a gesture in this zone although Windows has it. Kept when the settings are saved.
+    // Uses a gesture in this zone although Windows has it, once the warning is answered. Kept when the settings are saved.
     void Override(string id) {
-        if (placed == null || !placed.Override.Add(id)) return;
+        Zone z = placed; if (z == null || z.Override.Contains(id)) return;
+        DialogResult answer;
+        using (MsgBox box = new MsgBox(this, OverrideWarning, "CornerTap", MessageBoxButtons.YesNoCancel,
+                MsgBox.Answer("cancel", "Cancel", DialogResult.Cancel), MsgBox.Answer("proceed", "Proceed Anyway", DialogResult.Yes),
+                MsgBox.Answer("open", "Open Windows touchpad settings", DialogResult.No)))
+            answer = Asker(box);
+        if (answer == DialogResult.No) { Touchpad(); return; }
+        if (answer != DialogResult.Yes || placed != z || !z.Override.Add(id)) return;
         Dirty(); gestures[id].Choice.Focus();
+    }
+    // Gives the gesture back to Windows. The action stays.
+    void UndoOverride(string id) {
+        if (placed == null || !placed.Override.Remove(id)) return;
+        Dirty(); gestures[id].Over.Focus();
     }
     // Sizes that the form's own scaling does not give.
     void SizeRows() {
@@ -3523,14 +4147,16 @@ class SettingsForm : Form {
             if (!r.Choice.DroppedDown) r.Choice.SelectedIndex = at;
             r.Choice.Shows = set == null ? "Nothing" : set.Label();
             // Every part of the row, as a disabled drop-down shows none of its own.
-            foreach (Control part in new Control[] { r, r.Mark, r.Title, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over }) tip.SetToolTip(part, said);
+            foreach (Control part in new Control[] { r, r.Mark, r.Title, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over, r.Undo }) tip.SetToolTip(part, said);
             tip.SetToolTip(r.Choice, locked || set == null ? said : said.Length == 0 ? set.Details() : set.Details() + "\n" + said);
             r.Choice.AccessibleName = GestureDef.Full(r.Id); 
             string painted = r.Choice.Shows; // read out too, when the chosen entry does not say it
             r.Choice.AccessibleDescription = at >= 0 && (string)r.Choice.Items[at] == painted ? why ?? "" : why == null ? painted : painted + ". " + why;
             r.Edit.Visible = !locked && set != null && !Listed(r.Id, set);
-            r.Why.Text = edge ?? ""; r.Why.Visible = edge != null; r.Why.ForeColor = Theme.Secondary;
-            r.Link.Visible = locked; r.Over.Visible = locked && Conflicts.Overridable(r.Id);
+            // Under the row: why it cannot run, or how to drag with several fingers.
+            string under = edge ?? (!locked && set != null && set.Type == DeedType.HoldButton && r.Id[0] != '1' ? DragHint : null);
+            r.Why.Text = under ?? ""; r.Why.Visible = under != null; r.Why.ForeColor = Theme.Secondary;
+            r.Link.Visible = r.Over.Visible = locked; r.Undo.Visible = over;
             r.Warn.Visible = set != null && why != null;
             r.Reason = set != null ? why : null;
             r.Ink = off ? Theme.Greyed : set != null ? Theme.Accent : Theme.Secondary; r.Mark.Invalidate(); r.Warn.Invalidate();
@@ -3616,7 +4242,8 @@ class SettingsForm : Form {
             FillSide(); Dirty();
         }
     }
-    static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
+    // In administrator mode the task's sign-in trigger takes the place of the Run entry.
+    static bool StartsUp() { AdminMode m = AdminMode.Current; return m.On ? m.Signin : m.RunEntry() != null; }
     // Brings up the first profile that still lacks its app, ready to choose one.
     internal Profile NeedsApp() {
         foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
@@ -3633,8 +4260,12 @@ class SettingsForm : Form {
         saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now.");
         // The settings are saved and in use by now, so a failure here is told on its own.
         try {
-            if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
-                if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
+            if (startup.Checked != StartsUp()) {
+                if (!AdminMode.Current.On) AdminMode.Current.SetRunEntry(startup.Checked ? "\"" + Application.ExecutablePath + "\"" : null);
+                else {
+                    string why = AdminMode.Current.Change(true, startup.Checked);
+                    if (why != null) { loading = true; startup.Checked = StartsUp(); loading = false; Msg.Show(this, "Your settings are saved, but starting at sign-in could not be changed. " + why, "CornerTap", MessageBoxButtons.OK); }
+                }
             }
         } catch (Exception x) { Msg.Show(this, "Your settings are saved, but starting at sign-in could not be changed: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
         return true;
@@ -3742,17 +4373,98 @@ class App : Form {
     bool Taken(string id) { return taken.Contains(id); }
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
     void ShowSettings() {
-        if (ui == null) { ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; cfg = seq.Cfg = c; ApplyLog(); }, OpenLog); ui.FormClosed += delegate { ui = null; }; }
-        ui.Show(); ui.Restore(); ui.Activate();
+        if (ui != null) { ui.Show(); ui.Restore(); ui.Activate(); return; }
+        Opening.While(delegate {
+            ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; cfg = seq.Cfg = c; ApplyLog(); }, OpenLog);
+            ui.FormClosed += delegate { ui = null; };
+            ui.Restart = Restart;
+            ui.Show(); ui.Restore(); ui.Activate(); ui.Refresh();
+        });
     }
     void OpenLog() {
         try {
             gestures.Flush();
             string path = Path.Combine(Path.GetDirectoryName(ini), "CornerTap.log");
-            if (!File.Exists(path)) File.WriteAllText(path, "");
-            try { System.Diagnostics.Process.Start(path); } catch (Exception) { System.Diagnostics.Process.Start("notepad.exe", "\"" + path + "\""); }
+            if (!File.Exists(path)) AsUser.Do(delegate { File.WriteAllText(path, ""); });
+            try { Launch.Open(path, ""); } catch (Exception) { Launch.Open("notepad.exe", "\"" + path + "\""); }
         } catch (Exception x) { Msg.Show(ui, "Could not open the log: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
     }
+
+    // ---- one instance, and the restart into or out of administrator mode ----
+    const string Instance = "CornerTapSingleInstance";
+    static Mutex single;
+    // False if another CornerTap has it. An elevated one's cannot be opened from here.
+    static bool Claim() {
+        try {
+            bool first; Mutex m = new Mutex(true, Instance, out first);
+            if (!first) { m.Dispose(); return false; }
+            single = m; return true;
+        } catch (UnauthorizedAccessException) { return false; }
+    }
+    static void Unclaim() { if (single == null) return; single.ReleaseMutex(); single.Dispose(); single = null; }
+    static bool Appears() {
+        for (int i = 0; i < 100; i++) {
+            try { Mutex.OpenExisting(Instance).Dispose(); return true; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (WaitHandleCannotBeOpenedException) { Thread.Sleep(100); }
+        }
+        return false;
+    }
+    static string Reopen(string ini) { return Path.Combine(Path.GetDirectoryName(ini), "settings.open"); }
+    // Starts the task's elevated copy in our place. False, still holding the mutex, if it did not come up.
+    static bool HandOff(AdminMode mode) {
+        Unclaim();
+        if (mode.Start() && Appears()) return true;
+        Claim(); return false;
+    }
+    // After the administrator box. Null, or why the restart did not happen.
+    string Restart(bool on) {
+        AdminMode mode = AdminMode.Current;
+        if (on) {
+            try { AsUser.Do(delegate { File.WriteAllText(Reopen(ini), ""); }); } catch (Exception) { }
+            if (!HandOff(mode)) {
+                try { AsUser.Do(delegate { File.Delete(Reopen(ini)); }); } catch (Exception) { }
+                return "It is set up, but CornerTap could not be restarted as administrator. Exit it and start it again.";
+            }
+        } else {
+            if (!Launch.Raised) return null; // already running as the user
+            Unclaim();
+            try {
+                if (mode.Was == null || !File.Exists(mode.Was)) throw new Exception("the program you installed is no longer there.");
+                Launch.Open(mode.Was, "--settings");
+            } catch (Exception x) {
+                Msg.Show(ui, "Administrator mode is off and CornerTap now closes. Start it again yourself: " + x.Message, "CornerTap", MessageBoxButtons.OK);
+            }
+        }
+        BeginInvoke((MethodInvoker)delegate { Application.Exit(); });
+        return null;
+    }
+    // What a start has to do before there is an app: false if this process is done. note: what to tell the user.
+    static bool Arrive(AdminMode mode, out string note) {
+        note = null;
+        AdminMode.Begin plan = mode.Plan(Launch.Raised);
+        if (plan == AdminMode.Begin.Update) { // a newer build: the copy is replaced, or this one runs as the user
+            note = mode.Change(true, mode.Signin);
+            if (note != null) note = "Running without administrator rights: its administrator copy was not updated. " + note;
+            else plan = AdminMode.Begin.HandOff;
+        }
+        if (plan == AdminMode.Begin.HandOff) {
+            if (HandOff(mode)) return false;
+            note = "Could not start as administrator, so CornerTap runs without those rights. Untick and tick the box in Settings to set it up again.";
+        }
+        if (plan == AdminMode.Begin.Stale) { // the user's exe asks to update this copy
+            Unclaim();
+            for (int i = 0; ; i++)
+                try { Launch.Open(mode.Origin, ""); return false; }
+                catch (Exception x) {
+                    if (i < 20) { Thread.Sleep(500); continue; } // at sign-in the desktop may not be there yet
+                    note = "This is an older copy, running as administrator. The newer one could not be started: " + x.Message; break;
+                }
+            return Claim();
+        }
+        return single != null;
+    }
+    void Note(string text) { tray.ShowBalloonTip(10000, "CornerTap", text, ToolTipIcon.Warning); }
     // Ends a scroll and lets go of a button a hold keeps down. Safe to call at any time.
     static void LetGoHeld(string cause) {
         try { if (live != null) live.scroll.Stop(); } catch (Exception) { }
@@ -3770,7 +4482,7 @@ class App : Form {
     }
     static readonly bool selfElevated = Elevated((uint)System.Diagnostics.Process.GetCurrentProcess().Id) == true;
     // Null if it cannot be queried.
-    static bool? Elevated(uint pid) {
+    internal static bool? Elevated(uint pid) {
         IntPtr process = OpenProcess(0x1000, false, pid), token; // 0x1000: PROCESS_QUERY_LIMITED_INFORMATION
         if (process == IntPtr.Zero) return null;
         try {
@@ -3912,7 +4624,9 @@ class App : Form {
             // Fingers resting while a button is held or a scroll goes on may only have gone quiet, so that touch is not ended yet.
             bool keep = lost && ((hold.Down && hold.Owner == p.Rec) || (scroll.Following && scroll.Owner == p.Rec));
             if (lost && !keep) { scroll.Do(delegate(Scroller s) { s.Stop(); }); Done(p.Rec, t); }
-            bool was = p.Rec.Active.Count > 0; long start = p.Rec.Start; p.Report(r, t); hold.After(p.Rec, t);
+            bool was = p.Rec.Active.Count > 0; long start = p.Rec.Start; p.Report(r, t);
+            Point by = hold.After(p.Rec, t, hold.Down && hold.Owner == p.Rec ? KeySender.DragWidth() : 0);
+            if (by != Point.Empty) KeySender.Move(by); // tagged as ours, so the hook lets it through
             bool same = keep && p.Rec.Start == start; // the report carries that touch on
             if (!was && !same && p.Rec.Active.Count > 0) {
                 Point c; if (GetCursorPos(out c)) p.Rec.Cursor0 = c;
@@ -3975,7 +4689,7 @@ class App : Form {
         foreach (Pad p in new List<Pad>(pads.Values)) {
             Recognizer q = p.Rec; if (q.Active.Count > 0) down = true;
             Watch(q, t);
-            if (!q.HoldDue(t)) continue;
+            if (!q.HoldDue(t, cfg)) continue;
             if (ui != null) ui.Held(q);
             string g = q.MaxFingers + "-hold";
             if (on.Checked && !hold.Down && cfg.Find(g, q.SX, q.SY, active) != null) {
@@ -4018,8 +4732,7 @@ class App : Form {
     // Opens it as a double click would. Called on the Runner's thread.
     bool OpenTarget(string target, string args) {
         try {
-            System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(target, args); i.UseShellExecute = true;
-            using (System.Diagnostics.Process.Start(i)) { }
+            Launch.Open(target, args);
             return true;
         } catch (Exception x) {
             BeginInvoke((MethodInvoker)delegate { tray.ShowBalloonTip(5000, "CornerTap", "Could not open " + target + ": " + x.Message, ToolTipIcon.Warning); });
@@ -4223,9 +4936,9 @@ class App : Form {
         Expect(s, "Spacing 0 changes nothing", Judged(c, Rolled(100, 200, .3f, .31f), 200), "2-rollright");
 
         Config d = new Config(); Recognizer q = Rolled(0, 410, .4f);
-        Expect(s, "why an over-long tap", q.Why(410, d), "410 ms is over Tap max 350");
+        Expect(s, "why an over-long tap", q.Why(410, d), "410 ms is over Longest tap 350");
         Expect(s, "why nothing for a tap", Rolled(0, 100, .4f).Why(100, d) ?? "none", "none");
-        Expect(s, "why a short swipe", Sim(.4f, .5f, .45f, .5f, 150, 1).Why(150, d), "moved 5% is under Swipe 7%");
+        Expect(s, "why a short swipe", Sim(.4f, .5f, .45f, .5f, 150, 1).Why(150, d), "moved 5% is under Swipe length 7%");
         Expect(s, "why a slow swipe", Sim(.4f, .5f, .6f, .5f, 620, 1).Why(620, d), "swipe took 620 ms, over 500");
         Expect(s, "why after the hold time", Rolled(0, 550, .4f).Why(550, Taps(600), true), "hold time passed");
         q = new Recognizer(); q.Update(0, true, .4f, .5f, 0, true); q.Update(0, false, 0, 0, 550);
@@ -4362,6 +5075,41 @@ class App : Form {
             "another action still running / 0 / mouse button not released yet / started");
         Expect(s, "leaving the desktop lets go, coming back does not", Leaves(Microsoft.Win32.SessionSwitchReason.SessionLock) + " " + Leaves(Microsoft.Win32.SessionSwitchReason.SessionUnlock), "True False");
     }
+    static void CheckDragMove(StringBuilder s) {
+        Dictionary<int, Pt> on = new Dictionary<int, Pt>(); DragMover m = new DragMover();
+        Action<int, float, float> at = delegate(int id, float x, float y) { Pt p; if (!on.TryGetValue(id, out p)) { p = new Pt(); on[id] = p; } p.X = x; p.Y = y; };
+        Func<string> step = delegate { Point p = m.Step(on, 1024); return p.X + "," + p.Y; };
+        const float Part = 201 / 2048f; // 100.5 pixels, exact in a float
+        at(0, .125f, .125f); m.Start(on); at(0, .25f, .25f);
+        Expect(s, "one finger moves nothing: Windows does it", step(), "0,0");
+        at(1, .5f, .25f);
+        Expect(s, "a finger landing does not jump", step(), "0,0");
+        at(0, .25f + Part, .25f); at(1, .5f + Part, .25f);
+        Expect(s, "two fingers move their average, part pixels kept", step(), "100,0");
+        at(0, .25f + 2 * Part, .25f); at(1, .5f + 2 * Part, .25f);
+        Expect(s, "and carried to the next move", step(), "101,0");
+        at(1, .5f + 2 * Part, .5f);
+        Expect(s, "one finger of two moving counts half, y by the pad's shape", step(), "0,91");
+        at(2, .125f, .125f); step(); on.Remove(0);
+        Expect(s, "a finger lifting does not jump", step(), "0,0");
+        at(1, .5f + Part, .5f); at(2, .125f - Part, .125f);
+        Expect(s, "moving back goes back", step(), "-100,0");
+
+        Recognizer q = Down(2); StringBuilder sent = new StringBuilder(); bool? up = false;
+        ButtonHold h = new ButtonHold(delegate(string b, bool down) { sent.Append(down); }, delegate(string b) { return up; }, delegate(string why) { });
+        Func<long, string> report = delegate(long t) {
+            q.Update(0, true, .5005f, .5f, t); q.Update(1, true, .5605f, .5f, t); Point p = h.After(q, t, 1000); return p.X + "," + p.Y;
+        };
+        q.HoldDue(600); h.Begin(q, "right", 600);
+        Expect(s, "a two finger hold drags", report(700), "100,0");
+        h.Release("switched off"); q.Update(0, true, .6f, .5f, 800); Point after = h.After(q, 800, 1000);
+        Expect(s, "a released button moves nothing", after.IsEmpty.ToString(), "True");
+
+        Config c = new Config(); c.Of(2).Hold = 800; Recognizer two = Down(2), single = Down(1);
+        Expect(s, "each finger count has its own hold wait", two.HoldDue(899, c) + " " + two.HoldDue(900, c) + " " + single.HoldDue(499, c) + " " + single.HoldDue(500, c), "False True False True");
+        Rectangle all = new Rectangle(-1920, 0, 3840, 1080);
+        Expect(s, "the drag move is absolute, over all screens and marked as ours", KeySender.DescribeMove(new Point(0, 0), all) + " / " + KeySender.DescribeMove(new Point(9999, -5), all), "m49153 32768 0 / m49153 65519 0");
+    }
     static void CheckDrag(StringBuilder s) {
         Config only = Of(Full(0, "1-double=b")); IntPtr w = IntPtr.Zero; ClickGate gate = null; Sequencer q = null; Recognizer r = null;
         Action<int> pressed = delegate(int msg) {
@@ -4494,10 +5242,10 @@ class App : Form {
         Recognizer q = new Recognizer(); q.Update(0, true, .41f, .60f, 0); q.Update(1, true, .61f, .58f, 31);
         q.Update(0, true, .43f, .60f, 60); q.Update(0, false, 0, 0, 120); q.Update(1, false, 0, 0, 120);
         Expect(s, "log line of a match", GestureLog.Line(q, "2-rollright, profile Default, ran Key"),
-            "2 fingers  120 ms  roll 31 ms  spacing 20%  moved 1%  landed 0@.41,.60 31@.61,.58  -> 2-rollright, profile Default, ran Key");
+            "2 fingers  120 ms  first-to-last 31 ms  gap 20%  moved 1%  landed 0@.41,.60 31@.61,.58  -> 2-rollright, profile Default, ran Key");
         q = new Recognizer(); q.Update(0, true, .7f, .5f, 0); q.Update(0, false, 0, 0, 900);
         Expect(s, "log line of one finger with a reason", GestureLog.Line(q, q.Why(900, new Config())),
-            "1 finger  900 ms  moved 0%  landed 0@.70,.50  -> 900 ms is over Tap max 350");
+            "1 finger  900 ms  moved 0%  landed 0@.70,.50  -> 900 ms is over Longest tap 350");
         q = Down(1); q.Update(0, true, .4f, .5f, 90); q.Expire(5000);
         Expect(s, "a lost lift does not count the silence", q.Duration.ToString(), "90");
         Config one = Of(Full(.5f, "1-tap", "2-tap")); Func<Profile, bool> any = delegate { return true; };
@@ -4760,6 +5508,109 @@ class App : Form {
         return string.Join(" ", r.ToArray()) + " log " + c.Log + " " + c.LogDays;
     }
     static Config Loaded(string path, string text) { File.WriteAllText(path, text); return Config.Load(path); }
+    // Administrator mode over a temp folder: tasks are recorded and succeed, the Run entry is entry[0].
+    static AdminMode FakeAdmin(string root, List<string> tasks, string[] entry) {
+        AdminMode m = new AdminMode(); m.Dir = Path.Combine(root, "protected"); m.Sid = "S-1-5-21-1-2-3-1001"; m.Self = Path.Combine(root, "user.exe");
+        m.Tasks = delegate(string a) { tasks.Add(a.Substring(0, a.IndexOf(' '))); return 0; };
+        m.RunEntry = delegate { return entry[0]; }; m.SetRunEntry = delegate(string v) { entry[0] = v; };
+        m.Elevate = delegate { return AdminMode.Cancelled; };
+        m.Later = delegate(string f, string d) { tasks.Add("later"); };
+        return m;
+    }
+    static void CheckAdmin(StringBuilder s) {
+        string root = Path.Combine(Path.GetTempPath(), "CornerTap-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try {
+            List<string> tasks = new List<string>(); string[] entry = { "\"old.exe\"" };
+            AdminMode m = FakeAdmin(root, tasks, entry); File.WriteAllText(m.Self, "one");
+
+            System.Xml.XmlDocument x = new System.Xml.XmlDocument(); x.LoadXml(m.TaskXml(true).Substring(m.TaskXml(true).IndexOf("<Task ")));
+            Func<string, string> node = delegate(string name) { System.Xml.XmlNodeList n = x.GetElementsByTagName(name); return n.Count == 0 ? "-" : n[0].InnerText; };
+            Expect(s, "admin task", node("RunLevel") + " " + node("DisallowStartIfOnBatteries") + " " + node("StopIfGoingOnBatteries") + " " + node("ExecutionTimeLimit") + " " + (node("Command") == m.Copy) + " " + x.GetElementsByTagName("LogonTrigger").Count,
+                "HighestAvailable false false PT0S True 1");
+            x.LoadXml(m.TaskXml(false).Substring(m.TaskXml(false).IndexOf("<Task ")));
+            Expect(s, "admin task without sign-in has no trigger", x.GetElementsByTagName("LogonTrigger").Count.ToString(), "0");
+
+            Expect(s, "admin helper refuses", m.Helper(new string[] { "--admin", "on", "1" }, true) + " " + m.Helper(new string[] { "--admin", "copy", "1", m.Sid }, true) + " " + m.Helper(new string[] { "--admin", "on", "x", m.Sid }, true)
+                + " " + m.Helper(new string[] { "--admin", "on", "1", m.Sid, "c:\\evil.exe" }, true) + " " + m.Helper(new string[] { "--admin", "on", "1", "S-1-5-18" }, true) + " " + m.Helper(new string[] { "--admin", "on", "1", m.Sid }, false), "2 2 2 2 3 6");
+            Expect(s, "a refused helper leaves nothing", Directory.Exists(m.Dir) + " " + tasks.Count, "False 0");
+
+            m.Tasks = delegate(string a) { return 1; };
+            Expect(s, "a task Windows refuses", m.Enable(true) + " " + Directory.Exists(m.Dir) + " " + entry[0], "5 False \"old.exe\"");
+            m = FakeAdmin(root, tasks, entry);
+
+            Expect(s, "admin on", m.Helper(new string[] { "--admin", "on", "1", m.Sid }, true) + " " + m.On + " " + m.Signin + " " + File.ReadAllText(m.Copy) + " " + (m.Origin == m.Self) + " " + (entry[0] == null) + " " + string.Join(",", tasks.ToArray()),
+                "0 True True one True True /create");
+            Expect(s, "same build hands off", m.Plan(false).ToString(), "HandOff");
+            File.WriteAllText(m.Self, "two");
+            Expect(s, "newer build asks to update", m.Plan(false).ToString(), "Update");
+            AdminMode up = FakeAdmin(root, tasks, entry); up.Self = up.Copy;
+            Expect(s, "older elevated copy gives way", up.Plan(true).ToString(), "Stale");
+            Expect(s, "a cancelled update leaves the copy", m.Change(true, true) + " " + File.ReadAllText(m.Copy), "Nothing was changed. Windows did not get permission. one");
+            m.Enable(true);
+            Expect(s, "updated copy", File.ReadAllText(m.Copy) + " " + m.Plan(false) + " " + up.Plan(true), "two HandOff Run");
+            Expect(s, "sign-in off from the elevated copy", up.Enable(false) + " " + up.Signin + " " + (up.Origin == m.Self) + " " + File.ReadAllText(up.Copy), "0 False True two");
+            up.Enable(true);
+
+            up.Tasks = delegate(string a) { return a.StartsWith("/query") ? 0 : 1; };
+            Expect(s, "a task that stays keeps admin on", up.Disable() + " " + up.On + " " + (entry[0] == null), "7 True True");
+            up = FakeAdmin(root, tasks, entry); up.Self = up.Copy; tasks.Clear();
+            Expect(s, "admin off from the elevated copy", up.Disable() + " " + up.On + " " + (entry[0] == "\"" + m.Self + "\"") + " " + string.Join(",", tasks.ToArray()), "0 False True /query,/delete,later");
+            m.Enable(false);
+            File.WriteAllText(Path.Combine(m.Dir, "admin-S-1-5-21-9.txt"), "");
+            m.Disable();
+            Expect(s, "another user keeps the copy", File.Exists(m.Copy) + " " + m.On, "True False");
+            File.Delete(Path.Combine(m.Dir, "admin-S-1-5-21-9.txt"));
+            m.Enable(false); m.Disable();
+            Expect(s, "admin off removes everything", Directory.Exists(m.Dir).ToString(), "False");
+
+            // what gets opened
+            string opened = ""; Action<System.Diagnostics.ProcessStartInfo> direct = Launch.Direct; Action<string, string, string> shell = Launch.Shell; string folder = Launch.Folder;
+            try {
+                Launch.Direct = delegate(System.Diagnostics.ProcessStartInfo i) { opened += "direct " + i.FileName + " " + i.Arguments + ";"; };
+                Launch.Shell = delegate(string t, string a, string f) { opened += "shell " + t + " " + a + " " + f + ";"; };
+                Launch.Folder = "here";
+                Launch.Open("a", "b"); Launch.Raised = true; Launch.Open("c", "d \"e f\"");
+                Launch.Shell = delegate { throw new Exception("no desktop"); };
+                string failed = "opened"; try { Launch.Open("g", ""); } catch (Exception) { failed = "reported"; }
+                Expect(s, "elevated opens go through the shell only", opened + failed, "direct a b;shell c d \"e f\" here;reported");
+            } finally { Launch.Raised = false; Launch.Direct = direct; Launch.Shell = shell; Launch.Folder = folder; }
+            string made = Path.Combine(root, "as-user.txt"); AsUser.Do(true, delegate { File.WriteAllText(made, "x"); });
+            Expect(s, "writes with the user's rights", File.ReadAllText(made), "x");
+            try {
+                string got = Path.Combine(root, "shell.txt");
+                Launch.Desktop(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c echo \"a b\">shell.txt", root, 0);
+                for (int i = 0; i < 50 && (!File.Exists(got) || new FileInfo(got).Length == 0); i++) Thread.Sleep(100);
+                Thread.Sleep(200);
+                Expect(s, "the desktop opens it with its arguments and folder", File.Exists(got) ? File.ReadAllText(got).Trim() : "nothing", "\"a b\"");
+            } catch (Exception e) { Expect(s, "the desktop opens it with its arguments and folder", e.Message, "\"a b\""); }
+
+            // the command prompt that removes a copy still running
+            string left = Path.Combine(root, "later dir"), held = Path.Combine(left, "CornerTap.exe"); Directory.CreateDirectory(left);
+            using (FileStream h = new FileStream(held, FileMode.Create, FileAccess.Write, FileShare.None)) { AdminMode.DeleteLater(held, left); Thread.Sleep(1500); }
+            for (int i = 0; i < 80 && Directory.Exists(left); i++) Thread.Sleep(100);
+            Expect(s, "a held copy is removed once it is let go", Directory.Exists(left).ToString(), "False");
+
+            // the box
+            AdminMode was = AdminMode.Current;
+            try {
+                m = FakeAdmin(root, tasks, entry); entry[0] = null; AdminMode.Current = m;
+                using (SettingsForm f = new SettingsForm(new Config(), "", null, delegate { })) {
+                    CheckBox box = (CheckBox)f.Controls.Find("runadmin", true)[0], start = (CheckBox)f.Controls.Find("startup", true)[0];
+                    TableLayoutPanel side = (TableLayoutPanel)box.Parent; string said = "", restarts = "";
+                    f.Asker = delegate(MsgBox b) { said += "told;"; return DialogResult.OK; };
+                    f.Restart = delegate(bool on) { restarts += on + ";"; return null; };
+                    Expect(s, "administrator box is under the sign-in box", (side.GetRow(box) - side.GetRow(start)) + " " + box.Checked, "1 False");
+                    box.Checked = true;
+                    Expect(s, "cancelled prompt puts the box back", box.Checked + " " + said + restarts, "False told;");
+                    said = ""; Launch.Raised = true; box.Checked = true;
+                    Expect(s, "ticking sets up and restarts", box.Checked + " " + m.On + " " + said + restarts, "True True True;");
+                    restarts = ""; box.Checked = false;
+                    Expect(s, "unticking removes and restarts", box.Checked + " " + m.On + " " + said + restarts, "False False False;");
+                }
+            } finally { AdminMode.Current = was; Launch.Raised = false; }
+        } finally { try { Directory.Delete(root, true); } catch (Exception) { } }
+    }
     static void CheckSharedIni(StringBuilder s) {
         string root = Path.Combine(Path.GetTempPath(), "cornertap-shared-" + Guid.NewGuid().ToString("N")), exe = Path.Combine(root, "exe"), shared = Path.Combine(root, "shared");
         string beside = Path.Combine(exe, "CornerTap.ini"); Directory.CreateDirectory(exe);
@@ -4789,6 +5640,11 @@ class App : Form {
         Expect(s, "out of range limits are clamped", Kept(Loaded(tmp, "version=7\r\ntapms1=1\r\ntapms2=9999\r\ntapms3=abc\r\nrollms2=1\r\nrollms3=999\r\nrollms4=\r\nspacing2=-5\r\nspacing3=90\r\nspacing4=NaN\r\nswipemin1=1\r\nswipemin2=99\r\nlog=yes\r\nlogdays=0\r\n")),
             "150/0/0/5 600/10/0/25 350/200/40/7 350/70/0/7 log True 1");
         Expect(s, "log days stop at 90", Loaded(tmp, "version=7\r\nlogdays=1000\r\n").LogDays.ToString(), "90");
+        Func<Config, string> waits = delegate(Config k) { return k.Of(1).Hold + " " + k.Of(2).Hold + " " + k.Of(3).Hold + " " + k.Of(4).Hold; };
+        Expect(s, "an old file gets the default hold wait", waits(Loaded(tmp, old)), "500 500 500 500");
+        c = new Config(); for (int f = 1; f <= 4; f++) c.Of(f).Hold = 500 + f * 100; c.Save(tmp);
+        Expect(s, "hold waits survive save and load", waits(Config.Load(tmp)), "600 700 800 900");
+        Expect(s, "out of range hold waits are clamped", waits(Loaded(tmp, "version=9\r\nholdms1=1\r\nholdms2=9999\r\nholdms3=abc\r\n")), "200 1500 500 500");
         File.Delete(tmp); File.Delete(v6);
     }
     static string Banner(Config c, object value) {
@@ -4861,7 +5717,7 @@ class App : Form {
         Expect(s, "four-finger swipes grey", Greyed(Only("FourFingerSlideEnabled")), "4-left 4-right 4-up 4-down 4-upleft 4-upright 4-downleft 4-downright");
         Expect(s, "pinch greys roll taps", Greyed(Only("ZoomEnabled")), "2-rollright 2-rollleft 3-rollright 3-rollleft 4-rollright 4-rollleft");
         Expect(s, "scrolling greys the two-finger swipes", Greyed(Only("PanEnabled")), "2-left 2-right 2-up 2-down 2-upleft 2-upright 2-downleft 2-downright");
-        Expect(s, "what scrolling does, how to stop it, and no override", Conflicts.Does("2-upleft", Only("PanEnabled")) + "|" + Conflicts.Fix("2-left", Only("PanEnabled")) + "|" + Conflicts.Overridable("2-left"), "Scroll|turn off \"Drag two fingers to scroll\"|False");
+        Expect(s, "what scrolling does and how to stop it", Conflicts.Does("2-upleft", Only("PanEnabled")) + "|" + Conflicts.Fix("2-left", Only("PanEnabled")), "Scroll|turn off \"Drag two fingers to scroll\"");
         Expect(s, "missing or unreadable greys nothing", Greyed(delegate(string n) { return null; }) + Greyed(delegate(string n) { return "1"; }), "");
         Func<string, object> both = Only("TwoFingerTapEnabled", "TapsEnabled", "ZoomEnabled");
         Expect(s, "every blocking setting is named", Conflicts.Blocker("2-rollright", both), "Tap with two fingers to right-click and Pinch to zoom");
@@ -4929,12 +5785,43 @@ class App : Form {
         z.Override.Add("1-double"); c.Save(tmp);
         Zone back = Config.Load(tmp).Profiles[0].Zones[0];
         Expect(s, "overrides survive save and reload", back.Override.Count + " " + back.Override.Contains("1-tap") + " " + back.Override.Contains("1-double") + " " + File.ReadAllText(tmp).Contains("override=1-double,1-tap"), "2 True True True");
-        File.WriteAllText(tmp, File.ReadAllText(tmp).Replace("override=1-double,1-tap", "override=1-tap,3-tap,nonsense"));
-        Expect(s, "only one-finger taps can be overridden", string.Join(" ", new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Override).ToArray()), "1-tap");
+        File.WriteAllText(tmp, File.ReadAllText(tmp).Replace("override=1-double,1-tap", "override=3-upleft,nonsense,4-rollleft,1-rollleft,2-left"));
+        List<string> loaded = new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Override); loaded.Sort(StringComparer.Ordinal);
+        Expect(s, "any gesture's override loads, and nonsense does not", string.Join(" ", loaded.ToArray()), "2-left 3-upleft 4-rollleft");
+        Zone far = z.Clone(); far.Override.Clear(); far.Override.Add("4-rollleft"); far.Override.Add("3-up"); Config fc = new Config(); Profile fp = new Profile(); fp.Zones.Add(far); fc.Profiles.Add(fp); fc.Save(tmp);
+        List<string> round = new List<string>(Config.Load(tmp).Profiles[0].Zones[0].Override); round.Sort(StringComparer.Ordinal);
+        Expect(s, "other overrides survive save and reload", string.Join(" ", round.ToArray()), "3-up 4-rollleft");
         File.Delete(tmp);
+
+        Config own = Acting("3-tap", "4-left"); own.Profiles[0].Zones[0].Override.Add("3-tap"); own.Profiles[0].Zones[1].Override.Add("4-left");
+        Expect(s, "overridden three- and four-finger gestures clash, not turned off", Banner(own, 1), "warning: In Windows, set three-finger taps to \"Nothing\". It clashes with three-finger tap in: P > Z1 / In Windows, set four-finger swipes to \"Nothing\". It clashes with four-finger swipe left in: P > Z2");
+        own = Acting("3-rollleft", "2-left"); own.Profiles[0].Zones[0].Override.Add("3-rollleft"); own.Profiles[0].Zones[1].Override.Add("2-left");
+        string said = Banner(own, 1);
+        Expect(s, "overridden roll taps and scrolling swipes clash too", said.Contains("Turned off") + " " + said.Contains("turn off \"Pinch to zoom\". It clashes with three-finger") + " " + said.Contains("turn off \"Drag two fingers to scroll\". It clashes with two-finger swipe left"), "False True True");
+    }
+    static void CheckOpening(StringBuilder s) {
+        Func<int> notes = delegate { int n = 0; foreach (Form f in Application.OpenForms) if (f is Opening && f.Visible) n++; return n; };
+        string seen = "";
+        Opening.While(delegate { seen += notes(); Opening.While(delegate { seen += " twice"; }); });
+        Expect(s, "opening notice shows once while the window is made", seen + " " + notes(), "1 0");
+        try { Opening.While(delegate { throw new InvalidOperationException(); }); } catch (InvalidOperationException) { }
+        seen = ""; Opening.While(delegate { seen += notes(); });
+        Expect(s, "opening notice goes after an error", seen + " " + notes(), "1 0");
+        // A gesture row's drop-down gets its window only when first shown: the row is laid out before that.
+        using (DarkCombo now = new DarkCombo())
+        using (DarkCombo later = new DarkCombo(true)) {
+            int made = 0; later.HandleCreated += delegate { made++; };
+            now.Font = later.Font = SettingsForm.UiFont;
+            int high = later.Tall; bool early = later.IsHandleCreated;
+            IntPtr h = later.Handle; h = now.Handle;
+            Expect(s, "drop-down made late", early + " " + made + " " + (high == now.Height) + " " + (later.Height == now.Height) + " " + (later.ItemHeight == now.ItemHeight), "False 1 True True True");
+        }
     }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
+        // No test reaches Task Scheduler, Program Files, the Run key or a UAC prompt.
+        AdminMode.Current = FakeAdmin(Path.Combine(Path.GetTempPath(), "CornerTap-check-none"), new List<string>(), new string[1]);
+        Launch.Raised = false;
         uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
         foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info + ", up to " + Pad.MaxContacts + " fingers (0 = not told)"); }
         s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
@@ -4968,9 +5855,11 @@ class App : Form {
         CheckRolls(s);
         CheckLimits(s);
         CheckSequencer(s);
+        CheckOpening(s);
         CheckLog(s, outPath);
         CheckQuiet(s);
         CheckButtonHold(s);
+        CheckDragMove(s);
         CheckWatch(s);
         CheckDrag(s);
         CheckList(s);
@@ -4988,6 +5877,7 @@ class App : Form {
         CheckPicture(s);
         CheckRows(s);
         CheckMsg(s);
+        CheckAdmin(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -5021,6 +5911,9 @@ class App : Form {
                     }
                 }
         }
+    }
+    static void ClickLink(LinkLabel link) {
+        typeof(LinkLabel).GetMethod("OnLinkClicked", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(link, new object[] { new LinkLabelLinkClickedEventArgs(link.Links[0]) });
     }
     // The gesture rows: one for every gesture, what each drop-down does, and what Windows or the zone's edges take away.
     static void CheckRows(StringBuilder s) {
@@ -5105,7 +5998,7 @@ class App : Form {
             f.Read = Only("TwoFingerTapEnabled", "TapsEnabled"); f.Warn();
             DarkCombo set = box(get, "2-tap"), free = box(get, "3-tap");
             f.Read = Only("TwoFingerTapEnabled", "ThreeFingerTapEnabled", "TapsEnabled"); f.Warn();
-            Expect(s, "a locked unset row", free.Enabled + " " + Clipped.Shown(get("windows-3-tap")) + " " + get("windows-3-tap").Text + " " + Clipped.Shown(get("override-3-tap")) + " " + Clipped.Shown(get("warn-3-tap")), "False True Set by Windows False False");
+            Expect(s, "a locked unset row", free.Enabled + " " + Clipped.Shown(get("windows-3-tap")) + " " + get("windows-3-tap").Text + " " + Clipped.Shown(get("override-3-tap")) + " " + Clipped.Shown(get("warn-3-tap")), "False True Set by Windows True False");
             Expect(s, "a locked set row is greyed, warned about and keeps its action", set.Enabled + " " + set.Shows + " " + Clipped.Shown(get("warn-2-tap")) + " " + Clipped.Shown(get("edit-2-tap")) + " " + has(f, "2-tap") + " " + (get("gesturename-2-tap").ForeColor == Theme.Greyed), "False Ctrl+F24 True False Key Ctrl+F24 True");
             Expect(s, "a locked row is read out", set.AccessibleDescription + "|" + free.AccessibleDescription, "Ctrl+F24. Set by Windows|Set by Windows");
             string said = "This gesture is controlled by Windows. To use it here, set three-finger taps to \"Nothing\" in Windows touchpad settings.";
@@ -5119,7 +6012,7 @@ class App : Form {
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             ((RadioButton)get("fingers2")).Checked = true; f.Read = Only("PanEnabled"); f.Warn();
-            Expect(s, "a swipe Windows scrolls with", box(get, "2-left").Enabled + " " + get("windowsdoes-2-left").Text + " " + Clipped.Shown(get("windowsdoes-2-left")) + " " + Clipped.Shown(get("action-2-left")) + " " + Clipped.Shown(get("windows-2-left")) + " " + Clipped.Shown(get("override-2-left")) + " " + box(get, "2-tap").Enabled, "False Scroll True False True False True");
+            Expect(s, "a swipe Windows scrolls with", box(get, "2-left").Enabled + " " + get("windowsdoes-2-left").Text + " " + Clipped.Shown(get("windowsdoes-2-left")) + " " + Clipped.Shown(get("action-2-left")) + " " + Clipped.Shown(get("windows-2-left")) + " " + Clipped.Shown(get("override-2-left")) + " " + box(get, "2-tap").Enabled, "False Scroll True False True True True");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             f.Read = Only("TapsEnabled"); f.Warn();
@@ -5127,7 +6020,8 @@ class App : Form {
             Expect(s, "a locked one-finger tap offers Override", one.Enabled + " " + Clipped.Shown(get("override-1-tap")) + " " + Clipped.Shown(get("override-1-double")) + " " + box(get, "1-hold").Enabled, "False True True True");
             Resized(f, new Size(960, 660)); Expect(s, "locked rows are laid out", Laid(f, new Size(960, 660)), "");
             LinkLabel over = (LinkLabel)get("override-1-tap");
-            typeof(LinkLabel).GetMethod("OnLinkClicked", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(over, new object[] { new LinkLabelLinkClickedEventArgs(over.Links[0]) });
+            f.Asker = delegate { return DialogResult.Yes; };
+            ClickLink(over);
             Expect(s, "Override unlocks that gesture only", one.Enabled + " " + Clipped.Shown(over) + " " + Clipped.Shown(get("windows-1-tap")) + " " + box(get, "1-double").Enabled + " " + get("save").Enabled, "True False False False True");
             Expect(s, "an overridden row says Windows also uses it", f.tip.GetToolTip(one), "Windows also uses this gesture.");
             pick(one, "Copy");
@@ -5135,6 +6029,62 @@ class App : Form {
             pick(one, "Nothing");
             Expect(s, "Nothing removes the override", has(f, "1-tap") + " " + f.Selected.Override.Count + " " + one.Enabled + " " + Clipped.Shown(over), "none 0 False True");
         });
+        // The warning's three answers, and Undo.
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            ((RadioButton)get("fingers2")).Checked = true; f.Read = Only("TwoFingerTapEnabled", "TapsEnabled"); f.Warn();
+            LinkLabel over = (LinkLabel)get("override-2-tap"), undo = (LinkLabel)get("undo-2-tap");
+            DialogResult answer = DialogResult.Cancel; int opened = 0; string asked = "";
+            f.Touchpad = delegate { opened++; };
+            f.Asker = delegate(MsgBox b) {
+                asked = (b.Controls.Find("say", true)[0].Text == SettingsForm.OverrideWarning) + " ";
+                foreach (Button answerer in b.Controls.Find("bar", true)[0].Controls) asked += answerer.Text + "=" + answerer.DialogResult + ";";
+                asked += " " + b.AcceptButton.DialogResult + " " + b.CancelButton.DialogResult;
+                return answer;
+            };
+            Func<string> state = delegate { return f.Selected.Override.Count + " " + opened + " " + box(get, "2-tap").Enabled + " " + Clipped.Shown(over) + " " + Clipped.Shown(undo) + " " + get("save").Enabled + " " + has(f, "2-tap"); };
+            ClickLink(over);
+            Expect(s, "the warning's words and buttons", asked, "True Cancel=Cancel;Proceed Anyway=Yes;Open Windows touchpad settings=No; Cancel Cancel");
+            Expect(s, "Cancel changes nothing", state(), "0 0 False True False False Key Ctrl+F24");
+            answer = DialogResult.No; ClickLink(over);
+            Expect(s, "Open Windows touchpad settings opens them and overrides nothing", state(), "0 1 False True False False Key Ctrl+F24");
+            answer = DialogResult.Yes; ClickLink(over);
+            Expect(s, "Proceed Anyway overrides", state(), "1 1 True False True True Key Ctrl+F24");
+            f.Read = Only(); f.Warn();
+            Expect(s, "no Undo once Windows lets go", Clipped.Shown(undo) + " " + Clipped.Shown(over), "False False");
+            f.Read = Only("TwoFingerTapEnabled", "TapsEnabled"); f.Warn(); ClickLink(undo);
+            Expect(s, "Undo locks the row and keeps the action", state(), "0 1 False True False True Key Ctrl+F24");
+        });
+        z.Override.Add("2-tap");
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            ((RadioButton)get("fingers2")).Checked = true; f.Read = Only("TwoFingerTapEnabled", "TapsEnabled"); f.Warn();
+            string before = get("save").Enabled.ToString(); ClickLink((LinkLabel)get("undo-2-tap"));
+            Expect(s, "Undo marks the settings unsaved", before + " " + get("save").Enabled + " " + f.Selected.Override.Count, "False True 0");
+        });
+        z.Override.Clear();
+        // The links at each scale, on every tab, locked and overridden. The zones' own overrides are taken out again.
+        float scale; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96;
+        foreach (float t in new float[] { 1f, 1.25f, 1.5f }) {
+            foreach (bool overridden in new bool[] { false, true }) {
+                if (overridden) for (int n = 1; n <= 4; n++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n)) z.Override.Add(n + "-" + g.Name);
+                with(delegate(SettingsForm f, Func<string, Control> get) {
+                    f.Read = delegate { return 1; }; f.Zoom(t / scale); f.Warn();
+                    foreach (Size size in new Size[] { new Size((int)(960 * t), (int)(660 * t)), new Size((int)(1200 * t), (int)(800 * t)) })
+                        for (int n = 1; n <= 4; n++) {
+                            ((RadioButton)get("fingers" + n)).Checked = true; Resized(f, size);
+                            string id = n + "-tap", shown = Clipped.Shown(get("windows-" + id)) + " " + Clipped.Shown(get("override-" + id)) + " " + Clipped.Shown(get("undo-" + id));
+                            Expect(s, (overridden ? "overridden" : "locked") + " rows on tab " + n + " at " + (int)(t * 100) + "%, " + size.Width, shown + " " + Laid(f, size), overridden ? "False False True " : "True True False ");
+                        }
+                });
+                z.Override.Clear();
+            }
+            using (MsgBox f = new MsgBox(null, SettingsForm.OverrideWarning, "CornerTap", MessageBoxButtons.YesNoCancel,
+                    MsgBox.Answer("cancel", "Cancel", DialogResult.Cancel), MsgBox.Answer("proceed", "Proceed Anyway", DialogResult.Yes), MsgBox.Answer("open", "Open Windows touchpad settings", DialogResult.No)))
+            using (Form host = Unshown(f)) {
+                f.Room = new Rectangle(0, 0, 1280, 720); f.Zoom(t / scale);
+                Control bar = f.Controls.Find("bar", true)[0]; int inside = 0; foreach (Control part in bar.Controls) if (part.Left >= 0 && part.Right <= bar.Width) inside++;
+                Expect(s, "the override warning fits at " + (int)(t * 100) + "%", inside + " " + (f.Width <= 1280) + " " + Uneven(f) + string.Join("; ", Clipped.Find(f).ToArray()), "3 True ");
+            }
+        }
         with(delegate(SettingsForm f, Func<string, Control> get) {
             Expect(s, "an edge out of reach cannot be set", box(get, "1-edgeright").Enabled + " " + get("why-1-edgeright").Text, "False Zone must touch the right edge");
             Expect(s, "an edge in reach can", box(get, "1-edgeleft").Enabled + " " + Clipped.Shown(get("why-1-edgeleft")), "True False");
@@ -5315,7 +6265,7 @@ class App : Form {
         }
         // The window as it is used: a gesture Windows also has, so the banner shows.
         Config taken = new Config(); Profile tp = new Profile(); Zone tz = new Zone(); tz.Name = "Zone 1"; tz.R = tz.B = .5f;
-        tz.Act["3-tap"] = Deed.Key("LWin"); tp.Zones.Add(tz); taken.Profiles.Add(tp);
+        tz.Act["1-tap"] = tz.Act["3-tap"] = Deed.Key("LWin"); tp.Zones.Add(tz); taken.Profiles.Add(tp);
         using (SettingsForm f = new SettingsForm(taken, "", null, delegate { }))
         using (Form host = Unshown(f)) {
             Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
@@ -5342,7 +6292,39 @@ class App : Form {
             typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(one("addzone"), new object[] { EventArgs.Empty });
             Expect(s, "another zone starts at the top", (down > 0) + " " + area.AutoScrollPosition.Y, "True 0");
         }
+        CheckBanner(s);
         CheckZones(s);
+    }
+    // The warning banner: only on the finger tabs it is about, with all of its headline to be read.
+    static void CheckBanner(StringBuilder s) {
+        Config c = new Config(); Profile p = new Profile(); p.Name = "P"; Zone z = new Zone(); z.Name = "Z"; z.R = z.B = .5f;
+        z.Act["2-tap"] = Deed.Key("A"); z.Act["3-tap"] = Deed.Key("B"); p.Zones.Add(z); c.Profiles.Add(p);
+        float dpi; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96;
+        foreach (float t in new float[] { 1f, 1.25f, 1.5f }) {
+            string at = " at " + (int)(t * 100) + "%";
+            using (SettingsForm f = new SettingsForm(c, "", null, delegate { }))
+            using (Form host = Unshown(f)) {
+                Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+                ScrollableControl page = (ScrollableControl)one("content"); Control banner = one("banner"), words = one("warning");
+                f.Read = Only("TwoFingerTapEnabled", "TapsEnabled", "ThreeFingerTapEnabled"); f.Zoom(t / dpi); f.Warn();
+                foreach (Size size in new Size[] { new Size((int)(960 * t), (int)(660 * t)), new Size((int)(1200 * t), (int)(800 * t)) }) {
+                    string on = " " + size.Width + "x" + size.Height + at;
+                    string seen = ""; int hidden = 0;
+                    for (int n = 1; n <= 4; n++) {
+                        ((RadioButton)one("fingers" + n)).Checked = true; Resized(f, size);
+                        seen += Clipped.Shown(banner) ? "y" : "n";
+                        if (!Clipped.Shown(banner)) { hidden = page.AutoScrollMinSize.Height; continue; }
+                        string detail = f.tip.GetToolTip(words);
+                        Expect(s, "the headline on tab " + n + on, words.Text, "Some of your gestures are set by Windows. You can disable individual gestures in Windows touchpad settings to control them here without conflict.");
+                        Expect(s, "the details are the tab's on tab " + n + on, detail.Contains("two-finger") + " " + detail.Contains("three-finger"), n == 2 ? "True False" : "False True");
+                        Expect(s, "the headline is whole on tab " + n + on, (words.Height >= words.GetPreferredSize(new Size(words.Width, 0)).Height) + " " + (words.Bottom <= banner.Height) + " " + Laid(f, size), "True True ");
+                        Expect(s, "the banner takes its room on tab " + n + on, (page.AutoScrollMinSize.Height - hidden == banner.Height + banner.Margin.Vertical).ToString(), "True");
+                        Expect(s, "the banner's buttons are in the window on tab " + n + on, InWindow(f, "details") + " " + InWindow(f, "touchpad"), "True True");
+                    }
+                    Expect(s, "the banner is only on its tabs" + on, seen, "nyyn");
+                }
+            }
+        }
     }
     // The zone list: its order is the layers, changed by dragging, keys and menu.
     static void CheckZones(StringBuilder s) {
@@ -5622,7 +6604,11 @@ class App : Form {
         host.Controls.Add(f); return host;
     }
     static void Resized(Form f, Size size) { f.Size = size; f.PerformLayout(); }
-    static string Laid(Form f, Size want) { return (f.Size == want ? "" : "size is " + f.Size + "; ") + Uneven(f) + string.Join("; ", Clipped.Find(f).ToArray()); }
+    static string Laid(Form f, Size want) { Made(f); return (f.Size == want ? "" : "size is " + f.Size + "; ") + Uneven(f) + string.Join("; ", Clipped.Find(f).ToArray()); }
+    // Gives the drop-downs in view their windows, as showing the form would: until then a gesture row's has no true height.
+    static void Made(Control root) {
+        foreach (Control c in root.Controls) if (Clipped.Shown(c)) { if (c is ComboBox) { IntPtr h = c.Handle; } else Made(c); }
+    }
     static bool InWindow(Form f, string name) {
         Control c = f.Controls.Find(name, true)[0]; Rectangle r = c.Bounds;
         for (Control p = c.Parent; p != f; p = p.Parent) r.Offset(p.Location);
@@ -5672,6 +6658,12 @@ class App : Form {
                 f.Read = delegate(string n) { return n == "FourFingerTapEnabled" ? null : (object)1; };
                 f.Zoom(t / dpi); f.Warn();
                 f.Live("Last gesture: " + Filled("Four fingers, swipe from bottom edge ") + Filled("Ctrl+Alt+Shift+Win+"));
+                // A four finger touch that moved too little: the longest words the tuning page shows.
+                Recognizer four = new Recognizer();
+                for (int i = 0; i < 4; i++) four.Update(i, true, .2f + .2f * i, .95f, 100 + 20 * i);
+                for (int i = 0; i < 4; i++) four.Update(i, true, .2f + .2f * i, .88f, 300);
+                for (int i = 0; i < 4; i++) four.Update(i, false, .2f + .2f * i, .88f, 9000);
+                f.Last(four, 9000);
                 // The two pages, then the other gesture tabs.
                 string[] views = { " profile page", " tuning page", " 2 fingers", " 3 fingers", " 4 fingers" };
                 int open = 1;
@@ -5738,6 +6730,22 @@ class App : Form {
                         Expect(s, "no sideways scrolling " + size.Width + "x" + size.Height + on, Sideways(f), "");
                         Control left = f.Controls.Find("column" + n + "-0", true)[0], right = f.Controls.Find("column" + n + "-1", true)[0];
                         Expect(s, "columns " + size.Width + "x" + size.Height + on, left.Left == right.Left && right.Top >= left.Bottom ? "stacked" : "side by side", size == scaled(800, 600) ? "stacked" : "side by side");
+                    }
+                }
+            }
+            // A hold that keeps a button down says, under its row, how to drag with several fingers.
+            foreach (Profile p in sparse.Profiles) foreach (Zone one in p.Zones) for (int n = 1; n <= 4; n++) one.Act[n + "-hold"] = Made(DeedType.HoldButton, "right");
+            using (SettingsForm f = new SettingsForm(sparse, "", null, delegate { }))
+            using (Form host = Unshown(f)) {
+                f.Read = delegate(string n) { return 0; };
+                f.Zoom(t / dpi); f.Warn();
+                for (int n = 1; n <= 4; n++) {
+                    ((RadioButton)f.Controls.Find("fingers" + n, true)[0]).Checked = true;
+                    foreach (Size size in new Size[] { scaled(800, 600), scaled(960, 660), scaled(1200, 800), new Size(2048, 1112) }) {
+                        Resized(f, size);
+                        Control why = f.Controls.Find("why-" + n + "-hold", true)[0];
+                        Expect(s, "drag hint " + size.Width + "x" + size.Height + ", " + n + " fingers" + at, Clipped.Shown(why) + " " + (Clipped.Shown(why) ? why.Text.StartsWith("Drag with the fingers") : false) + " " + Laid(f, size) + Sideways(f),
+                            n == 1 ? "False False " : "True True ");
                     }
                 }
             }
@@ -5948,6 +6956,8 @@ class App : Form {
             f.Save();
             Expect(s, "Reset limits restores the defaults", values(), "350 350 25 0% 7% False 30");
             press("openlog"); Expect(s, "Open log asks the app", opened.ToString(), "1");
+            one("hold2").Text = "800"; f.Save(); Expect(s, "a typed hold wait is saved", saved.Of(1).Hold + " " + saved.Of(2).Hold, "500 800");
+            press("resetlimits"); f.Save(); Expect(s, "Reset limits restores the hold wait", saved.Of(2).Hold + " " + one("hold2").Text, "500 500");
 
             // Into the inner text box, as typing does: setting the number box's own Text validates at once.
             Action<string, string> type = delegate(string n, string texts) { foreach (Control part in one(n).Controls) if (part is TextBox) foreach (string t in texts.Split(',')) part.Text = t; };
@@ -5964,16 +6974,95 @@ class App : Form {
             Action<Recognizer> replay = delegate(Recognizer q) { f.TouchStart(q.Start); f.TouchEnd(q, q.Start + q.Duration); };
             Recognizer two = new Recognizer();
             two.Update(1, true, .3f, .5f, 1000); two.Update(2, true, .5f, .5f, 1031); two.Update(1, false, .3f, .5f, 1120); two.Update(2, false, .5f, .5f, 1120);
+            // What can be clicked is above the last touch, whose height changes with every touch.
+            Func<string> clickable = delegate { return one("resetlimits").Top + " " + one("logrow").Top + " " + one("loghelp").Top; };
+            string before = clickable(); int head = one("lasthead").Top;
+            Expect(s, "Reset limits and the log are above the last touch", (one("resetlimits").Bottom <= one("logrow").Top) + " " + (one("logrow").Bottom <= one("loghelp").Top) + " " + (one("loghelp").Bottom <= head), "True True True");
             replay(two);
-            Expect(s, "last touch of a tap from the left", one("last").Text, "Last touch: 2 fingers, 120 ms, roll 31 ms, spacing 20% -> left to right");
+            Expect(s, "a touch moves nothing that can be clicked", clickable(), before);
+            foreach (string box in new string[] { "tap1", "logdays" }) {
+                Control number = one(box); string pointers = "";
+                foreach (Control part in number.Controls) pointers += (part is TextBoxBase ? part.Cursor == Cursors.IBeam : part.Cursor == Cursors.Default) + " ";
+                Expect(s, "the arrow pointer over the arrow buttons of " + box, pointers + (number.Cursor == Cursors.Default), "True True True");
+            }
+            // The frame round the gesture rows, drawn in their parent's margin.
+            Control rows = one("gestures"), around = rows.Parent;
+            using (Bitmap shot = new Bitmap(around.Width, around.Height)) {
+                around.DrawToBitmap(shot, new Rectangle(Point.Empty, around.Size));
+                Expect(s, "the scrolling rows have an edge", (shot.GetPixel(rows.Left - 1, rows.Top + rows.Height / 2).ToArgb() == Theme.Border.ToArgb()).ToString(), "True");
+            }
+            Func<string> said = delegate { return one("last").Text + " / " + one("lastname").Text; };
+            Func<int, string> measured = delegate(int row) { return one("measure" + row + "-0").Text + " | " + one("measure" + row + "-1").Text + " | " + one("measure" + row + "-2").Text; };
+            Expect(s, "last touch of a tap from the left", said(), "Last touch: 2 fingers / Tap left to right");
+            Expect(s, "its touch length", measured(0), "120 ms | at most 700 ms | \u2713 side-to-side tap");
+            Expect(s, "its finger time", measured(1), "31 ms | at least 25 ms | \u2713 long enough");
+            Expect(s, "its finger gap, check off", measured(2), "20% | off | \u2013 off");
+            Expect(s, "its distance", measured(3), "0% | at least 7% | \u2013 not a swipe");
+            Expect(s, "its rest", measured(4), "89 ms | 500 ms to hold | \u2013 not a hold");
+            type("roll2", "60");
+            Expect(s, "a changed time judges the touch again", said() + " / " + measured(1), "Last touch: 2 fingers / Tap / 31 ms | at least 60 ms | \u2717 too quick");
+            type("spacing2", "30");
+            Expect(s, "a changed gap judges the touch again", measured(2), "20% | at least 30% | \u2717 too close");
+            press("resetlimits");
+            Expect(s, "Reset limits judges the touch again", said() + " / " + measured(2), "Last touch: 2 fingers / Tap left to right / 20% | off | \u2013 off");
+            two.Update(9, true, .9f, .9f, 1500);
+            Expect(s, "the next touch does not change the kept one", measured(1), "31 ms | at least 25 ms | \u2713 long enough");
             Recognizer slow = new Recognizer(); slow.Update(1, true, .5f, .5f, 2000); slow.Update(1, false, .5f, .5f, 2400);
             replay(slow);
-            Expect(s, "last touch over Tap max", one("last").Text, "Last touch: 1 finger, 400 ms -> nothing: 400 ms is over Tap max 350");
-            one("tap1").Text = "500"; replay(slow);
-            Expect(s, "last touch follows the unsaved Tap max", one("last").Text, "Last touch: 1 finger, 400 ms -> tap");
+            Expect(s, "last touch over Longest tap", said(), "Last touch: 1 finger / No gesture: 400 ms is over Longest tap 350");
+            Expect(s, "no symbol for no gesture", Clipped.Shown(one("lastmark")).ToString(), "False");
+            Expect(s, "one finger has no time or gap", measured(1) + " / " + measured(2), "- | - | - / - | - | -");
+            Expect(s, "too long for a tap", measured(0), "400 ms | at most 350 ms | \u2717 too long");
+            one("tap1").Text = "500";
+            Expect(s, "last touch follows the unsaved Longest tap", said() + " / " + measured(0), "Last touch: 1 finger / Tap / 400 ms | at most 500 ms | \u2713 tap");
+            Expect(s, "a symbol for a gesture", Clipped.Shown(one("lastmark")).ToString(), "True");
+            one("hold1").Text = "300";
+            Expect(s, "rested long enough to hold", measured(4), "400 ms | 300 ms to hold | \u2713 long enough to hold");
             Recognizer swipe = new Recognizer(); swipe.Update(1, true, .3f, .5f, 3000); swipe.Update(1, true, .42f, .5f, 3100); swipe.Update(1, false, .42f, .5f, 3120);
             replay(swipe);
-            Expect(s, "last touch that moved", one("last").Text, "Last touch: 1 finger, 120 ms, moved 12% -> swipe right");
+            Expect(s, "last touch that moved", said(), "Last touch: 1 finger / Swipe right");
+            Expect(s, "its length, distance and rest", measured(0) + " / " + measured(3) + " / " + measured(4), "120 ms | at most 500 ms | \u2713 quick enough / 12% | at least 7% | \u2713 far enough / 100 ms | 300 ms to hold | \u2013 not a hold");
+            one("swipe1").Text = "20";
+            Expect(s, "too short for the Swipe length", said() + " / " + measured(3), "Last touch: 1 finger / No gesture: moved 12% is under Swipe length 20% / 12% | at least 20% | \u2717 too short");
+        }
+        File.Delete(ini);
+        CheckActivates(s, ini);
+    }
+    // Under the last touch: what each profile would run for it.
+    static void CheckActivates(StringBuilder s, string ini) {
+        Config k = new Config();
+        Action<string, string, string> add = delegate(string profile, string zone, string id) {
+            Profile p = new Profile(); p.Name = profile; p.IsDefault = profile == "Default"; k.Profiles.Add(p);
+            if (zone == null) return;
+            Zone z = new Zone(); z.Name = zone; z.R = z.B = 1; z.Act[id] = Deed.Key("x"); p.Zones.Add(z);
+        };
+        add("Firefox", "Zone YT", "2-up"); add("Chrome", null, null); add("Default", "Middle", "3-right");
+        using (SettingsForm f = new SettingsForm(k, ini, null, delegate { })) {
+            f.Read = Only(); f.InFront = delegate(Profile p) { return p.Name == "Firefox" || p.IsDefault; };
+            Func<string, Control> one = delegate(string n) { return f.Controls.Find(n, true)[0]; };
+            Func<string> listed = delegate { List<string> r = new List<string>(); foreach (Control line in one("activates").Controls) r.Add(line.AccessibleName); return string.Join("; ", r.ToArray()); };
+            Func<int, float, float, Recognizer> moved = delegate(int n, float dx, float dy) {
+                Recognizer q = new Recognizer();
+                for (int i = 0; i < n; i++) q.Update(i, true, .2f + .15f * i, .6f, 1000);
+                for (int i = 0; i < n; i++) q.Update(i, true, .2f + .15f * i + dx, .6f + dy, 1100);
+                return q;
+            };
+            Action<Recognizer, long> lift = delegate(Recognizer q, long t) { for (int i = 0; i < q.MaxFingers; i++) q.Update(i, false, 0, 0, t); f.Last(q, t); };
+            Recognizer three = moved(3, .2f, 0); lift(three, 1120);
+            Expect(s, "what a swipe would run, with inherited zones", listed(),
+                "Firefox \u2192 Middle (from Default) : 3-finger swipe right (in front); Chrome \u2192 Middle (from Default) : 3-finger swipe right; Default \u2192 Middle : 3-finger swipe right");
+            Recognizer up = moved(2, 0, -.3f); up.Scroll("2-up", new string[] { "2-up" }); lift(up, 2500);
+            Expect(s, "a scrolled touch is shown as its gesture", one("lastname").Text + " / " + one("measure0-1").Text + " " + one("measure0-2").Text + " / " + one("measure3-2").Text,
+                "Swipe up (scrolled) / none for a scroll \u2713 scrolled / \u2713 scrolled");
+            Expect(s, "and what it would run", listed(), "Firefox \u2192 Zone YT : 2-finger swipe up (in front)");
+            one("zonename").Text = "Video";
+            Expect(s, "the list follows unsaved settings", listed(), "Firefox \u2192 Video : 2-finger swipe up (in front)");
+            f.Read = delegate(string n) { return 1; }; lift(moved(3, .2f, 0), 1120);
+            Expect(s, "a gesture Windows has", listed(), "Set by Windows");
+            f.Read = Only(); lift(moved(4, .2f, 0), 1120);
+            Expect(s, "a gesture set nowhere", listed(), "Nothing is set for it in any profile.");
+            Recognizer refused = moved(2, 0, -.3f); refused.Scroll(); lift(refused, 1120);
+            Expect(s, "a touch that ran nothing", one("lastname").Text + " / " + listed(), "No gesture: a popup or another action had this touch / ");
         }
         File.Delete(ini);
     }
@@ -6065,6 +7154,11 @@ class App : Form {
         begin(.4f, .75f); move(.4f, .625f); move(.7f, .5f); Expect(s, "a scroll keeps its axis", wheel(), "-250 0");
         begin(.4f, .25f); for (int i = 1; i <= 512; i++) move(.4f, .25f + i / 2048f);
         Expect(s, "fractions of slow movement are carried", wheel(), "250 0");
+        c = Panes(Pane(1, 1000, "2-up"));
+        begin(.4f, .75f); move(.4f, .5f); lift(0); lift(1);
+        Expect(s, "a scrolled touch counts as its gesture", q.Counts(t, c) + " " + finish(), "2-up none");
+        begin(.4f, .75f); no = "popup open"; move(.4f, .5f); lift(0); lift(1);
+        Expect(s, "a refused scroll counts as nothing", q.Used + " " + (q.Counts(t, c) ?? "none"), "True none");
 
         c = Panes(Pane(.5f, 1000, "2-up"), Pane(1, 2000, "2-up 2-down"));
         begin(.4f, .25f); move(.4f, .125f); got = wheel(); begin(.4f, .25f); move(.4f, .375f);
@@ -6282,8 +7376,12 @@ class App : Form {
             SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png"));
             Shot(new AppPicker("firefox; gimp", Procs("firefox", "Inbox - Gmail - Mozilla Firefox", "notepad", "Untitled - Notepad", "explorer", "Downloads"), c), Path.Combine(dir, "shot4.png")); return;
         }
-        bool first; using (Mutex mx = new Mutex(true, "CornerTapSingleInstance", out first)) {
-            if (!first) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
+        if (arg == "--admin") { // the elevated helper; its exit code says how it went
+            try { Environment.ExitCode = AdminMode.Current.Helper(a, Launch.Raised); } catch (Exception) { Environment.ExitCode = 1; }
+            return;
+        }
+        if (!Claim()) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
+        try {
             // A held button is let go however the app fails. Set before the first form is made.
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) {
                 LetGoHeld("error");
@@ -6292,8 +7390,22 @@ class App : Form {
             };
             AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); };
             AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); };
-            try { ini = SharedIni(dir, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap")); App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
+            try {
+                string shared = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap");
+                AsUser.Do(delegate { ini = SharedIni(dir, shared); });
+                AdminMode mode = AdminMode.Current;
+                if (arg == "--settings" && mode.On && !Launch.Raised) AsUser.Do(delegate { File.WriteAllText(Reopen(ini), ""); }); // the task takes no arguments
+                string note; if (!Arrive(mode, out note)) return;
+                if (Launch.Raised) { // what it opens starts where the user's own CornerTap would
+                    string origin = mode.On ? mode.Origin : Application.ExecutablePath;
+                    Launch.Folder = origin != null && Directory.Exists(Path.GetDirectoryName(origin)) ? Path.GetDirectoryName(origin) : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                }
+                bool reopen = File.Exists(Reopen(ini)); if (reopen) AsUser.Do(delegate { File.Delete(Reopen(ini)); });
+                App f = new App(ini); if (arg == "--settings" || reopen || !File.Exists(ini)) f.ShowSettings();
+                if (note != null) f.Note(note);
+                Application.Run(); GC.KeepAlive(f);
+            }
             catch (Exception x) { LetGoHeld("error"); Msg.Show(null, x.Message, "CornerTap", MessageBoxButtons.OK); }
-        }
+        } finally { Unclaim(); }
     }
 }

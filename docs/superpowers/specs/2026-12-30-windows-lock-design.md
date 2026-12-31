@@ -23,5 +23,14 @@ A gesture that Windows also uses must be obviously in conflict. Windows wins. Th
 - **README:** describe the lock and the override.
 - **`--check`:** cover the new rule, locked runtime behaviour, override round-trip through the ini, and row state.
 
+## Change, 2026-12-31: Override everywhere
+Replaces the one-finger-tap limit on Override above (approach 3 is now chosen).
+- **Where:** every "Set by Windows" row offers Override.
+- **Popup** on every Override click, text exactly: "Adding a custom gesture action to a gesture controlled by Windows could cause this gesture and other similar gesture actions to not function as desired. It is recommended that you disable Windows' control of this gesture in Windows touchpad settings before proceeding."
+- **Buttons:** "Cancel" (nothing changes), "Proceed Anyway" (unlocks that gesture in that zone), "Open Windows touchpad settings" (closes the popup, opens Windows, no override). Escape and closing the popup mean Cancel.
+- **Undo:** an overridden row shows an "Undo override" link. It locks the row again and keeps the saved action. Applies on Save.
+- Choosing "Nothing" still removes the override.
+- CornerTap's mouse filter blocks what Windows does with an overridden gesture only when it is a click or scrolling. Windows' own shell actions (Task view, Search, volume) still run.
+
 ## Left to the builder
 Ini key name, link layout, how often runtime re-reads the registry (no read on the input path per touch report).
