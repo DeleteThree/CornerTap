@@ -177,6 +177,8 @@ Apps without such a profile scroll at Windows' own speed.
 
 Click **Tuning & log** in the sidebar. It sets how CornerTap reads your fingers and whether touches are logged. Change a limit only if a gesture misfires. Click a profile to go back.
 
+The same page has the **Theme** list: **Auto (system)**, the default, follows the Windows light or dark setting for apps, and **Light** or **Dark** stays as chosen. It applies when you press **Save**. Windows high contrast overrides it. The app icon and the scroll bars look the same in both.
+
 Each limit has its own value for one, two, three and four fingers. A touch uses the values for the most fingers it had down at once.
 
 | Limit | What it means | 1 finger | 2 fingers | 3 fingers | 4 fingers | Range |

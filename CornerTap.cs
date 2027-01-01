@@ -209,10 +209,12 @@ class Config {
     Limits[] rows = { new Limits(), new Limits { Roll = 25 }, new Limits { Roll = 40 }, new Limits { Roll = 70 } };
     public Limits Of(int fingers) { return rows[Math.Max(1, Math.Min(4, fingers)) - 1]; }
     public bool Log = true; public int LogDays = 7;
+    public static readonly string[] Themes = { "auto", "light", "dark" };
+    public string ThemeMode = "auto";
     public List<Profile> Profiles = new List<Profile>();
 
     public Config Clone() {
-        Config c = new Config(); c.Log = Log; c.LogDays = LogDays;
+        Config c = new Config(); c.Log = Log; c.LogDays = LogDays; c.ThemeMode = ThemeMode;
         for (int i = 0; i < rows.Length; i++) c.rows[i] = rows[i].Clone();
         foreach (Profile p in Profiles) c.Profiles.Add(p.Clone());
         return c;
@@ -432,6 +434,7 @@ class Config {
         }
         string log; if (global.TryGetValue("log", out log) && (log == "0" || log == "1")) Log = log == "1";
         Whole(global, "logdays", 1, 90, ref LogDays);
+        string theme; if (global.TryGetValue("theme", out theme) && Array.IndexOf(Themes, theme.ToLowerInvariant()) >= 0) ThemeMode = theme.ToLowerInvariant();
     }
     public string Text() {
         StringBuilder s = new StringBuilder("# CornerTap settings. Easiest to change from the Settings window.\r\nversion=9\r\n");
@@ -440,7 +443,7 @@ class Config {
         for (int f = 2; f <= 4; f++) s.Append("rollms" + f + "=" + Of(f).Roll + "\r\n");
         for (int f = 2; f <= 4; f++) s.Append("spacing" + f + "=" + P(Of(f).Spacing) + "\r\n");
         for (int f = 1; f <= 4; f++) s.Append("holdms" + f + "=" + Of(f).Hold + "\r\n");
-        s.Append("log=" + (Log ? "1" : "0") + "\r\nlogdays=" + LogDays + "\r\n");
+        s.Append("log=" + (Log ? "1" : "0") + "\r\nlogdays=" + LogDays + "\r\ntheme=" + ThemeMode + "\r\n");
         foreach (Profile p in Profiles) {
             s.Append("\r\n[profile]\r\nname=" + p.Name + "\r\napps=" + (p.InApps ? p.Apps : "") + "\r\ntitle=" + p.Title + "\r\n" + (p.IsDefault ? "default=1\r\n" : ""));
             foreach (Zone z in p.Zones) {
@@ -1877,7 +1880,7 @@ class GestureCombo : DarkCombo {
 }
 
 // Edits one action: a gesture's, or a step, toggle side or popup choice inside another. It works on copies, so Cancel drops everything.
-class ActionDialog : Form {
+class ActionDialog : Form, IThemed {
     static readonly string[] TypeNames = { "Key", "Open", "Type text", "Steps", "Toggle", "Popup", "Pause", "Hold mouse button", "Scroll" }; // in DeedType order
     static readonly string[] Buttons = { "left", "right", "middle" };
     public Deed Result; public string Id;
@@ -2014,7 +2017,8 @@ class ActionDialog : Form {
     void Colour() {
         Theme.Apply(this); Theme.DarkTitle(this);
     }
-    protected override void OnSystemColorsChanged(EventArgs e) { base.OnSystemColorsChanged(e); if (!ready) return; Colour(); Invalidate(true); }
+    public void Recolour() { if (!ready) return; Colour(); Invalidate(true); }
+    protected override void OnSystemColorsChanged(EventArgs e) { base.OnSystemColorsChanged(e); Recolour(); }
     // The fields for one type, filled from d if that is its type.
     Control PanelFor(DeedType t, Deed d) {
         bool mine = d.Type == t;
@@ -2367,27 +2371,48 @@ static class Conflicts {
     }
 }
 
-// The dark colours. In high contrast each is the system's colour and windows keep their own look.
+// A window that has colours to set again when the theme changes while it is open.
+interface IThemed { void Recolour(); }
+
+// The dark and light colours. In high contrast each is the system's colour and windows keep their own look.
 static class Theme {
     static float dpi;
+    static string mode = "auto";
+    internal static bool Light; // what is showing now
+    // "light" or "dark" is what it says. Anything else follows Windows: only a 0 there means dark.
+    internal static bool IsLight(string choice, object apps) { return choice == "light" || choice != "dark" && !(apps is int && (int)apps == 0); }
+    public static void Use(string choice) { mode = choice; Follow(); }
+    // Reads Windows again, if that is what counts, and recolours the open windows if the colours change.
+    public static void Follow() {
+        object apps = null;
+        if (mode != "light" && mode != "dark")
+            try { apps = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", null); }
+            catch (Exception) { } // taken as light
+        bool light = IsLight(mode, apps);
+        if (light == Light) return;
+        Light = light;
+        List<Form> open = new List<Form>(); foreach (Form f in Application.OpenForms) open.Add(f);
+        foreach (Form f in open) { IThemed t = f as IThemed; if (t != null) t.Recolour(); }
+    }
     // The one control height: 28 at 100%. The font carries the zoom.
     internal static int High(Control c) {
         if (dpi == 0) using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX;
         return (int)Math.Round(28 * (dpi / 96) * (c.Font.SizeInPoints / SettingsForm.UiFont.SizeInPoints));
     }
-    static Color Pick(int rgb, Color system) { return SystemInformation.HighContrast ? system : Color.FromArgb(255, Color.FromArgb(rgb)); }
-    public static Color Window { get { return Pick(0x17181A, SystemColors.Window); } }
-    public static Color Side { get { return Pick(0x111214, SystemColors.Control); } }
-    public static Color Panel { get { return Pick(0x1F2123, SystemColors.Control); } }
-    public static Color Field { get { return Pick(0x2A2D30, SystemColors.Window); } }
-    public static Color Border { get { return Pick(0x757C83, SystemColors.WindowFrame); } }
-    public static Color Text { get { return Pick(0xECEDEE, SystemColors.WindowText); } }
-    public static Color Secondary { get { return Pick(0xA9AFB5, SystemColors.WindowText); } }
-    public static Color Greyed { get { return Pick(0x8F959C, SystemColors.GrayText); } }
-    public static Color Accent { get { return Pick(0xFF9F45, SystemColors.Highlight); } }
-    public static Color OnAccent { get { return Pick(0x17181A, SystemColors.HighlightText); } }
+    static Color Pick(int dark, int light, Color system) { return SystemInformation.HighContrast ? system : Color.FromArgb(255, Color.FromArgb(Light ? light : dark)); }
+    public static Color Window { get { return Pick(0x17181A, 0xFFFFFF, SystemColors.Window); } }
+    public static Color Side { get { return Pick(0x111214, 0xEBECEE, SystemColors.Control); } }
+    public static Color Panel { get { return Pick(0x1F2123, 0xF4F5F6, SystemColors.Control); } }
+    public static Color Field { get { return Pick(0x2A2D30, 0xEEF0F2, SystemColors.Window); } }
+    public static Color Border { get { return Pick(0x757C83, 0x757C83, SystemColors.WindowFrame); } }
+    public static Color Text { get { return Pick(0xECEDEE, 0x1C1E20, SystemColors.WindowText); } }
+    public static Color Secondary { get { return Pick(0xA9AFB5, 0x4A5056, SystemColors.WindowText); } }
+    public static Color Greyed { get { return Pick(0x8F959C, 0x686E75, SystemColors.GrayText); } }
+    public static Color Accent { get { return Pick(0xFF9F45, 0xA85100, SystemColors.Highlight); } }
+    public static Color OnAccent { get { return Pick(0x17181A, 0xFFFFFF, SystemColors.HighlightText); } }
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
     // Containers keep the colour they have or inherit, so a side bar or a panel can have its own.
     public static void Apply(Control root) {
@@ -2419,9 +2444,13 @@ static class Theme {
     // In high contrast both put the system's own look back, as it can be switched on while a window is open.
     public static void DarkTitle(Form f) { WhenMade(f, Title); }
     static void Title(object sender, EventArgs e) {
-        IntPtr h = ((Control)sender).Handle;
-        try { int on = SystemInformation.HighContrast ? 0 : 1; if (DwmSetWindowAttribute(h, 20, ref on, 4) != 0) DwmSetWindowAttribute(h, 19, ref on, 4); }
+        Form f = (Form)sender; IntPtr h = f.Handle;
+        try { int on = SystemInformation.HighContrast || Light ? 0 : 1; if (DwmSetWindowAttribute(h, 20, ref on, 4) != 0) DwmSetWindowAttribute(h, 19, ref on, 4); }
         catch (Exception) { } // the title bar stays as it is
+        if (!f.Visible) return;
+        // Windows 10 repaints a title bar only when it changes between active and not: WM_NCACTIVATE there and back.
+        int active = Form.ActiveForm == f ? 1 : 0;
+        SendMessage(h, 0x86, (IntPtr)(1 - active), IntPtr.Zero); SendMessage(h, 0x86, (IntPtr)active, IntPtr.Zero);
     }
     // Scroll bars keep Windows' own light look on purpose: its dark one cannot be told from these backgrounds.
     // A line along the top of the bar under a scrolling area, to show where that ends.
@@ -2467,7 +2496,7 @@ static class Theme {
     }
 }
 
-// A dark drop-down list. With ConfirmOnly, nothing changes the choice but a pick in the open list, told by Chosen.
+// A drop-down list in the theme's colours. With ConfirmOnly, nothing changes the choice but a pick in the open list, told by Chosen.
 class DarkCombo : ComboBox {
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
@@ -2582,7 +2611,7 @@ static class Msg {
 
 // The form behind Msg, with MessageBox's default, Esc and close box: OK alone closes as OK, Yes and No have no way out
 // but an answer. Ctrl+C copies the caption and text. Text too tall for the screen scrolls.
-class MsgBox : Form {
+class MsgBox : Form, IThemed {
     readonly MessageBoxButtons buttons; readonly Form over;
     readonly Panel body = new Panel(), bar = new Panel(); readonly WrapLabel say = new WrapLabel(); readonly List<Button> row = new List<Button>();
     float k = 1; internal Rectangle Room; // the working area to stay in; --check sets it
@@ -2603,9 +2632,10 @@ class MsgBox : Form {
         }
         row[0].Tag = "accent"; AcceptButton = row[0];
         if (set != MessageBoxButtons.YesNo) CancelButton = row[own.Length > 0 ? 0 : row.Count - 1];
-        Theme.Apply(this); bar.BackColor = Theme.Panel; Theme.DarkTitle(this);
+        Recolour();
         ResumeLayout(false); Lay();
     }
+    public void Recolour() { Theme.Apply(this); bar.BackColor = Theme.Panel; Theme.DarkTitle(this); Invalidate(true); }
     internal static Button Answer(string name, string text, DialogResult result) {
         Button b = new Push(); b.Name = name; b.Text = text; b.DialogResult = result; return b;
     }
@@ -2652,7 +2682,7 @@ class MsgBox : Form {
 }
 
 // The apps of a profile: the known ones on the left, the profile's own on the right. Nothing changes until OK is read.
-class AppPicker : Form {
+class AppPicker : Form, IThemed {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
     class Row {
         public string App, Title; // Title: of its open window, or null
@@ -2692,9 +2722,10 @@ class AppPicker : Form {
         browse.Click += delegate {
             using (OpenFileDialog o = new OpenFileDialog()) { o.Filter = "Programs (*.exe)|*.exe"; if (o.ShowDialog(this) == DialogResult.OK) Browsed(o.FileName); }
         };
-        Theme.Apply(this); Theme.DarkTitle(this);
+        Recolour();
         ResumeLayout(false); Lay(); Fill();
     }
+    public void Recolour() { Theme.Apply(this); Theme.DarkTitle(this); Invalidate(true); }
     // Every program with an open window, by process name.
     public static List<KeyValuePair<string, string>> Running() {
         List<KeyValuePair<string, string>> r = new List<KeyValuePair<string, string>>();
@@ -2782,7 +2813,7 @@ class AppPicker : Form {
 
 // A small list of choices that never takes focus, so the text cursor stays put. It closes on a pick,
 // Esc or a front window change; the owner closes it for a click outside, which only its mouse hook sees.
-class ActionPopup : Form {
+class ActionPopup : Form, IThemed {
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
     public readonly IntPtr Under; // the window that was in front at opening
@@ -2793,24 +2824,28 @@ class ActionPopup : Form {
     public ActionPopup(Deed popup, IntPtr under, Action<Deed> pick) {
         menu = popup; Under = under; picked = pick;
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
-        Text = "CornerTap"; Font = SystemFonts.MessageBoxFont; BackColor = Theme.Border;
+        Text = "CornerTap"; Font = SystemFonts.MessageBoxFont;
         float k; using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
         list.AutoSize = true; list.AutoSizeMode = AutoSizeMode.GrowAndShrink; list.ColumnCount = 1;
-        list.Margin = Padding.Empty; list.BackColor = Theme.Panel;
+        list.Margin = Padding.Empty;
         for (int i = 0; i < menu.Kids.Count; i++) {
             int n = i; WrapLabel c = new WrapLabel(); // a label can't take the focus, a button would try to
             c.Text = menu.Kids[i].Name.Length > 0 ? menu.Kids[i].Name : Deed.Cut(menu.Kids[i].Label(), 120);
             c.Margin = Padding.Empty; c.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             c.MaximumSize = new Size((int)(240 * k), 0); c.Padding = new Padding((int)(14 * k), (int)(11 * k), (int)(14 * k), (int)(11 * k));
-            c.ForeColor = Theme.Text; c.BackColor = Theme.Panel;
             c.MouseEnter += delegate { c.BackColor = Theme.Accent; c.ForeColor = Theme.OnAccent; };
             c.MouseLeave += delegate { c.BackColor = Theme.Panel; c.ForeColor = Theme.Text; };
             c.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Choose(n); };
             list.Controls.Add(c, 0, i);
         }
-        scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true; scroll.BackColor = Theme.Panel;
+        scroll.Location = new Point(1, 1); scroll.Margin = Padding.Empty; scroll.AutoScroll = true;
         scroll.Controls.Add(list); Controls.Add(scroll);
         watch.Interval = 30; watch.Tick += delegate { if (Front.Window != Under) Close(); };
+        Recolour();
+    }
+    public void Recolour() {
+        BackColor = Theme.Border; scroll.BackColor = list.BackColor = Theme.Panel;
+        foreach (Control c in list.Controls) { c.ForeColor = Theme.Text; c.BackColor = Theme.Panel; }
     }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
@@ -3138,7 +3173,7 @@ class Opening : Form {
         try { using (Opening note = new Opening()) { note.Show(); note.Refresh(); open(); } } finally { busy = false; }
     }
 }
-class SettingsForm : Form {
+class SettingsForm : Form, IThemed {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
     static Size kept; internal static bool big; // the window as it was last closed, until the app exits
@@ -3268,6 +3303,13 @@ class SettingsForm : Form {
         Across(page, at++, logrow);
         WrapLabel loghelp = Wrap("loghelp", "The log notes each touch and what it did. Read it when a gesture misfires.");
         loghelp.Margin = new Padding(3, 3, 3, 12); Across(page, at++, loghelp);
+        TableLayoutPanel themerow = Grid("themerow", 0, 0); themerow.Anchor = AnchorStyles.Left; themerow.Margin = new Padding(0, 0, 0, 12); themerow.SuspendLayout();
+        DarkCombo themes = new DarkCombo(); themes.Name = "theme"; themes.AccessibleName = "Theme"; themes.DropDownStyle = ComboBoxStyle.DropDownList;
+        themes.Items.AddRange(new object[] { "Auto (system)", "Light", "Dark" }); themes.Width = 150; themes.Anchor = AnchorStyles.Left;
+        themes.SelectedIndex = Math.Max(0, Array.IndexOf(Config.Themes, cfg.ThemeMode));
+        themes.SelectedIndexChanged += delegate { if (loading) return; cfg.ThemeMode = Config.Themes[themes.SelectedIndex]; Dirty(); };
+        Line(themerow, 0, Caption("themecaption", "Theme"), themes);
+        Across(page, at++, themerow);
         // The picture of the last touch, and beside it what it counts as.
         TableLayoutPanel head = Grid("lasthead", 0, 100), what = Grid("lastwhat", 100); head.SuspendLayout(); what.SuspendLayout();
         lastpad.Name = "lastpad"; lastpad.Anchor = AnchorStyles.Top | AnchorStyles.Left;
@@ -3287,7 +3329,7 @@ class SettingsForm : Form {
         }
         Across(page, at++, table);
         tuning.Controls.Add(page);
-        foreach (Control part in new Control[] { limits, head, what, table, logrow, page, tuning }) part.ResumeLayout(true);
+        foreach (Control part in new Control[] { limits, head, what, table, logrow, themerow, page, tuning }) part.ResumeLayout(true);
     }
     // Puts the defaults in the boxes. Save applies them.
     void ResetLimits() {
@@ -3573,10 +3615,11 @@ class SettingsForm : Form {
         sidebar.BackColor = profs.BackColor = Theme.Side; settings.BackColor = banner.BackColor = empty.BackColor = zones.BackColor = Theme.Panel;
         sidebar.Controls["ordercaption"].ForeColor = ordernote.ForeColor = Theme.Secondary;
     }
-    protected override void OnSystemColorsChanged(EventArgs e) {
-        base.OnSystemColorsChanged(e); if (sidebar == null) return;
+    public void Recolour() {
+        if (sidebar == null) return;
         Colour(); WarnMark(); foreach (GestureRow r in gestures.Values) r.State = null; Sync(); Invalidate(true);
     }
+    protected override void OnSystemColorsChanged(EventArgs e) { base.OnSystemColorsChanged(e); Recolour(); }
     internal static void Triangle(Graphics g, Size s) {
         float w = s.Width - 1, h = s.Height - 1; g.SmoothingMode = SmoothingMode.AntiAlias;
         using (Pen p = new Pen(Theme.Text, Math.Max(1f, w / 11))) {
@@ -4127,7 +4170,8 @@ class App : Form {
         ini = iniPath; cfg = Config.Load(ini); active = delegate(Profile p) { return Front.Mine ? p.IsDefault : Front.Active(p); }; OwnWindow(cfg);
         // What Windows has is read once a second, so the hook never waits for the registry.
         taken = Conflicts.Taken(Conflicts.Read); cfg.Locked = Taken;
-        look.Interval = 1000; look.Tick += delegate { taken = Conflicts.Taken(Conflicts.Read); }; look.Start();
+        look.Interval = 1000; look.Tick += delegate { taken = Conflicts.Taken(Conflicts.Read); Theme.Follow(); }; look.Start();
+        Theme.Use(cfg.ThemeMode);
         gestures = new GestureLog(Path.Combine(Path.GetDirectoryName(ini), "CornerTap.log")); ApplyLog();
         hold = new ButtonHold(
             delegate(string b, bool down) { if (down) KeySender.Press(KeyName(b)); else KeySender.LetGo(KeyName(b)); },
@@ -4139,6 +4183,7 @@ class App : Form {
         on = new ToolStripMenuItem("Enabled"); on.Checked = true; on.CheckOnClick = true;
         ContextMenuStrip m = new ContextMenuStrip(); m.Items.Add("Settings", null, delegate { ShowSettings(); }); m.Items.Add(on);
         m.Items.Add("Exit", null, delegate { Application.Exit(); });
+        Theme.Menu(m);
         tray = new NotifyIcon(); tray.Icon = AppIcon.Tray; tray.Text = "CornerTap"; tray.ContextMenuStrip = m; tray.Visible = true; tray.DoubleClick += delegate { ShowSettings(); };
         RID r = new RID(); r.page = 0x0D; r.usage = 5; r.flags = 0x100; r.hwnd = Handle;
         if (!RegisterRawInputDevices(new RID[] { r }, 1, (uint)Marshal.SizeOf(typeof(RID)))) throw new Exception("Could not listen to the trackpad.");
@@ -4166,7 +4211,7 @@ class App : Form {
     void ShowSettings() {
         if (ui != null) { ui.Show(); ui.Restore(); ui.Activate(); return; }
         Opening.While(delegate {
-            ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; OwnWindow(c); cfg = seq.Cfg = c; ApplyLog(); }, OpenLog);
+            ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; OwnWindow(c); cfg = seq.Cfg = c; ApplyLog(); Theme.Use(c.ThemeMode); }, OpenLog);
             ui.FormClosed += delegate { ui = null; };
             ui.Show(); ui.Restore(); ui.Activate(); ui.Refresh();
         });
@@ -5475,6 +5520,7 @@ class App : Form {
     }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
+        Theme.Use("dark"); // the tests must not depend on this PC's Windows theme
         uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
         foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info + ", up to " + Pad.MaxContacts + " fingers (0 = not told)"); }
         s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
@@ -6066,13 +6112,32 @@ class App : Form {
                 Expect(s, "the dark box shows in a bitmap", b.GetPixel(2, c.Height / 2).ToArgb().ToString("x8"), Theme.Field.ToArgb().ToString("x8"));
             }
         }
+        Expect(s, "auto follows Windows", Theme.IsLight("auto", 1) + " " + Theme.IsLight("auto", null) + " " + Theme.IsLight("auto", 0), "True True False");
+        Expect(s, "a chosen theme beats Windows", Theme.IsLight("light", 0) + " " + Theme.IsLight("dark", 1), "True False");
+        Config k = new Config(); string tmp = Path.GetTempFileName(), read = k.ThemeMode + " ";
+        foreach (string v in new string[] { "light", "Dark", "auto", "blue", "" }) read += Loaded(tmp, "version=9\r\ntheme=" + v + "\r\n").ThemeMode + " ";
+        k.ThemeMode = "dark";
+        Expect(s, "theme is read, saved and cloned", read + Loaded(tmp, k.Text()).ThemeMode + " " + k.Clone().ThemeMode, "auto light dark auto auto auto dark dark");
+        File.Delete(tmp);
         if (SystemInformation.HighContrast) return; // the colours are the system's
-        Color[] fore = { Theme.Text, Theme.Secondary, Theme.Accent }, back = { Theme.Window, Theme.Panel, Theme.Field };
-        string low = "";
-        for (int i = 0; i < fore.Length; i++) for (int j = 0; j < back.Length; j++) if (Contrast(fore[i], back[j]) < 4.5) low += i + " on " + j + "; ";
-        if (Contrast(Theme.OnAccent, Theme.Accent) < 4.5) low += "on accent; ";
-        if (Contrast(Theme.Border, Theme.Window) < 3) low += "border; ";
-        Expect(s, "theme contrast", low, "");
+        foreach (string choice in new string[] { "dark", "light" }) {
+            Theme.Use(choice);
+            Color[] fore = { Theme.Text, Theme.Secondary, Theme.Accent }, back = { Theme.Window, Theme.Panel, Theme.Field };
+            string low = "";
+            for (int i = 0; i < fore.Length; i++) for (int j = 0; j < back.Length; j++) if (Contrast(fore[i], back[j]) < 4.5) low += i + " on " + j + "; ";
+            if (Contrast(Theme.OnAccent, Theme.Accent) < 4.5) low += "on accent; ";
+            if (Contrast(Theme.Border, Theme.Window) < 3) low += "border; ";
+            Expect(s, choice + " theme contrast", low, "");
+        }
+        // A window made in one theme takes the other's colours.
+        Theme.Use("dark");
+        using (ActionPopup popup = new ActionPopup(Made(DeedType.Popup, "", Deed.Key("a")), IntPtr.Zero, delegate { }))
+        using (MsgBox box = new MsgBox(null, "text", "caption", MessageBoxButtons.OK)) {
+            Color dark = box.BackColor;
+            Theme.Use("light"); popup.Recolour(); box.Recolour();
+            Expect(s, "open windows take the new colours", (dark != box.BackColor) + " " + (box.BackColor.ToArgb() == Theme.Window.ToArgb()) + " " + (popup.BackColor.ToArgb() == Theme.Border.ToArgb()) + " " + (popup.Controls[0].BackColor.ToArgb() == Theme.Panel.ToArgb()), "True True True True");
+        }
+        Theme.Use("dark");
     }
     static void CheckPopup(StringBuilder s) {
         // A touch on the pad when a popup opens, or one that starts while it is open.
@@ -6620,6 +6685,15 @@ class App : Form {
             f.Save();
             Expect(s, "Reset limits restores the defaults", values(), "350 350 25 0% 7% False 30");
             press("openlog"); Expect(s, "Open log asks the app", opened.ToString(), "1");
+            ComboBox themes = (ComboBox)one("theme"); string shown = (string)themes.SelectedItem;
+            themes.SelectedIndex = 1;
+            string enabled = one("save").Enabled.ToString(), unsaved = saved.ThemeMode; f.Save();
+            Expect(s, "a theme applies on Save", shown + ", " + enabled + " " + unsaved + " " + saved.ThemeMode, "Auto (system), True auto light");
+            if (!SystemInformation.HighContrast) {
+                Theme.Use("light"); f.Recolour();
+                Expect(s, "the open settings window takes the new colours", (f.BackColor.ToArgb() == Theme.Window.ToArgb()) + " " + (one("theme").BackColor.ToArgb() == Theme.Field.ToArgb()) + " " + (one("themecaption").ForeColor.ToArgb() == Theme.Text.ToArgb()), "True True True");
+                Theme.Use("dark"); f.Recolour();
+            }
             one("hold2").Text = "800"; f.Save(); Expect(s, "a typed hold wait is saved", saved.Of(1).Hold + " " + saved.Of(2).Hold, "500 800");
             press("resetlimits"); f.Save(); Expect(s, "Reset limits restores the hold wait", saved.Of(2).Hold + " " + one("hold2").Text, "500 500");
 
@@ -7047,6 +7121,7 @@ class App : Form {
             SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png"));
             Shot(new AppPicker("firefox; gimp", Procs("firefox", "Inbox - Gmail - Mozilla Firefox", "notepad", "Untitled - Notepad", "explorer", "Downloads"), c), Path.Combine(dir, "shot4.png")); return;
         }
+        Theme.Follow(); // for anything shown before the settings are read
         Mutex single = null; bool first = false;
         try { single = new Mutex(true, "CornerTapSingleInstance", out first); }
         catch (UnauthorizedAccessException) { } // one run as administrator holds it
