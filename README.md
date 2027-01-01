@@ -46,22 +46,11 @@ If you'd rather not run a downloaded app, choose **Code > Download ZIP**, unzip 
 
 CornerTap runs in the notification area near the clock. Double-click its icon to open the settings, or right-click it to turn it off or exit.
 
-### Run as administrator
-
-Tick **Run as administrator** so that gestures, such as two-finger scrolling, also work over windows that run as administrator, such as Task Manager.
-
-- Windows asks for permission once. CornerTap then restarts, and the box takes effect without **Save**.
-- It copies itself to `%ProgramFiles%\CornerTap`, which only an administrator can change. Only that copy runs elevated. A scheduled task starts it without asking again, at sign-in if that box is ticked. Your settings and log stay where they were.
-- What your gestures open (programs, files, links, commands) still runs without administrator rights.
-- When you start a newer build, Windows asks once to update the copy. If you say no, it runs without the rights and the box says so.
-- Unticking it removes the task and the copy.
-- Your own account must be an administrator. Typing another account's password does not work.
-
-To remove CornerTap, uncheck **Run as administrator**, then uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete its folder. To remove your settings and log too, delete `%LOCALAPPDATA%\CornerTap`.
+To remove it, uncheck **Start CornerTap when I sign in to Windows**, save, exit the app and delete its folder. To remove your settings and log too, delete `%LOCALAPPDATA%\CornerTap`.
 
 ### The settings window
 
-The sidebar on the left lists your profiles in the order they are tried: **Top one wins**. Click a profile to set it up, or point at it to see where it is active. **+ Add** puts a new one at the top. Below the list are **Tuning & log**, **Start CornerTap when I sign in to Windows**, **Run as administrator** and a link to Windows' touchpad settings. **Save** applies everything.
+The sidebar on the left lists your profiles in the order they are tried: **Top one wins**. Click a profile to set it up, or point at it to see where it is active. **+ Add** puts a new one at the top. Below the list are **Tuning & log**, **Start CornerTap when I sign in to Windows** and a link to Windows' touchpad settings. **Save** applies everything.
 
 To change the order, drag a profile, or select it and press **Alt+Up** or **Alt+Down**. Right-click it for **Move up**, **Move down**, **Duplicate** and **Delete**.
 
@@ -97,7 +86,7 @@ There are four tabs, from **1 finger** to **4 fingers**. A tab shows all the ges
 
 A tab shows how many of its gestures the zone has set, such as **1 finger (3)**. A warning triangle on it means one of them has a problem. Point at the tab to see which.
 
-Each gesture has a row. Choose what it does from the drop-down. **Nothing** clears it.
+Each gesture has a row. Choose what it does from the drop-down. **Default** sets no action here, so the zone or profile below can act. **Nothing** takes the gesture and does nothing, which blocks those below; it cannot block gestures Windows handles itself.
 
 Choices ending in **...** open the action editor. When a row has an **Edit** button, it opens the editor again. At the bottom of the editor, **Use for** moves the action to another gesture.
 
@@ -107,7 +96,7 @@ When a Windows touchpad setting uses a gesture, Windows wins. The gesture's row 
 
 - **Set by Windows** opens Windows' touchpad settings. Point at the row to see what to change there. Once you change it, the gesture works again within a second, without restarting CornerTap.
 - **Override** is offered on every such row. A warning comes first: **Proceed Anyway** unlocks that gesture in that zone, **Cancel** changes nothing, and **Open Windows touchpad settings** takes you to Windows without overriding. CornerTap then blocks the click or scrolling Windows would make for it, but not Windows' own actions such as Task view, Search or volume, so this gesture and similar ones may not work as you expect.
-- **Undo override** on an overridden row locks it again and keeps your action. Choosing **Nothing** also removes the override. Both changes apply when you save.
+- **Undo override** on an overridden row locks it again and keeps your action. Choosing **Default** also removes the override. Both changes apply when you save.
 
 To use **Scroll**, change this Windows setting first. **Set by Windows** on the row takes you there.
 
@@ -260,7 +249,7 @@ Settings saved by an earlier version are converted so that the same profiles kee
 - **Ctrl while scrolling:** holding Ctrl while scrolling or coasting zooms in many apps, as with any mouse wheel.
 - **Sliding taps:** where **Scroll** is set, a tap that slides more than 1.2% of the trackpad's height may scroll a little instead.
 - **Sideways swipes beside Scroll:** with **Scroll** on **Swipe up** or **Swipe down** and keys on **Swipe left** and **Swipe right**, a sideways swipe that begins with a small vertical movement scrolls instead.
-- **Administrator windows:** Windows blocks typing into windows that run as administrator. It also blocks scrolling them, unless CornerTap runs as administrator too: tick **Run as administrator**. Without that, a held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
+- **Administrator windows:** Windows blocks typing into windows that run as administrator. It also blocks scrolling them, unless CornerTap runs as administrator too. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
 - **Ending CornerTap from Task Manager:** while it holds a mouse button, this can leave the button down. Click that button to clear it.
 - **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
 - **Steps:** they stop when the active window changes, including when a step such as Alt+Tab changes it.

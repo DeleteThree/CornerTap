@@ -10,6 +10,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("CornerTap")]
+[assembly: System.Reflection.AssemblyProduct("CornerTap")]
+[assembly: System.Reflection.AssemblyDescription("Turns taps, swipes and holds in zones of the trackpad into keys and actions.")]
+[assembly: System.Reflection.AssemblyCompany("DeleteThree")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 DeleteThree")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+
 class Pt { public float X, Y; }
 
 enum GKind { Tap, Double, Hold, Roll, Swipe, Diagonal, Edge } // Swipe and later move the finger
@@ -44,7 +52,7 @@ class GestureDef {
     public static string Full(string id) { return FN[id[0] - '1'] + ", " + All[Index(id)].Label.ToLowerInvariant(); }
 }
 
-enum DeedType { Key, Open, Text, Steps, Toggle, Popup, Pause, HoldButton, Scroll }
+enum DeedType { Key, Open, Text, Steps, Toggle, Popup, Pause, HoldButton, Scroll, Nothing } // Nothing takes the gesture and does nothing
 enum Place { Gesture, Choice, Step } // Choice is a toggle side or a popup choice
 
 // What a gesture does. Value holds the keys, the Open target or the text; Kids the steps, sides or choices.
@@ -83,6 +91,7 @@ class Deed {
             case DeedType.Pause: return "Pause " + (Wait / 1000.0).ToString("0.###", CultureInfo.InvariantCulture) + " s";
             case DeedType.HoldButton: return "Hold " + Value + " button";
             case DeedType.Scroll: return "Scroll, speed " + Speed + ", coasting " + Coast + " ms";
+            case DeedType.Nothing: return "Nothing";
             default: return KeySender.Show(Value);
         }
     }
@@ -283,6 +292,7 @@ class Config {
         } else if (Word(v, "steps")) d.Type = DeedType.Steps;
         else if (Word(v, "toggle")) d.Type = DeedType.Toggle;
         else if (Word(v, "popup")) d.Type = DeedType.Popup;
+        else if (Word(v, "nothing")) d.Type = DeedType.Nothing;
         else {
             try { if (KeySender.Parse(v).Count == 0) return null; } catch (Exception) { return null; }
             d.Value = v;
@@ -441,8 +451,7 @@ class Config {
         }
         return s.ToString();
     }
-    public void Save(string path) { AsUser.Do(delegate { Write(path); }); }
-    void Write(string path) {
+    public void Save(string path) {
         // Keep a copy of a file from an older version before writing over it.
         if (File.Exists(path)) {
             string v = "";
@@ -719,7 +728,7 @@ class GestureLog {
                 while (queue.Count == 0) Monitor.Wait(queue);
                 items = queue.ToArray(); queue.Clear(); busy = true;
             }
-            try { AsUser.Do(delegate { Keep(items); }); } catch (Exception) { } // the lines are dropped; gestures carry on
+            try { Keep(items); } catch (Exception) { } // the lines are dropped; gestures carry on
         }
     }
     void Keep(string[] items) {
@@ -1968,7 +1977,8 @@ class ActionDialog : Form {
             parts.Add(row);
         }
         SettingsForm.Wide(types, "type"); types.DropDownStyle = ComboBoxStyle.DropDownList;
-        foreach (DeedType t in Enum.GetValues(typeof(DeedType))) if (Deed.Allowed(place, t)) { allowed.Add(t); types.Items.Add(TypeNames[(int)t]); }
+        // Nothing is picked from the row's drop-down only.
+        foreach (DeedType t in Enum.GetValues(typeof(DeedType))) if (t != DeedType.Nothing && Deed.Allowed(place, t)) { allowed.Add(t); types.Items.Add(TypeNames[(int)t]); }
         TableLayoutPanel typerow = SettingsForm.Grid("typerow", 0, 100);
         SettingsForm.Line(typerow, 0, SettingsForm.Caption("typecaption", "Action"), types);
         parts.Add(typerow);
@@ -3128,244 +3138,9 @@ class Opening : Form {
         try { using (Opening note = new Opening()) { note.Show(); note.Refresh(); open(); } } finally { busy = false; }
     }
 }
-// Files in the user's own folders are written with the user's rights only, so a link planted there cannot
-// lead an elevated CornerTap to a protected file. Without elevation it just does the work.
-static class AsUser {
-    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-    [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint offCount, IntPtr off, uint privCount, IntPtr privs, uint sidCount, IntPtr sids, out IntPtr made);
-    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int what, ref IntPtr value, int size);
-    [DllImport("advapi32.dll", SetLastError = true)] static extern bool ImpersonateLoggedOnUser(IntPtr token);
-    [DllImport("advapi32.dll")] static extern bool RevertToSelf();
-
-    public static void Do(Action act) { Do(Launch.Raised, act); }
-    internal static void Do(bool restrict, Action act) {
-        if (!restrict) { act(); return; }
-        IntPtr own, limited;
-        if (!OpenProcessToken(GetCurrentProcess(), 0x008F, out own)) throw new System.ComponentModel.Win32Exception(); // duplicate, impersonate, query, assign, adjust default
-        try {
-            if (!CreateRestrictedToken(own, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out limited)) throw new System.ComponentModel.Win32Exception(); // 4: LUA_TOKEN
-            try {
-                // New files belong to the user, not to Administrators, which this token may not name.
-                using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent()) {
-                    byte[] sid = new byte[me.User.BinaryLength]; me.User.GetBinaryForm(sid, 0);
-                    GCHandle pin = GCHandle.Alloc(sid, GCHandleType.Pinned);
-                    try { IntPtr p = pin.AddrOfPinnedObject(); if (!SetTokenInformation(limited, 4, ref p, IntPtr.Size)) throw new System.ComponentModel.Win32Exception(); } // 4: TokenOwner
-                    finally { pin.Free(); }
-                }
-                if (!ImpersonateLoggedOnUser(limited)) throw new System.ComponentModel.Win32Exception();
-                try { act(); } finally { if (!RevertToSelf()) Environment.FailFast("CornerTap could not return to its own rights."); }
-            } finally { CloseHandle(limited); }
-        } finally { CloseHandle(own); }
-    }
-}
-
-// The one place anything is opened. An elevated CornerTap asks the desktop's own shell to open it, so it
-// runs as the user. It never falls back to opening it elevated.
-static class Launch {
-    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
-    internal static bool Raised = App.Elevated((uint)System.Diagnostics.Process.GetCurrentProcess().Id) == true;
-    internal static string Folder; // the working folder of what an elevated CornerTap opens
-    internal static Action<System.Diagnostics.ProcessStartInfo> Direct = delegate(System.Diagnostics.ProcessStartInfo i) { using (System.Diagnostics.Process.Start(i)) { } };
-    internal static Action<string, string, string> Shell = delegate(string target, string args, string folder) { Desktop(target, args, folder, 1); };
-
-    // Throws if it cannot be opened.
-    public static void Open(string target, string args) {
-        if (Raised) { Shell(target, args, Folder ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); return; }
-        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(target, args); i.UseShellExecute = true;
-        Direct(i);
-    }
-    // IShellDispatch2.ShellExecute on the desktop's folder view, which lives in Explorer.
-    internal static void Desktop(string target, string args, string folder, int show) {
-        const System.Reflection.BindingFlags get = System.Reflection.BindingFlags.GetProperty, call = System.Reflection.BindingFlags.InvokeMethod;
-        object windows = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"))); // ShellWindows
-        System.Reflection.ParameterModifier byRef = new System.Reflection.ParameterModifier(5); byRef[3] = true; // the window handle comes back
-        object desktop = windows.GetType().InvokeMember("FindWindowSW", call, null, windows, new object[] { 0, null, 8, 0, 1 }, new System.Reflection.ParameterModifier[] { byRef }, null, null); // 8: the desktop, 1: its dispatch
-        if (desktop == null) throw new Exception("Windows has no desktop to open it from.");
-        object view = desktop.GetType().InvokeMember("Document", get, null, desktop, null);
-        object shell = view.GetType().InvokeMember("Application", get, null, view, null);
-        AllowSetForegroundWindow(-1);
-        shell.GetType().InvokeMember("ShellExecute", call, null, shell, new object[] { target, args ?? "", folder, "", show });
-    }
-}
-
-// Running as administrator. An elevated start only ever runs the copy under Program Files, through a
-// scheduled task; both need an administrator to change. The state file beside the copy says it is on.
-class AdminMode {
-    const string Exe = "CornerTap.exe", RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    public const int Cancelled = -1, BadArguments = 2, OtherUser = 3, CopyFailed = 4, TaskFailed = 5, NotElevated = 6, OffFailed = 7;
-    public enum Begin { Run, HandOff, Update, Stale }
-    internal string Dir, Sid, Self, Was; // Was: the user's exe, as Disable found it
-    // What reaches Windows; --check gives its own.
-    internal Func<string, int> Tasks = Schtasks;
-    internal Func<string> RunEntry;
-    internal Action<string> SetRunEntry;
-    internal Func<string, int> Elevate;
-    internal Action<string, string> Later = DeleteLater;
-
-    static AdminMode current;
-    internal static AdminMode Current {
-        get {
-            if (current != null) return current;
-            AdminMode m = new AdminMode();
-            m.Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "CornerTap");
-            using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent()) m.Sid = me.User.Value;
-            m.Self = Application.ExecutablePath;
-            m.RunEntry = delegate { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k == null ? null : k.GetValue("CornerTap") as string; };
-            m.SetRunEntry = delegate(string v) {
-                AsUser.Do(delegate { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) if (v != null) k.SetValue("CornerTap", v); else k.DeleteValue("CornerTap", false); });
-            };
-            m.Elevate = m.RunAs;
-            return current = m;
-        }
-        set { current = value; }
-    }
-
-    internal string Copy { get { return Path.Combine(Dir, Exe); } }
-    internal string StatePath { get { return Path.Combine(Dir, "admin-" + Sid + ".txt"); } }
-    string TaskName { get { return "CornerTap " + Sid; } }
-    public bool On { get { return File.Exists(StatePath) && File.Exists(Copy); } }
-    string State(string key) {
-        try {
-            foreach (string l in File.ReadAllLines(StatePath)) if (l.StartsWith(key + "=", StringComparison.Ordinal)) return l.Substring(key.Length + 1);
-        } catch (Exception) { }
-        return null;
-    }
-    public bool Signin { get { return State("signin") == "1"; } }
-    public string Origin { get { return State("origin"); } } // the user's exe it was copied from; only ever run as the user
-    bool Inside(string path) { return string.Equals(Path.GetFullPath(path), Path.GetFullPath(Copy), StringComparison.OrdinalIgnoreCase); }
-    // False when either cannot be read.
-    static bool Differs(string a, string b) {
-        try {
-            byte[] x = File.ReadAllBytes(a), y = File.ReadAllBytes(b); if (x.Length != y.Length) return true;
-            for (int i = 0; i < x.Length; i++) if (x[i] != y[i]) return true;
-        } catch (Exception) { }
-        return false;
-    }
-    // What a start of this exe has to do.
-    public Begin Plan(bool raised) {
-        if (!On) return Begin.Run;
-        if (raised) { string o = Origin; return Inside(Self) && o != null && File.Exists(o) && Differs(o, Copy) ? Begin.Stale : Begin.Run; }
-        return Inside(Self) || !Differs(Self, Copy) ? Begin.HandOff : Begin.Update;
-    }
-    public bool Start() { try { return Tasks("/run /tn \"" + TaskName + "\"") == 0; } catch (Exception) { return false; } }
-
-    internal string TaskXml(bool signin) {
-        string sid = System.Security.SecurityElement.Escape(Sid);
-        return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
-            // the user may see and start it, not change it
-            + "<RegistrationInfo><Description>Runs CornerTap as administrator.</Description><SecurityDescriptor>D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;" + sid + ")</SecurityDescriptor></RegistrationInfo>\r\n"
-            + (signin ? "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + sid + "</UserId></LogonTrigger></Triggers>\r\n" : "<Triggers />\r\n")
-            + "<Principals><Principal id=\"Author\"><UserId>" + sid + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
-            + "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
-            + "<AllowHardTerminate>true</AllowHardTerminate><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>\r\n"
-            + "<Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(Copy) + "</Command><WorkingDirectory>" + System.Security.SecurityElement.Escape(Dir) + "</WorkingDirectory></Exec></Actions>\r\n</Task>\r\n";
-    }
-    // Needs elevation. Copies this exe, registers the task and takes the sign-in entry away. Returns 0 or why not.
-    internal int Enable(bool signin) {
-        bool was = On; string next = Copy + ".new", xml = Path.Combine(Dir, "task.xml");
-        string origin = Inside(Self) ? Origin : Self;
-        try {
-            Directory.CreateDirectory(Dir);
-            if ((File.GetAttributes(Dir) & FileAttributes.ReparsePoint) != 0) return CopyFailed;
-            if (!Inside(Self)) File.Copy(Self, next, true);
-        } catch (Exception) { Tidy(); return CopyFailed; }
-        try {
-            File.WriteAllText(xml, TaskXml(signin), Encoding.Unicode); // here, where only an administrator can change it
-            if (Tasks("/create /tn \"" + TaskName + "\" /xml \"" + xml + "\" /f") != 0) { Tidy(); return TaskFailed; }
-        } catch (Exception) { Tidy(); return TaskFailed; }
-        try {
-            if (File.Exists(next))
-                for (int i = 0; ; i++) // a copy that is just exiting is still locked
-                    try { if (File.Exists(Copy)) File.Delete(Copy); File.Move(next, Copy); break; }
-                    catch (Exception) { if (i >= 20) throw; Thread.Sleep(250); }
-            File.WriteAllText(StatePath, "signin=" + (signin ? "1" : "0") + "\r\norigin=" + origin + "\r\n");
-        } catch (Exception) {
-            if (!was) try { Tasks("/delete /tn \"" + TaskName + "\" /f"); } catch (Exception) { }
-            Tidy(); return CopyFailed;
-        }
-        try { File.Delete(xml); if (RunEntry() != null) SetRunEntry(null); } catch (Exception) { } // a second start only finds it running
-        return 0;
-    }
-    bool Shared() { return Directory.Exists(Dir) && Directory.GetFiles(Dir, "admin-*.txt").Length > 0; }
-    // Removes what a failed or finished setup leaves, unless someone still uses the folder.
-    void Tidy() {
-        try {
-            File.Delete(Copy + ".new"); File.Delete(Path.Combine(Dir, "task.xml"));
-            if (!Shared()) { File.Delete(Copy); Directory.Delete(Dir); }
-        } catch (Exception) { }
-    }
-    // Needs elevation.
-    internal int Disable() {
-        bool signin = Signin; Was = Origin;
-        try {
-            if (Tasks("/query /tn \"" + TaskName + "\"") == 0 && Tasks("/delete /tn \"" + TaskName + "\" /f") != 0) return OffFailed;
-            File.Delete(StatePath);
-        } catch (Exception) { return OffFailed; }
-        try { if (signin && Was != null && File.Exists(Was)) SetRunEntry("\"" + Was + "\""); } catch (Exception) { }
-        if (Inside(Self) && !Shared()) {
-            try { File.Delete(Path.Combine(Dir, "task.xml")); File.Delete(Copy + ".new"); Later(Copy, Dir); } catch (Exception) { }
-        } else Tidy();
-        return 0;
-    }
-    // --admin on|off 0|1 sid. It takes no path: the only file it copies is this exe.
-    public int Helper(string[] a, bool raised) {
-        if (a.Length != 4 || a[0] != "--admin" || (a[1] != "on" && a[1] != "off") || (a[2] != "0" && a[2] != "1")) return BadArguments;
-        if (a[3] != Sid) return OtherUser; // another administrator's password was typed
-        if (!raised) return NotElevated;
-        return a[1] == "on" ? Enable(a[2] == "1") : Disable();
-    }
-    // Turns it on or off, or changes the sign-in start. Null, or a plain message saying why not.
-    public string Change(bool on, bool signin) {
-        int code;
-        try {
-            if (Launch.Raised) code = on ? Enable(signin) : Disable();
-            else {
-                if (!on) Was = Origin;
-                code = Elevate("--admin " + (on ? "on " : "off ") + (signin ? "1 " : "0 ") + Sid);
-            }
-        } catch (Exception x) { return "Windows could not make the change: " + x.Message; }
-        return Why(code);
-    }
-    internal static string Why(int code) {
-        return code == 0 ? null : code == Cancelled ? "Nothing was changed. Windows did not get permission."
-            : code == OtherUser || code == NotElevated ? "Nothing was changed. This needs your own Windows account to be an administrator."
-            : code == CopyFailed ? "Nothing was changed. The copy in Program Files could not be written. If CornerTap is still running as administrator, exit it first."
-            : code == TaskFailed ? "Nothing was changed. Windows did not accept the scheduled task."
-            : code == OffFailed ? "Nothing was changed. The scheduled task could not be removed."
-            : "Nothing was changed (error " + code + ").";
-    }
-    // The one elevated start of a file the user can write: this exe, after Windows has asked.
-    int RunAs(string args) {
-        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Self, args); i.UseShellExecute = true; i.Verb = "runas";
-        try {
-            using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(i)) {
-                while (!p.WaitForExit(15)) Application.DoEvents(); // the mouse hook lives on this thread
-                return p.ExitCode;
-            }
-        } catch (System.ComponentModel.Win32Exception x) { if (x.NativeErrorCode == 1223) return Cancelled; throw; }
-    }
-    static int Schtasks(string args) {
-        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args);
-        i.UseShellExecute = false; i.CreateNoWindow = true;
-        using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(i)) return p.WaitForExit(30000) ? p.ExitCode : -1;
-    }
-    // A running exe cannot delete itself: a command prompt does it once we have gone.
-    internal static void DeleteLater(string file, string dir) {
-        string sys = Environment.SystemDirectory;
-        System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(Path.Combine(sys, "cmd.exe"),
-            "/d /c for /l %i in (1,1,30) do @if exist \"" + file + "\" (\"" + Path.Combine(sys, "ping.exe") + "\" -n 2 127.0.0.1 >nul & del /f /q \"" + file + "\" 2>nul) & rmdir \"" + dir + "\" 2>nul");
-        i.UseShellExecute = false; i.CreateNoWindow = true; i.WorkingDirectory = sys;
-        using (System.Diagnostics.Process.Start(i)) { }
-    }
-}
-
 class SettingsForm : Form {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
-    const string Fresh = "New profile";
-    internal Func<bool, string> Restart = delegate { return null; }; // the app's, after the administrator box; null or why not
-    CheckBox runadmin = new CheckBox();
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
     static Size kept; internal static bool big; // the window as it was last closed, until the app exits
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
@@ -3654,7 +3429,7 @@ class SettingsForm : Form {
         bar.Controls.Add(Btn(save, "save", "Save"), 1, 0); bar.Controls.Add(Btn(close, "close", "Close"), 2, 0);
         save.Padding = close.Padding = new Padding(22, 1, 22, 1); save.Tag = "accent"; // more above and below clips the text at the shared height
 
-        sidebar = Filled("sidebar", 8, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
+        sidebar = Filled("sidebar", 7, 1, 100); sidebar.Dock = DockStyle.Left; sidebar.Width = 220; sidebar.Padding = new Padding(8, 8, 8, 8);
         profs.Name = "profile"; profs.AccessibleName = "Profiles"; profs.Dock = DockStyle.Fill; profs.BorderStyle = BorderStyle.None; profs.IntegralHeight = false;
         profs.DrawMode = DrawMode.OwnerDrawVariable; profs.Margin = new Padding(0, 0, 0, 6);
         profs.MeasureItem += delegate(object s, MeasureItemEventArgs e) { e.ItemHeight = Math.Min(255, Theme.High(profs)); };
@@ -3668,11 +3443,9 @@ class SettingsForm : Form {
         Btn(padd, "newprofile", "+ Add");
         tunelink.Name = "tuninglink"; tunelink.Text = "Tuning && log"; tunelink.AutoSize = true; tunelink.Anchor = AnchorStyles.Left; tunelink.Margin = new Padding(3, 10, 3, 6);
         startup.Name = "startup"; startup.Text = "Start CornerTap when I\nsign in to Windows"; startup.AutoSize = true; startup.Anchor = AnchorStyles.Left | AnchorStyles.Right; startup.MaximumSize = new Size(200, 0);
-        runadmin.Name = "runadmin"; runadmin.AutoSize = true; runadmin.Anchor = AnchorStyles.Left | AnchorStyles.Right; runadmin.MaximumSize = new Size(200, 0);
-        tip.SetToolTip(runadmin, "Lets gestures work over windows that run as administrator, such as Task Manager.");
         win.Name = "windowslink"; win.Text = "Open Windows touchpad settings"; win.AutoSize = true; win.Anchor = AnchorStyles.Left; win.MaximumSize = new Size(200, 0); win.Margin = new Padding(3, 6, 3, 3);
         win.LinkClicked += delegate { OpenTouchpad(); };
-        Across(sidebar, 0, Caption("ordercaption", "Top one wins")); Across(sidebar, 1, profs); Across(sidebar, 2, ordernote); Across(sidebar, 3, padd); Across(sidebar, 4, tunelink); Across(sidebar, 5, startup); Across(sidebar, 6, runadmin); Across(sidebar, 7, win);
+        Across(sidebar, 0, Caption("ordercaption", "Top one wins")); Across(sidebar, 1, profs); Across(sidebar, 2, ordernote); Across(sidebar, 3, padd); Across(sidebar, 4, tunelink); Across(sidebar, 5, startup); Across(sidebar, 6, win);
 
         Tuning(openLog); tuning.Visible = false;
         Panel pages = new Panel(); pages.Name = "area"; pages.Dock = DockStyle.Fill;
@@ -3684,7 +3457,6 @@ class SettingsForm : Form {
         Controls.Add(pages); Controls.Add(sidebar);
         foreach (Control part in parts) part.ResumeLayout(true);
 
-        ShowAdmin();
         loading = true; startup.Checked = StartsUp();
         loading = false; Show(cfg.Profiles.Count > 0 ? 0 : -1);
         Colour();
@@ -3727,7 +3499,6 @@ class SettingsForm : Form {
             e.Handled = e.SuppressKeyPress = true; EndRename(e.KeyCode == Keys.Escape); zones.Focus();
         };
         startup.CheckedChanged += delegate { Dirty(); };
-        runadmin.CheckedChanged += delegate { if (!loading) AdminClicked(runadmin.Checked); };
         save.Click += delegate { Save(); }; close.Click += delegate { Close(); };
         FormClosing += delegate(object s, FormClosingEventArgs e) {
             if (e.CloseReason != CloseReason.UserClosing) return;
@@ -3906,27 +3677,7 @@ class SettingsForm : Form {
         while (n > 0 && live.GetPreferredSize(new Size(live.Width, 0)).Height > live.Height) live.Text = liveFull.Substring(0, --n).TrimEnd() + "...";
         tip.SetToolTip(live, n < liveFull.Length ? liveFull : "");
     }
-    internal static void OpenTouchpad() {
-        try { Launch.Open("ms-settings:devices-touchpad", ""); }
-        catch (Exception x) { if (Launch.Raised) Msg.Show(null, "Could not open the touchpad settings without administrator rights: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
-    }
-    // Checked only when it is in force: on, and this CornerTap elevated.
-    void ShowAdmin() {
-        bool was = loading, on = AdminMode.Current.On; loading = true;
-        runadmin.Text = on && !Launch.Raised ? "Run as administrator\n(off for now: tick to retry)" : "Run as administrator";
-        runadmin.Checked = on && Launch.Raised; loading = was;
-    }
-    DialogResult Ask(string text, MessageBoxButtons buttons) { using (MsgBox b = new MsgBox(this, text, "CornerTap", buttons)) return Asker(b); }
-    // Takes effect at once, not at Save: Windows asks, then CornerTap restarts.
-    void AdminClicked(bool want) {
-        take();
-        if (dirty && (Ask("CornerTap restarts to change this. Save your changes first?", MessageBoxButtons.YesNo) != DialogResult.Yes || !Save())) { ShowAdmin(); return; }
-        string why;
-        Enabled = false; // Windows may take a moment, and messages go on meanwhile
-        try { why = AdminMode.Current.Change(want, StartsUp()) ?? Restart(want); } finally { Enabled = true; }
-        if (why != null) Ask(why, MessageBoxButtons.OK);
-        ShowAdmin();
-    }
+    internal static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
     internal void Warn() {
@@ -4077,7 +3828,7 @@ class SettingsForm : Form {
         r.Over.LinkClicked += delegate { Override(r.Id); };
         r.Undo.LinkClicked += delegate { UndoOverride(r.Id); };
         r.Fixed.Name = "windowsdoes-" + id; r.Fixed.UseMnemonic = false; r.Fixed.AutoSize = false; r.Fixed.AutoEllipsis = true; r.Fixed.Tag = "ellipsis"; r.Fixed.TextAlign = ContentAlignment.MiddleLeft; r.Fixed.Visible = false;
-        r.Choice.Items.Add("Nothing");
+        r.Choice.Items.Add("Default"); r.Choice.Items.Add("Nothing");
         for (int i = 0; i < Kinds.Length; i++) if (Deed.Fits(Kinds[i], id)) r.Choice.Items.Add(KindNames[i]);
         if (GestureDef.KindOf(id) == GKind.Hold) r.Choice.Items.AddRange(HoldNames);
         for (int i = 0; i < KeySender.Presets.GetLength(0); i++) { r.Choice.Items.Add(KeySender.Presets[i, 0]); if (KeySender.Presets[i, 0] == "Screenshot") break; }
@@ -4183,11 +3934,12 @@ class SettingsForm : Form {
             r.Fixed.AccessibleName = locked ? GestureDef.Full(r.Id) + ": " + does + ", set by Windows" : "";
             int at = -1;
             if (set == null) at = 0;
+            else if (set.Type == DeedType.Nothing) at = 1;
             else if (set.Type == DeedType.Key) { at = Preset(set.Value); at = at < 0 ? r.Choice.Items.IndexOf(KindNames[0]) : r.Choice.Items.IndexOf(KeySender.Presets[at, 0]); }
             else if (set.Type == DeedType.HoldButton) { int h = Array.IndexOf(HoldValues, set.Value); if (h >= 0) at = r.Choice.Items.IndexOf(HoldNames[h]); }
             else { int t = Array.IndexOf(Kinds, set.Type); if (t >= 0) at = r.Choice.Items.IndexOf(KindNames[t]); }
             if (!r.Choice.DroppedDown) r.Choice.SelectedIndex = at;
-            r.Choice.Shows = set == null ? "Nothing" : set.Label();
+            r.Choice.Shows = set == null ? "Default" : set.Label();
             // Every part of the row, as a disabled drop-down shows none of its own.
             foreach (Control part in new Control[] { r, r.Mark, r.Title, r.Fixed, r.Edit, r.Warn, r.Why, r.Link, r.Over, r.Undo }) tip.SetToolTip(part, said);
             tip.SetToolTip(r.Choice, locked || set == null ? said : said.Length == 0 ? set.Details() : set.Details() + "\n" + said);
@@ -4230,6 +3982,7 @@ class SettingsForm : Form {
     }
     // True if the drop-down has this very action as an entry, so there is nothing to edit.
     static bool Listed(string id, Deed d) {
+        if (d.Type == DeedType.Nothing) return true;
         if (d.Type == DeedType.Key) return Preset(d.Value) >= 0;
         return d.Type == DeedType.HoldButton && GestureDef.KindOf(id) == GKind.Hold;
     }
@@ -4241,8 +3994,9 @@ class SettingsForm : Form {
         if (type >= 0) { Edit(r.Id, Kinds[type]); return; }
         Deed had, now = null; z.Act.TryGetValue(r.Id, out had);
         if (hold >= 0) { now = new Deed(); now.Type = DeedType.HoldButton; now.Value = HoldValues[hold]; }
+        else if (pick == "Nothing") { now = new Deed(); now.Type = DeedType.Nothing; }
         else for (int i = 0; i < KeySender.Presets.GetLength(0); i++) if (KeySender.Presets[i, 0] == pick) now = Deed.Key(KeySender.Presets[i, 1]);
-        if (now == null) { if (z.Act.Remove(r.Id) | z.Override.Remove(r.Id)) Dirty(); } // Nothing also ends an override
+        if (now == null) { if (z.Act.Remove(r.Id) | z.Override.Remove(r.Id)) Dirty(); } // Default also ends an override
         else if (had == null || had.Type != now.Type || had.Value != now.Value) { z.Act[r.Id] = now; Dirty(); }
         Sync();
     }
@@ -4284,8 +4038,7 @@ class SettingsForm : Form {
             FillSide(); Dirty();
         }
     }
-    // In administrator mode the task's sign-in trigger takes the place of the Run entry.
-    static bool StartsUp() { AdminMode m = AdminMode.Current; return m.On ? m.Signin : m.RunEntry() != null; }
+    static bool StartsUp() { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("CornerTap") != null; }
     // Brings up the first profile that still lacks its app, ready to choose one.
     internal Profile NeedsApp() {
         foreach (Profile p in cfg.Profiles) if (p.InApps && Profile.Blank(p.Apps)) {
@@ -4302,12 +4055,8 @@ class SettingsForm : Form {
         saved(cfg.Clone()); dirty = false; save.Enabled = false; Live("Saved. Your changes are active now.");
         // The settings are saved and in use by now, so a failure here is told on its own.
         try {
-            if (startup.Checked != StartsUp()) {
-                if (!AdminMode.Current.On) AdminMode.Current.SetRunEntry(startup.Checked ? "\"" + Application.ExecutablePath + "\"" : null);
-                else {
-                    string why = AdminMode.Current.Change(true, startup.Checked);
-                    if (why != null) { loading = true; startup.Checked = StartsUp(); loading = false; Msg.Show(this, "Your settings are saved, but starting at sign-in could not be changed. " + why, "CornerTap", MessageBoxButtons.OK); }
-                }
+            if (startup.Checked != StartsUp()) using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey)) {
+                if (startup.Checked) k.SetValue("CornerTap", "\"" + Application.ExecutablePath + "\""); else k.DeleteValue("CornerTap", false);
             }
         } catch (Exception x) { Msg.Show(this, "Your settings are saved, but starting at sign-in could not be changed: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
         return true;
@@ -4419,7 +4168,6 @@ class App : Form {
         Opening.While(delegate {
             ui = new SettingsForm(cfg, ini, pads, delegate(Config c) { LetGoHeld("settings saved"); ClosePopup(); runner.Stop(); runner.Forget(); seq.Cancel(); c.Locked = Taken; OwnWindow(c); cfg = seq.Cfg = c; ApplyLog(); }, OpenLog);
             ui.FormClosed += delegate { ui = null; };
-            ui.Restart = Restart;
             ui.Show(); ui.Restore(); ui.Activate(); ui.Refresh();
         });
     }
@@ -4427,86 +4175,11 @@ class App : Form {
         try {
             gestures.Flush();
             string path = Path.Combine(Path.GetDirectoryName(ini), "CornerTap.log");
-            if (!File.Exists(path)) AsUser.Do(delegate { File.WriteAllText(path, ""); });
-            try { Launch.Open(path, ""); } catch (Exception) { Launch.Open("notepad.exe", "\"" + path + "\""); }
+            if (!File.Exists(path)) File.WriteAllText(path, "");
+            try { System.Diagnostics.Process.Start(path); } catch (Exception) { System.Diagnostics.Process.Start("notepad.exe", "\"" + path + "\""); }
         } catch (Exception x) { Msg.Show(ui, "Could not open the log: " + x.Message, "CornerTap", MessageBoxButtons.OK); }
     }
 
-    // ---- one instance, and the restart into or out of administrator mode ----
-    const string Instance = "CornerTapSingleInstance";
-    static Mutex single;
-    // False if another CornerTap has it. An elevated one's cannot be opened from here.
-    static bool Claim() {
-        try {
-            bool first; Mutex m = new Mutex(true, Instance, out first);
-            if (!first) { m.Dispose(); return false; }
-            single = m; return true;
-        } catch (UnauthorizedAccessException) { return false; }
-    }
-    static void Unclaim() { if (single == null) return; single.ReleaseMutex(); single.Dispose(); single = null; }
-    static bool Appears() {
-        for (int i = 0; i < 100; i++) {
-            try { Mutex.OpenExisting(Instance).Dispose(); return true; }
-            catch (UnauthorizedAccessException) { return true; }
-            catch (WaitHandleCannotBeOpenedException) { Thread.Sleep(100); }
-        }
-        return false;
-    }
-    static string Reopen(string ini) { return Path.Combine(Path.GetDirectoryName(ini), "settings.open"); }
-    // Starts the task's elevated copy in our place. False, still holding the mutex, if it did not come up.
-    static bool HandOff(AdminMode mode) {
-        Unclaim();
-        if (mode.Start() && Appears()) return true;
-        Claim(); return false;
-    }
-    // After the administrator box. Null, or why the restart did not happen.
-    string Restart(bool on) {
-        AdminMode mode = AdminMode.Current;
-        if (on) {
-            try { AsUser.Do(delegate { File.WriteAllText(Reopen(ini), ""); }); } catch (Exception) { }
-            if (!HandOff(mode)) {
-                try { AsUser.Do(delegate { File.Delete(Reopen(ini)); }); } catch (Exception) { }
-                return "It is set up, but CornerTap could not be restarted as administrator. Exit it and start it again.";
-            }
-        } else {
-            if (!Launch.Raised) return null; // already running as the user
-            Unclaim();
-            try {
-                if (mode.Was == null || !File.Exists(mode.Was)) throw new Exception("the program you installed is no longer there.");
-                Launch.Open(mode.Was, "--settings");
-            } catch (Exception x) {
-                Msg.Show(ui, "Administrator mode is off and CornerTap now closes. Start it again yourself: " + x.Message, "CornerTap", MessageBoxButtons.OK);
-            }
-        }
-        BeginInvoke((MethodInvoker)delegate { Application.Exit(); });
-        return null;
-    }
-    // What a start has to do before there is an app: false if this process is done. note: what to tell the user.
-    static bool Arrive(AdminMode mode, out string note) {
-        note = null;
-        AdminMode.Begin plan = mode.Plan(Launch.Raised);
-        if (plan == AdminMode.Begin.Update) { // a newer build: the copy is replaced, or this one runs as the user
-            note = mode.Change(true, mode.Signin);
-            if (note != null) note = "Running without administrator rights: its administrator copy was not updated. " + note;
-            else plan = AdminMode.Begin.HandOff;
-        }
-        if (plan == AdminMode.Begin.HandOff) {
-            if (HandOff(mode)) return false;
-            note = "Could not start as administrator, so CornerTap runs without those rights. Untick and tick the box in Settings to set it up again.";
-        }
-        if (plan == AdminMode.Begin.Stale) { // the user's exe asks to update this copy
-            Unclaim();
-            for (int i = 0; ; i++)
-                try { Launch.Open(mode.Origin, ""); return false; }
-                catch (Exception x) {
-                    if (i < 20) { Thread.Sleep(500); continue; } // at sign-in the desktop may not be there yet
-                    note = "This is an older copy, running as administrator. The newer one could not be started: " + x.Message; break;
-                }
-            return Claim();
-        }
-        return single != null;
-    }
-    void Note(string text) { tray.ShowBalloonTip(10000, "CornerTap", text, ToolTipIcon.Warning); }
     // Ends a scroll and lets go of a button a hold keeps down. Safe to call at any time.
     static void LetGoHeld(string cause) {
         try { if (live != null) live.scroll.Stop(); } catch (Exception) { }
@@ -4762,6 +4435,7 @@ class App : Form {
             if (id[0] == '1') SetCursorPos(cursor.X, cursor.Y); else if (id[0] == '2') wheelUntil = Now + 700;
         }
         Deed d = z.Act[id];
+        if (d.Type == DeedType.Nothing) return null; // taken, and that is all; a busy runner does not matter
         // The runner never gets this one.
         if (d.Type == DeedType.HoldButton) return StartHold(runner.Busy, delegate { return holder != null && hold.Begin(holder, d.Value, Now); });
         if (d.Type == DeedType.Popup) {
@@ -4780,7 +4454,8 @@ class App : Form {
     // Opens it as a double click would. Called on the Runner's thread.
     bool OpenTarget(string target, string args) {
         try {
-            Launch.Open(target, args);
+            System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(target, args); i.UseShellExecute = true;
+            using (System.Diagnostics.Process.Start(i)) { }
             return true;
         } catch (Exception x) {
             BeginInvoke((MethodInvoker)delegate { tray.ShowBalloonTip(5000, "CornerTap", "Could not open " + target + ": " + x.Message, ToolTipIcon.Warning); });
@@ -5403,6 +5078,20 @@ class App : Form {
         Expect(s, "the next one runs after Stop", f.Do(Deed.Key("a")), "key a@3,4;");
         Expect(s, "the runner does not run a popup itself",f.Do(Made(DeedType.Popup, "", Deed.Key("a"))) + " " + f.Do(Deed.Key("a")), "ignored key a@3,4;");
 
+        // A Nothing action is taken like any other, but starts nothing, whatever else is running.
+        // The app is made without its constructor, which would add the tray icon and hooks.
+        App app = (App)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(App)); GC.SuppressFinalize(app);
+        System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        ClickGate gate = new ClickGate();
+        typeof(App).GetField("gate", hidden).SetValue(app, gate); typeof(App).GetField("runner", hidden).SetValue(app, f.R);
+        typeof(App).GetField("hold", hidden).SetValue(app, new ButtonHold(delegate { }, delegate { return false; }, delegate { }));
+        Zone idle = new Zone(); idle.Act["2-double"] = Made(DeedType.Nothing, "");
+        f.Log.Length = 0; ThreadStart running = f.R.Accept(Deed.Key("a"), f.Front, Point.Empty);
+        object why = typeof(App).GetMethod("Act", hidden).Invoke(app, new object[] { "2-double", idle, Point.Empty });
+        Expect(s, "running Nothing is not refused and starts nothing", (why ?? "ran") + " [" + f.Log + "]", "ran []");
+        Expect(s, "a Nothing double tap still swallows the click", gate.Down(0x201, App.Now, false).ToString(), "True");
+        running();
+
         // A tap that waited for a second one.
         Config c = Of(Full(0, "1-tap=a", "1-double=b")); c.Profiles[0].Zones[0].Act["1-tap"] = flip.Clone();
         Sequencer q = Seq(c); q.Run = delegate(string g, string id, Zone z, Point p) { log.Append(f.Do(z.Act[id])); };
@@ -5437,7 +5126,7 @@ class App : Form {
         Deed three = Made(DeedType.Steps, "", Deed.Key(">"), Waits(500), Deed.Key(">"));
         Deed popup = Made(DeedType.Popup, "", thanks, hard, open, three, Made(DeedType.Text, "version=4"), Made(DeedType.Text, " "), Deed.Key("a"), Deed.Key("b"), Deed.Key("c"), Deed.Key("d"), Deed.Key("="));
         Zone z = c.Profiles[0].Zones[0]; z.Act.Clear();
-        z.Act["4-tap"] = Made(DeedType.Toggle, "", three, Deed.Key("<")); z.Act["1-hold"] = popup; z.Act["1-double"] = open;
+        z.Act["4-tap"] = Made(DeedType.Toggle, "", three, Deed.Key("<")); z.Act["1-hold"] = popup; z.Act["1-double"] = open; z.Act["2-up"] = Made(DeedType.Nothing, "");
         c.Save(tmp); string file = File.ReadAllText(tmp); Config back = Config.Load(tmp); Zone b = back.Profiles[0].Zones[0];
         Expect(s, "nested settings reload the same", back.Text() == c.Text() ? "same" : "different", "same");
         foreach (string id in z.Ids()) Expect(s, "reloaded " + id, b.Act.ContainsKey(id) ? Flat(b.Act[id]) : "missing", Flat(z.Act[id]));
@@ -5445,7 +5134,7 @@ class App : Form {
         Expect(s, "11 choices in order", got.Kids.Count + " " + got.Kids[9].Value + got.Kids[10].Value, "11 d=");
         Expect(s, "awkward text and name", got.Kids[1].Value + "|" + got.Kids[1].Name + "|" + got.Kids[5].Value + "|", hard.Value + "|" + hard.Name + "| |");
         Expect(s, "enter and arguments", got.Kids[0].Enter + " " + got.Kids[1].Enter + " " + got.Kids[2].Args, "True False " + open.Args);
-        foreach (string line in new string[] { "4-tap=toggle", "4-tap.1=steps", "4-tap.1.2=wait:500", "1-hold=popup", "1-hold.1=text:Thanks!\\nPat", "1-hold.1.name=Thanks", "1-hold.1.enter=1", "1-double=open:C:\\Tools\\notepad.exe", "1-double.args=" + open.Args })
+        foreach (string line in new string[] { "4-tap=toggle", "4-tap.1=steps", "4-tap.1.2=wait:500", "1-hold=popup", "1-hold.1=text:Thanks!\\nPat", "1-hold.1.name=Thanks", "1-hold.1.enter=1", "1-double=open:C:\\Tools\\notepad.exe", "1-double.args=" + open.Args, "2-up=nothing" })
             Expect(s, "file has " + line, file.Contains("\r\n" + line + "\r\n") ? "yes" : "no", "yes");
 
         // A clone shares nothing.
@@ -5460,7 +5149,7 @@ class App : Form {
             "1-double=wait:100", "2-double=text:", "3-double=open:", "4-double=Nope+Key", "3-hold=steps", "2-hold=popup",
             "1-hold=steps", "1-hold.1=wait:49", "1-hold.2=wait:60001", "1-hold.3=wait:x", "1-hold.4=text:", "1-hold.5=open:", "1-hold.6=popup", "1-hold.6.1=a", "1-hold.7=steps", "1-hold.7.1=a", "1-hold.10=wait:60000", "1-hold.8=wait:50", "1-hold.9=b",
             "1-left=popup", "1-left.1=popup", "1-left.1.1=a", "1-left.2=wait:100", "1-left.3=toggle", "1-left.3.1=a", "1-left.3.2=b", "1-left.4=c", "1-left.4.1=d",
-            "1-right=k", "1-down.1=a", "9-tap=a" }) bad.Append(line + "\r\n");
+            "1-right=k", "1-down.1=a", "9-tap=a", "2-tap.0=nothing", "1-hold.11=nothing", "1-left.5=nothing" }) bad.Append(line + "\r\n"); // Nothing is no side, step or choice
         bad.Append("1-upleft=steps\r\n"); for (int i = 1; i <= 22; i++) bad.Append("1-upleft." + i + "=a\r\n");
         bad.Append("1-up=popup\r\n"); for (int i = 1; i <= 14; i++) bad.Append("1-up." + i + "=a\r\n");
         File.WriteAllText(tmp, bad.ToString()); c = Config.Load(tmp); b = c.Profiles[0].Zones[0];
@@ -5479,6 +5168,14 @@ class App : Form {
         Expect(s, "steps, toggle and popup labels", three.Label() + " / " + Made(DeedType.Toggle, "", three, Deed.Key("<")).Label() + " / " + Made(DeedType.Popup, "", five).Label(), "3 steps / Toggle: 3 steps / < / Popup: 5 choices");
         Expect(s, "details of open", Flat(open), "Open: C:\\Tools\\notepad.exe|  Arguments: " + open.Args);
         Expect(s, "details of a popup", Flat(Made(DeedType.Popup, "", thanks, three)), "Popup: 2 choices|  Thanks: Type: Thanks!|    Pat|    Then press Enter|  2. 3 steps|    1. >|    2. Pause 0.5 s|    3. >");
+        Expect(s, "Nothing is an action of a gesture only", Deed.Allowed(Place.Gesture, DeedType.Nothing) + " " + Deed.Allowed(Place.Step, DeedType.Nothing) + " " + Deed.Allowed(Place.Choice, DeedType.Nothing), "True False False");
+
+        // Nothing stops the gesture reaching the zone below and the next profile.
+        Profile top = Full(0), under = Full(0, "1-tap=a"); top.Zones[0].Act["1-tap"] = Made(DeedType.Nothing, "");
+        Func<Config, string> used = delegate(Config cc) { string id; Zone hit = cc.Resolve(new string[] { "1-tap" }, .5f, .5f, delegate { return true; }, out id); return hit == null ? "none" : hit.Act[id].Type.ToString(); };
+        Expect(s, "Nothing in a higher profile blocks", used(Of(top, under)), "Nothing");
+        Profile both = Full(0); both.Zones[0] = top.Zones[0]; both.Zones.Add(under.Zones[0]);
+        Expect(s, "Nothing in a higher zone blocks", used(Of(both)), "Nothing");
         File.Delete(tmp); File.Delete(v4); File.Delete(Path.ChangeExtension(tmp, ".v2.ini"));
     }
     static void CheckFiles(StringBuilder s, string outPath) {
@@ -5565,109 +5262,6 @@ class App : Form {
         return string.Join(" ", r.ToArray()) + " log " + c.Log + " " + c.LogDays;
     }
     static Config Loaded(string path, string text) { File.WriteAllText(path, text); return Config.Load(path); }
-    // Administrator mode over a temp folder: tasks are recorded and succeed, the Run entry is entry[0].
-    static AdminMode FakeAdmin(string root, List<string> tasks, string[] entry) {
-        AdminMode m = new AdminMode(); m.Dir = Path.Combine(root, "protected"); m.Sid = "S-1-5-21-1-2-3-1001"; m.Self = Path.Combine(root, "user.exe");
-        m.Tasks = delegate(string a) { tasks.Add(a.Substring(0, a.IndexOf(' '))); return 0; };
-        m.RunEntry = delegate { return entry[0]; }; m.SetRunEntry = delegate(string v) { entry[0] = v; };
-        m.Elevate = delegate { return AdminMode.Cancelled; };
-        m.Later = delegate(string f, string d) { tasks.Add("later"); };
-        return m;
-    }
-    static void CheckAdmin(StringBuilder s) {
-        string root = Path.Combine(Path.GetTempPath(), "CornerTap-check-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try {
-            List<string> tasks = new List<string>(); string[] entry = { "\"old.exe\"" };
-            AdminMode m = FakeAdmin(root, tasks, entry); File.WriteAllText(m.Self, "one");
-
-            System.Xml.XmlDocument x = new System.Xml.XmlDocument(); x.LoadXml(m.TaskXml(true).Substring(m.TaskXml(true).IndexOf("<Task ")));
-            Func<string, string> node = delegate(string name) { System.Xml.XmlNodeList n = x.GetElementsByTagName(name); return n.Count == 0 ? "-" : n[0].InnerText; };
-            Expect(s, "admin task", node("RunLevel") + " " + node("DisallowStartIfOnBatteries") + " " + node("StopIfGoingOnBatteries") + " " + node("ExecutionTimeLimit") + " " + (node("Command") == m.Copy) + " " + x.GetElementsByTagName("LogonTrigger").Count,
-                "HighestAvailable false false PT0S True 1");
-            x.LoadXml(m.TaskXml(false).Substring(m.TaskXml(false).IndexOf("<Task ")));
-            Expect(s, "admin task without sign-in has no trigger", x.GetElementsByTagName("LogonTrigger").Count.ToString(), "0");
-
-            Expect(s, "admin helper refuses", m.Helper(new string[] { "--admin", "on", "1" }, true) + " " + m.Helper(new string[] { "--admin", "copy", "1", m.Sid }, true) + " " + m.Helper(new string[] { "--admin", "on", "x", m.Sid }, true)
-                + " " + m.Helper(new string[] { "--admin", "on", "1", m.Sid, "c:\\evil.exe" }, true) + " " + m.Helper(new string[] { "--admin", "on", "1", "S-1-5-18" }, true) + " " + m.Helper(new string[] { "--admin", "on", "1", m.Sid }, false), "2 2 2 2 3 6");
-            Expect(s, "a refused helper leaves nothing", Directory.Exists(m.Dir) + " " + tasks.Count, "False 0");
-
-            m.Tasks = delegate(string a) { return 1; };
-            Expect(s, "a task Windows refuses", m.Enable(true) + " " + Directory.Exists(m.Dir) + " " + entry[0], "5 False \"old.exe\"");
-            m = FakeAdmin(root, tasks, entry);
-
-            Expect(s, "admin on", m.Helper(new string[] { "--admin", "on", "1", m.Sid }, true) + " " + m.On + " " + m.Signin + " " + File.ReadAllText(m.Copy) + " " + (m.Origin == m.Self) + " " + (entry[0] == null) + " " + string.Join(",", tasks.ToArray()),
-                "0 True True one True True /create");
-            Expect(s, "same build hands off", m.Plan(false).ToString(), "HandOff");
-            File.WriteAllText(m.Self, "two");
-            Expect(s, "newer build asks to update", m.Plan(false).ToString(), "Update");
-            AdminMode up = FakeAdmin(root, tasks, entry); up.Self = up.Copy;
-            Expect(s, "older elevated copy gives way", up.Plan(true).ToString(), "Stale");
-            Expect(s, "a cancelled update leaves the copy", m.Change(true, true) + " " + File.ReadAllText(m.Copy), "Nothing was changed. Windows did not get permission. one");
-            m.Enable(true);
-            Expect(s, "updated copy", File.ReadAllText(m.Copy) + " " + m.Plan(false) + " " + up.Plan(true), "two HandOff Run");
-            Expect(s, "sign-in off from the elevated copy", up.Enable(false) + " " + up.Signin + " " + (up.Origin == m.Self) + " " + File.ReadAllText(up.Copy), "0 False True two");
-            up.Enable(true);
-
-            up.Tasks = delegate(string a) { return a.StartsWith("/query") ? 0 : 1; };
-            Expect(s, "a task that stays keeps admin on", up.Disable() + " " + up.On + " " + (entry[0] == null), "7 True True");
-            up = FakeAdmin(root, tasks, entry); up.Self = up.Copy; tasks.Clear();
-            Expect(s, "admin off from the elevated copy", up.Disable() + " " + up.On + " " + (entry[0] == "\"" + m.Self + "\"") + " " + string.Join(",", tasks.ToArray()), "0 False True /query,/delete,later");
-            m.Enable(false);
-            File.WriteAllText(Path.Combine(m.Dir, "admin-S-1-5-21-9.txt"), "");
-            m.Disable();
-            Expect(s, "another user keeps the copy", File.Exists(m.Copy) + " " + m.On, "True False");
-            File.Delete(Path.Combine(m.Dir, "admin-S-1-5-21-9.txt"));
-            m.Enable(false); m.Disable();
-            Expect(s, "admin off removes everything", Directory.Exists(m.Dir).ToString(), "False");
-
-            // what gets opened
-            string opened = ""; Action<System.Diagnostics.ProcessStartInfo> direct = Launch.Direct; Action<string, string, string> shell = Launch.Shell; string folder = Launch.Folder;
-            try {
-                Launch.Direct = delegate(System.Diagnostics.ProcessStartInfo i) { opened += "direct " + i.FileName + " " + i.Arguments + ";"; };
-                Launch.Shell = delegate(string t, string a, string f) { opened += "shell " + t + " " + a + " " + f + ";"; };
-                Launch.Folder = "here";
-                Launch.Open("a", "b"); Launch.Raised = true; Launch.Open("c", "d \"e f\"");
-                Launch.Shell = delegate { throw new Exception("no desktop"); };
-                string failed = "opened"; try { Launch.Open("g", ""); } catch (Exception) { failed = "reported"; }
-                Expect(s, "elevated opens go through the shell only", opened + failed, "direct a b;shell c d \"e f\" here;reported");
-            } finally { Launch.Raised = false; Launch.Direct = direct; Launch.Shell = shell; Launch.Folder = folder; }
-            string made = Path.Combine(root, "as-user.txt"); AsUser.Do(true, delegate { File.WriteAllText(made, "x"); });
-            Expect(s, "writes with the user's rights", File.ReadAllText(made), "x");
-            try {
-                string got = Path.Combine(root, "shell.txt");
-                Launch.Desktop(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c echo \"a b\">shell.txt", root, 0);
-                for (int i = 0; i < 50 && (!File.Exists(got) || new FileInfo(got).Length == 0); i++) Thread.Sleep(100);
-                Thread.Sleep(200);
-                Expect(s, "the desktop opens it with its arguments and folder", File.Exists(got) ? File.ReadAllText(got).Trim() : "nothing", "\"a b\"");
-            } catch (Exception e) { Expect(s, "the desktop opens it with its arguments and folder", e.Message, "\"a b\""); }
-
-            // the command prompt that removes a copy still running
-            string left = Path.Combine(root, "later dir"), held = Path.Combine(left, "CornerTap.exe"); Directory.CreateDirectory(left);
-            using (FileStream h = new FileStream(held, FileMode.Create, FileAccess.Write, FileShare.None)) { AdminMode.DeleteLater(held, left); Thread.Sleep(1500); }
-            for (int i = 0; i < 80 && Directory.Exists(left); i++) Thread.Sleep(100);
-            Expect(s, "a held copy is removed once it is let go", Directory.Exists(left).ToString(), "False");
-
-            // the box
-            AdminMode was = AdminMode.Current;
-            try {
-                m = FakeAdmin(root, tasks, entry); entry[0] = null; AdminMode.Current = m;
-                using (SettingsForm f = new SettingsForm(new Config(), "", null, delegate { })) {
-                    CheckBox box = (CheckBox)f.Controls.Find("runadmin", true)[0], start = (CheckBox)f.Controls.Find("startup", true)[0];
-                    TableLayoutPanel side = (TableLayoutPanel)box.Parent; string said = "", restarts = "";
-                    f.Asker = delegate(MsgBox b) { said += "told;"; return DialogResult.OK; };
-                    f.Restart = delegate(bool on) { restarts += on + ";"; return null; };
-                    Expect(s, "administrator box is under the sign-in box", (side.GetRow(box) - side.GetRow(start)) + " " + box.Checked, "1 False");
-                    box.Checked = true;
-                    Expect(s, "cancelled prompt puts the box back", box.Checked + " " + said + restarts, "False told;");
-                    said = ""; Launch.Raised = true; box.Checked = true;
-                    Expect(s, "ticking sets up and restarts", box.Checked + " " + m.On + " " + said + restarts, "True True True;");
-                    restarts = ""; box.Checked = false;
-                    Expect(s, "unticking removes and restarts", box.Checked + " " + m.On + " " + said + restarts, "False False False;");
-                }
-            } finally { AdminMode.Current = was; Launch.Raised = false; }
-        } finally { try { Directory.Delete(root, true); } catch (Exception) { } }
-    }
     static void CheckSharedIni(StringBuilder s) {
         string root = Path.Combine(Path.GetTempPath(), "cornertap-shared-" + Guid.NewGuid().ToString("N")), exe = Path.Combine(root, "exe"), shared = Path.Combine(root, "shared");
         string beside = Path.Combine(exe, "CornerTap.ini"); Directory.CreateDirectory(exe);
@@ -5881,9 +5475,6 @@ class App : Form {
     }
     static void Check(string iniPath, string outPath) {
         StringBuilder s = new StringBuilder(); Config c = Config.Load(iniPath);
-        // No test reaches Task Scheduler, Program Files, the Run key or a UAC prompt.
-        AdminMode.Current = FakeAdmin(Path.Combine(Path.GetTempPath(), "CornerTap-check-none"), new List<string>(), new string[1]);
-        Launch.Raised = false;
         uint n = 0, sz = (uint)Marshal.SizeOf(typeof(RDL)); GetRawInputDeviceList(null, ref n, sz); RDL[] l = new RDL[n]; GetRawInputDeviceList(l, ref n, sz);
         foreach (RDL d in l) if (d.type == 2) { Pad p = new Pad(d.h); if (p.Valid) s.AppendLine("Trackpad: " + p.Info + ", up to " + Pad.MaxContacts + " fingers (0 = not told)"); }
         s.AppendLine("--- settings as loaded ---"); s.Append(c.Text()); s.AppendLine("--- tests ---");
@@ -5939,7 +5530,6 @@ class App : Form {
         CheckPicture(s);
         CheckRows(s);
         CheckMsg(s);
-        CheckAdmin(s);
         s.AppendLine(fails == 0 ? "ALL PASSED" : fails + " FAILED"); File.WriteAllText(outPath, s.ToString());
     }
     [DllImport("user32.dll", EntryPoint = "SendMessage")] static extern IntPtr Send(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -6012,7 +5602,7 @@ class App : Form {
             Expect(s, "it starts on 1 finger", ((RadioButton)get("fingers1")).Checked + " " + open(get("action-1-tap")) + " " + open(get("action-2-double")) + " " + Clipped.Shown(get("help")), "True True False False");
             ((RadioButton)get("fingers2")).Checked = true;
             Expect(s, "a tab shows its own rows and note", open(get("action-1-tap")) + " " + open(get("action-2-double")) + " " + open(get("action-2-hold")) + " " + Clipped.Shown(get("help")), "False True True True");
-            Expect(s, "the closed box names the action", box(get, "2-double").Shows + "|" + box(get, "1-tap").Shows, "A|Nothing");
+            Expect(s, "the closed box names the action", box(get, "2-double").Shows + "|" + box(get, "1-tap").Shows, "A|Default");
             Expect(s, "Edit is for what the list does not have", Clipped.Shown(get("edit-2-double")) + " " + Clipped.Shown(get("edit-2-tap")) + " " + Clipped.Shown(get("edit-1-tap")), "True True False");
             DarkCombo hold = box(get, "1-hold");
             Expect(s, "mouse holds are for holds only", hold.Items.Contains("Hold left button") + " " + box(get, "1-tap").Items.Contains("Hold left button") + " " + hold.Items[hold.Items.Count - 1], "True False Screenshot");
@@ -6040,8 +5630,20 @@ class App : Form {
             Expect(s, "a preset sets the gesture", has(f, "1-tap") + " " + get("save").Enabled + " " + (get("gesture-1-tap").Parent == row) + " " + Clipped.Shown(get("edit-1-tap")), "Key LButton True True False");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
-            ((RadioButton)get("fingers2")).Checked = true; pick(box(get, "2-double"), "Nothing");
-            Expect(s, "Nothing removes, and the row stays", has(f, "2-double") + " " + get("save").Enabled + " " + open(get("action-2-double")) + " " + get("fingers2").Text, "none True True 2 fingers (1)");
+            ((RadioButton)get("fingers2")).Checked = true; pick(box(get, "2-double"), "Default");
+            Expect(s, "Default removes, and the row stays", has(f, "2-double") + " " + get("save").Enabled + " " + open(get("action-2-double")) + " " + get("fingers2").Text, "none True True 2 fingers (1)");
+        });
+        with(delegate(SettingsForm f, Func<string, Control> get) {
+            string lacking = "";
+            for (int n = 1; n <= 4; n++) foreach (GestureDef g in GestureDef.All) if (GestureDef.Fits(g.Kind, n)) {
+                DarkCombo any = box(get, n + "-" + g.Name); if ((string)any.Items[0] != "Default" || (string)any.Items[1] != "Nothing") lacking += n + "-" + g.Name + " ";
+            }
+            Expect(s, "every row offers Default, then Nothing", lacking, "");
+            ((RadioButton)get("fingers2")).Checked = true;
+            foreach (string id in new string[] { "2-double", "2-hold" }) {
+                DarkCombo d = box(get, id); pick(d, "Nothing");
+                Expect(s, "Nothing is stored for " + id + " and has no Edit button", has(f, id).Trim() + " " + d.Shows + " " + d.SelectedItem + " " + get("save").Enabled + " " + Clipped.Shown(get("edit-" + id)), "Nothing Nothing Nothing True False");
+            }
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             pick(box(get, "1-hold"), "Hold right button");
@@ -6051,7 +5653,7 @@ class App : Form {
             string started = ""; f.Editor = delegate(ActionDialog d) { ComboBox types = (ComboBox)d.Controls.Find("type", true)[0]; started = types.GetItemText(types.SelectedItem); return DialogResult.Cancel; };
             DarkCombo d1 = box(get, "1-tap"); pick(d1, "Toggle...");
             Expect(s, "the editor opens on the picked type", started.StartsWith("Toggle").ToString(), "True");
-            Expect(s, "cancel changes nothing", has(f, "1-tap") + " " + get("save").Enabled + " " + d1.SelectedItem, "none False Nothing");
+            Expect(s, "cancel changes nothing", has(f, "1-tap") + " " + get("save").Enabled + " " + d1.SelectedItem, "none False Default");
             f.Editor = delegate(ActionDialog d) { return DialogResult.Cancel; };
             typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(get("edit-2-tap"), new object[] { EventArgs.Empty });
             Expect(s, "cancelling Edit changes nothing", has(f, "2-tap") + " " + get("save").Enabled, "Key Ctrl+F24 False");
@@ -6070,7 +5672,7 @@ class App : Form {
             Expect(s, "a tab warns for a set gesture Windows has, not for an unset one", (two.Image != null) + " " + f.tip.GetToolTip(two) + " " + (three.Image == null) + " " + f.tip.GetToolTip(three).Length, "True Two fingers, tap: Set by Windows\nTwo fingers, double tap: Set by Windows True 0");
             f.Read = Only(); f.Warn();
             Expect(s, "the tab's warning goes with the row's", (two.Image == null) + " " + f.tip.GetToolTip(two).Length, "True 0");
-            Expect(s, "a row is usable again once Windows lets go", free.Enabled + " " + free.SelectedItem + " " + Clipped.Shown(get("windows-3-tap")) + " " + f.tip.GetToolTip(free).Length, "True Nothing False 0");
+            Expect(s, "a row is usable again once Windows lets go", free.Enabled + " " + free.SelectedItem + " " + Clipped.Shown(get("windows-3-tap")) + " " + f.tip.GetToolTip(free).Length, "True Default False 0");
         });
         with(delegate(SettingsForm f, Func<string, Control> get) {
             ((RadioButton)get("fingers2")).Checked = true; f.Read = Only("PanEnabled"); f.Warn();
@@ -6088,8 +5690,8 @@ class App : Form {
             Expect(s, "an overridden row says Windows also uses it", f.tip.GetToolTip(one), "Windows also uses this gesture.");
             pick(one, "Copy");
             Expect(s, "an overridden row works as normal", has(f, "1-tap").StartsWith("Key") + " " + f.Selected.Override.Contains("1-tap"), "True True");
-            pick(one, "Nothing");
-            Expect(s, "Nothing removes the override", has(f, "1-tap") + " " + f.Selected.Override.Count + " " + one.Enabled + " " + Clipped.Shown(over), "none 0 False True");
+            pick(one, "Default");
+            Expect(s, "Default removes the override", has(f, "1-tap") + " " + f.Selected.Override.Count + " " + one.Enabled + " " + Clipped.Shown(over), "none 0 False True");
         });
         // The warning's three answers, and Undo.
         with(delegate(SettingsForm f, Func<string, Control> get) {
@@ -7238,6 +6840,8 @@ class App : Form {
         c = Panes(Pane(1, 1000, "2-up")); Profile app = new Profile(); app.Zones.Add(Pane(1, 2000, "2-up")); c.Profiles.Insert(0, app);
         begin(.4f, .75f); move(.4f, .5f); got = wheel(); ok = delegate(Profile p) { return p != app; }; begin(.4f, .75f); move(.4f, .5f); ok = delegate { return true; };
         Expect(s, "an app profile is asked before Default", got + " / " + wheel(), "-500 0 / -250 0");
+        app.Zones[0].Act["2-up"] = Made(DeedType.Nothing, ""); begin(.4f, .75f); move(.4f, .5f);
+        Expect(s, "Nothing stops a lower profile's scroll", wheel() + " " + q.Used, "0 0 False");
         got = "";
         foreach (string acts in new string[] { "2-up", "2-up 2-downleft=x", "2-up 2-upleft=x", "2-up 2-upright=x" }) {
             c = Panes(Pane(1, 1000, acts)); begin(.4f, .5f); move(.4f, .48f); got += (v != 0) + " "; move(.4f, .46f); got += (v != 0) + ", ";
@@ -7333,6 +6937,11 @@ class App : Form {
             ((ComboBox)e.Controls.Find("fingers", true)[0]).SelectedIndex = 1; seen += " / " + state();
             gesture.SelectedIndex = gesture.Items.IndexOf("Tap"); seen += " / " + state();
             Expect(s, "a mouse hold needs a hold gesture", seen, "1-tap False True / 1-hold True False / 2-hold True False / 2-tap False True");
+        }
+        Zone idle = new Zone(); idle.Act["1-tap"] = Made(DeedType.Nothing, "");
+        using (ActionDialog e = new ActionDialog(idle, "1-tap", Only())) {
+            ComboBox types = (ComboBox)e.Controls.Find("type", true)[0];
+            Expect(s, "the editor takes a Nothing action and does not offer it", types.Items.Contains("Nothing") + " " + e.Entered().Type, "False Key");
         }
         Zone held = new Zone(); held.Act["1-hold"] = Made(DeedType.HoldButton, "middle");
         using (ActionDialog e = new ActionDialog(held, "1-hold", Only()))
@@ -7438,12 +7047,11 @@ class App : Form {
             SettingsForm second = new SettingsForm(c, ini, null, delegate { }); second.Page(true); Shot(second, Path.Combine(dir, "shot3.png"));
             Shot(new AppPicker("firefox; gimp", Procs("firefox", "Inbox - Gmail - Mozilla Firefox", "notepad", "Untitled - Notepad", "explorer", "Downloads"), c), Path.Combine(dir, "shot4.png")); return;
         }
-        if (arg == "--admin") { // the elevated helper; its exit code says how it went
-            try { Environment.ExitCode = AdminMode.Current.Helper(a, Launch.Raised); } catch (Exception) { Environment.ExitCode = 1; }
-            return;
-        }
-        if (!Claim()) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
-        try {
+        Mutex single = null; bool first = false;
+        try { single = new Mutex(true, "CornerTapSingleInstance", out first); }
+        catch (UnauthorizedAccessException) { } // one run as administrator holds it
+        using (single) {
+            if (!first) { Msg.Show(null, "CornerTap is already running. Look for its icon near the clock.", "CornerTap", MessageBoxButtons.OK); return; }
             // A held button is let go however the app fails. Set before the first form is made.
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) {
                 LetGoHeld("error");
@@ -7452,22 +7060,8 @@ class App : Form {
             };
             AppDomain.CurrentDomain.UnhandledException += delegate { LetGoHeld("crash"); KeySender.Flush(1000); };
             AppDomain.CurrentDomain.ProcessExit += delegate { LetGoHeld("process exit"); KeySender.Flush(1000); };
-            try {
-                string shared = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap");
-                AsUser.Do(delegate { ini = SharedIni(dir, shared); });
-                AdminMode mode = AdminMode.Current;
-                if (arg == "--settings" && mode.On && !Launch.Raised) AsUser.Do(delegate { File.WriteAllText(Reopen(ini), ""); }); // the task takes no arguments
-                string note; if (!Arrive(mode, out note)) return;
-                if (Launch.Raised) { // what it opens starts where the user's own CornerTap would
-                    string origin = mode.On ? mode.Origin : Application.ExecutablePath;
-                    Launch.Folder = origin != null && Directory.Exists(Path.GetDirectoryName(origin)) ? Path.GetDirectoryName(origin) : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                }
-                bool reopen = File.Exists(Reopen(ini)); if (reopen) AsUser.Do(delegate { File.Delete(Reopen(ini)); });
-                App f = new App(ini); if (arg == "--settings" || reopen || !File.Exists(ini)) f.ShowSettings();
-                if (note != null) f.Note(note);
-                Application.Run(); GC.KeepAlive(f);
-            }
+            try { ini = SharedIni(dir, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CornerTap")); App f = new App(ini); if (arg == "--settings" || !File.Exists(ini)) f.ShowSettings(); Application.Run(); GC.KeepAlive(f); }
             catch (Exception x) { LetGoHeld("error"); Msg.Show(null, x.Message, "CornerTap", MessageBoxButtons.OK); }
-        } finally { Unclaim(); }
+        }
     }
 }
