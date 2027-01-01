@@ -677,6 +677,12 @@ static class Front {
     static IntPtr lastH; static uint lastPid; static string lastName = "";
     static readonly uint Me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
     public static IntPtr Window { get { return GetForegroundWindow(); } }
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint which);
+    // A window with an owner, from the same program. Not always owned by from: Excel owns Paste Special with a hidden window.
+    public static bool DialogOf(IntPtr h, IntPtr from) {
+        uint a, b; GetWindowThreadProcessId(h, out a); GetWindowThreadProcessId(from, out b);
+        return a != 0 && a == b && GetWindow(h, 4) != IntPtr.Zero; // 4: GW_OWNER
+    }
     public static bool Mine { get { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid == Me; } } // CornerTap is in front
     public static bool Active(Profile p) {
         IntPtr h = GetForegroundWindow(); uint pid; GetWindowThreadProcessId(h, out pid);
@@ -773,10 +779,11 @@ class GestureLog {
 }
 
 // Runs everything but a gesture's plain key, one action at a time on its own thread. It stops if the
-// front window changes. No Windows calls of its own, so it can be self-tested.
+// front window changes to one that is neither that window nor a dialog of the same program. No Windows calls of its own,
+// so it can be self-tested.
 class Runner {
     public const int BetweenMs = 30; const int SliceMs = 50; // a long pause is slept in slices, so Stop is quick
-    public Func<IntPtr> Window; public Action<string, Point> Keys; public Action<string> Chunk;
+    public Func<IntPtr> Window; public Func<IntPtr, IntPtr, bool> Dialog; public Action<string, Point> Keys; public Action<string> Chunk; // Dialog(h, from): h is a dialog of from's program
     public Func<string, string, bool> Open; public Action<int> Sleep; // Open gets target and arguments; false if it failed
     Dictionary<Deed, int> sides = new Dictionary<Deed, int>(); // the next side of each toggle, by object
     volatile bool busy, stop;
@@ -800,6 +807,8 @@ class Runner {
     public bool Busy { get { return busy; } }
     public void Stop() { stop = true; }
     public void Forget() { sides.Clear(); } // toggles start at First again
+    // Still in the window the action is for, or in a dialog of its program.
+    bool Here() { IntPtr now = Window(); return now == win || now != IntPtr.Zero && Dialog(now, win); }
     // False if the rest is to be left out.
     bool Do(Deed d) {
         if (d.Type == DeedType.Steps) {
@@ -811,7 +820,7 @@ class Runner {
         }
         if (stop) return false;
         if (adopt && (d.Type == DeedType.Key || d.Type == DeedType.Text)) { win = Window(); adopt = false; }
-        if (!adopt && Window() != win) return false;
+        if (!adopt && !Here()) return false;
         switch (d.Type) {
             case DeedType.Key: Keys(d.Value, at); return true;
             case DeedType.Pause: Wait(d.Wait); return !stop;
@@ -820,12 +829,13 @@ class Runner {
                 adopt = true; return true;
             case DeedType.Text:
                 List<string> parts = KeySender.Chunks(d.Value);
+                IntPtr typing = Window(); // one text stays in one window, even a dialog popping up stops it
                 for (int i = 0; i < parts.Count; i++) {
-                    if (i > 0 && (stop || Window() != win)) return false;
+                    if (i > 0 && (stop || Window() != typing)) return false;
                     Chunk(parts[i]);
                 }
                 if (!d.Enter) return true;
-                if (stop || Window() != win) return false;
+                if (stop || Window() != typing) return false;
                 Keys("Enter", at); return true;
             default: return false;
         }
@@ -4201,7 +4211,7 @@ class App : Form {
             }
         };
         seq.Cfg = cfg; seq.Ok = active; seq.Run = Ran; seq.Send = SendClick;
-        runner.Window = delegate { return Front.Window; }; runner.Chunk = KeySender.Type; runner.Open = OpenTarget; runner.Sleep = Thread.Sleep;
+        runner.Window = delegate { return Front.Window; }; runner.Dialog = Front.DialogOf; runner.Chunk = KeySender.Type; runner.Open = OpenTarget; runner.Sleep = Thread.Sleep;
         runner.Keys = delegate(string keys, Point p) { if (KeySender.Clicks(keys)) SendAt(p, keys); else KeySender.Send(keys); };
         on.CheckedChanged += delegate { if (!on.Checked) { LetGoHeld("switched off"); ClosePopup(); runner.Stop(); seq.Cancel(); } };
         timer.Interval = 15; timer.Tick += delegate { try { Waits(); } catch (Exception) { } };
@@ -5061,6 +5071,7 @@ class App : Form {
         public bool Opens = true; public int Slept; public Action<string> Then = delegate { };
         public Fake() {
             R.Window = delegate { return Front; };
+            R.Dialog = delegate(IntPtr h, IntPtr from) { return h == new IntPtr(20) && from == new IntPtr(1); }; // 20 is a dialog of window 1's program
             R.Keys = delegate(string k, Point p) { Note("key " + k + "@" + p.X + "," + p.Y); };
             R.Chunk = delegate(string t) { Note("text " + t); };
             R.Open = delegate(string t, string a) { Note("open " + t + (a.Length > 0 ? " [" + a + "]" : "")); return Opens; };
@@ -5092,6 +5103,10 @@ class App : Form {
         Expect(s, "a window switch stops long text", f.Do(Made(DeedType.Text, long1)), "text " + a31 + ";");
         Deed entered = Made(DeedType.Text, "t"); entered.Enter = true; f.Front = new IntPtr(1);
         Expect(s, "a window switch stops the final Enter", f.Do(entered), "text t;");
+        f.Front = new IntPtr(1); f.Then = delegate(string w) { if (w == "key a@3,4") f.Front = new IntPtr(20); };
+        Expect(s, "steps go on into the window's dialog", f.Do(steps), "key a@3,4;text t;key LButton@3,4;");
+        f.Front = new IntPtr(1); f.Then = delegate(string w) { f.Front = new IntPtr(20); };
+        Expect(s, "a dialog popping up stops long text", f.Do(Made(DeedType.Text, long1)), "text " + a31 + ";");
 
         Deed open = Made(DeedType.Open, "%SystemRoot%\\x.exe"); open.Args = "%SystemRoot%";
         string root = Environment.GetEnvironmentVariable("SystemRoot");

@@ -254,7 +254,7 @@ Settings saved by an earlier version are converted so that the same profiles kee
 - **Administrator windows:** Windows blocks typing into windows that run as administrator. It also blocks scrolling them, unless CornerTap runs as administrator too. A held mouse button may not reach them either. After a drag there, the release may stay pending, and new holds are refused until another window is in front.
 - **Ending CornerTap from Task Manager:** while it holds a mouse button, this can leave the button down. Click that button to clear it.
 - **Toggles:** CornerTap only remembers what it did last, so a toggle can get out of step with the app.
-- **Steps:** they stop when the active window changes, including when a step such as Alt+Tab changes it.
+- **Steps:** they stop when you leave the window they started in, including when a step such as Alt+Tab does. They carry on into a dialog of the same program, such as Excel's Paste Special.
 - **Slow programs:** after opening one, you may need a longer pause before the next step.
 - **New lines in typed text:** they are sent as Shift+Enter, which doesn't send the message in most chat apps.
 - **Taps:** clicks are blocked for half a second after a zone tap, so the tap doesn't also click. This includes clicks from a mouse.
