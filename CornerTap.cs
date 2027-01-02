@@ -1511,14 +1511,17 @@ class PadView : Control {
         int h, i = Find(p, out h); if (i < 0) return;
         again = left && i == Sel; moved = false;
         if (i != Sel) Pick(i);
-        drag = left ? h : 0; from = pressed = p; orig = Zones[i].Clone(); Invalidate(); // other buttons only pick
+        Drop(); drag = left ? h : 0; from = pressed = p; orig = Zones[i].Clone(); Invalidate(); // other buttons only pick
     }
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); Up(); }
     // Another window can take the mouse mid-drag, and then no button-up comes.
-    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); drag = 0; }
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); Drop(); }
+    // A drag only redraws the picture as it goes; Edited, which refreshes the whole window, waits for its end.
+    bool unreported;
+    void Drop() { drag = 0; if (!unreported) return; unreported = false; Changed(); }
     // A click without a drag on the chosen zone goes on to the next zone under the pointer, or picks it again.
     internal void Up() {
-        bool next = drag != 0 && again && !moved; drag = 0;
+        bool next = drag != 0 && again && !moved; Drop();
         if (!next || !Chosen) return;
         for (int n = 1; n <= Zones.Count; n++) { int i = (Sel + n) % Zones.Count; if (Box(Zones[i]).Contains(pressed)) { Pick(i); return; } }
     }
@@ -1549,7 +1552,7 @@ class PadView : Control {
         if (!moved && Math.Abs(p.X - from.X) <= SystemInformation.DragSize.Width / 2 && Math.Abs(p.Y - from.Y) <= SystemInformation.DragSize.Height / 2) return;
         moved = true;
         Shift(Zones[Sel], orig, drag, (p.X - from.X) / (float)Width, (p.Y - from.Y) / (float)Height);
-        Changed();
+        unreported = true; Describe(); Invalidate();
     }
     static bool Ours(Keys data) {
         Keys key = data & Keys.KeyCode;
@@ -3186,7 +3189,7 @@ class Opening : Form {
 class SettingsForm : Form, IThemed {
     public static readonly Font UiFont = new Font("Segoe UI", 9f);
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Fresh = "New profile";
-    static Size kept; internal static bool big; // the window as it was last closed, until the app exits
+    static Size kept; internal static bool big = true; // the window as it was last closed, until the app exits; maximized at first
     Size fitted; // the working area MinimumSize was made for
     internal Func<string, object> Read = Conflicts.Read;
     internal int Updated { get; set; } // rows drawn again, for --check
@@ -3204,7 +3207,7 @@ class SettingsForm : Form, IThemed {
     internal Action Touchpad = OpenTouchpad; // the warning's way to Windows; --check gives its own
     internal const string OverrideWarning = "Adding a custom gesture action to a gesture controlled by Windows could cause this gesture and other similar gesture actions to not function as desired. It is recommended that you disable Windows' control of this gesture in Windows touchpad settings before proceeding.";
     TableLayoutPanel main, zoneside, empty, gesturearea; Label emptytext, apps = new Label(); bool renaming; string oldName; bool dirtyBefore; string zoneTip = "";
-    const int PadLeast = 160, PadMost = 340, RowsLeast = 112; // the picture's heights at 100%, and what of the rows stays in view: a column's title and three rows
+    const int PadLeast = 160, PadMost = 340, RowsLeast = 112; // the picture's least height at 100%, what it takes before the rows take a share, and the least of the rows: a column's title and three rows
     PadView view = new PadView(); WrapLabel live, last, lastname; Label warning; CheckBox startup = new CheckBox(), logon = new CheckBox();
     Stack activates = new Stack("activates"); Profile front; // what the last touch would run, and the profile then in front
     internal Func<Profile, bool> InFront = Front.Active;
@@ -3603,9 +3606,10 @@ class SettingsForm : Form, IThemed {
     int RowsHigh() {
         return Clipped.Shown(gesturearea) ? gesturearea.Margin.Vertical + Tall(gesturearea.Controls["gesturescaption"]) + Tall(tabstrip) + rows.Margin.Vertical + (int)(RowsLeast * k) : 0;
     }
-    // The picture is as high as its shape allows. It gives up height for the least of the rows, but not under its own least.
+    // The picture is as high as its shape allows: up to PadMost, and in a tall window 60% of what the fixed parts leave. It gives
+    // up height for the least of the rows, but not under its own least.
     void FitPad() {
-        int h = Math.Min(main.ClientSize.Height - Around() - RowsHigh(),Math.Min((int)(PadMost * k), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
+        int free = main.ClientSize.Height - Around(), h = Math.Min(free - RowsHigh(), Math.Min(Math.Max((int)(PadMost * k), free * 3 / 5), (main.ClientSize.Width - main.Padding.Horizontal - ListWide() - ListGap()) * 328 / 560));
         float high = Math.Max((int)(PadLeast * k), h) + host.Margin.Vertical;
         if (main.RowStyles[2].Height != high) main.RowStyles[2].Height = high;
     }
@@ -3733,6 +3737,8 @@ class SettingsForm : Form, IThemed {
     internal static void OpenTouchpad() { try { System.Diagnostics.Process.Start("ms-settings:devices-touchpad"); } catch (Exception) { } }
     // Runs again on activation, so a change made in Windows settings shows on the way back.
     protected override void OnActivated(EventArgs e) { base.OnActivated(e); Warn(); }
+    // Minimized there is no client area, and a layout at that size is not undone on the way back.
+    protected override void OnLayout(LayoutEventArgs e) { if (WindowState != FormWindowState.Minimized) base.OnLayout(e); }
     internal void Warn() {
         HashSet<string> taken = Conflicts.Taken(Read); cfg.Locked = taken.Contains; // for the live line
         // The banner is about the open finger tab only.
@@ -5571,6 +5577,8 @@ class App : Form {
         CheckSequencer(s);
         CheckOpening(s);
         CheckLog(s, outPath);
+        Expect(s, "the settings window opens maximized until it is made smaller", SettingsForm.big.ToString(), "True");
+        CheckMinimized(s);
         CheckQuiet(s);
         CheckButtonHold(s);
         CheckDragMove(s);
@@ -5885,6 +5893,22 @@ class App : Form {
         Pad.MaxContacts = contacts;
     }
     // The picture's keys and clicks, its marks, the empty states, renaming and its least height.
+    // A real window, off the screen: only such a one loses its client area when minimized.
+    static void CheckMinimized(StringBuilder s) {
+        Config c = new Config(); Profile p = new Profile(); Zone z = new Zone(); z.Name = "Zone 1"; z.R = z.B = .5f;
+        z.Act["1-tap"] = Deed.Key("LWin"); p.Zones.Add(z); c.Profiles.Add(p);
+        bool was = SettingsForm.big; SettingsForm.big = false;
+        using (SettingsForm f = new SettingsForm(c, "", null, delegate { })) {
+            f.Read = delegate(string n) { return 1; };
+            f.StartPosition = FormStartPosition.Manual; f.Location = new Point(-20000, 0); f.ShowInTaskbar = false;
+            f.Show(); Application.DoEvents(); f.Warn(); Application.DoEvents();
+            Func<string> sizes = delegate { return f.Controls.Find("banner", true)[0].Height + " " + f.Controls.Find("pad", true)[0].Size; };
+            string before = sizes();
+            f.WindowState = FormWindowState.Minimized; Application.DoEvents(); f.Warn(); f.WindowState = FormWindowState.Normal; Application.DoEvents();
+            Expect(s, "minimizing and coming back leaves the layout as it was", sizes(), before);
+        }
+        SettingsForm.big = was;
+    }
     static void CheckPicture(StringBuilder s) {
         using (PadView pad = new PadView()) {
             pad.Size = new Size(561, 329);
@@ -5918,6 +5942,14 @@ class App : Form {
             typeof(Control).GetMethod("OnMouseCaptureChanged", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(pad, new object[] { EventArgs.Empty });
             pad.MoveTo(new Point(both.X + 56, both.Y)); pad.Up();
             Expect(s, "a lost mouse capture ends the drag", at(a) + " " + edited, "30 20 70 60 0");
+            // The settings refresh is slow: it waits for the end of a drag.
+            pad.Sel = 0;
+            edited = 0; pad.Down(both, true); pad.MoveTo(new Point(both.X + 56, both.Y)); pad.MoveTo(new Point(both.X + 28, both.Y));
+            seen = edited + " " + at(a); pad.Up();
+            Expect(s, "a drag reports its change once, when it ends", seen + " " + edited, "0 35 20 75 60 1");
+            edited = 0; pad.Down(both, true); pad.MoveTo(new Point(both.X - 28, both.Y));
+            typeof(Control).GetMethod("OnMouseCaptureChanged", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(pad, new object[] { EventArgs.Empty });
+            Expect(s, "a drag cut short still reports its change", at(a) + " " + edited, "30 20 70 60 1");
         }
         Config kept = new Config(); Profile one1 = new Profile(); Zone zone = new Zone(); zone.Name = "Z"; zone.R = zone.B = .5f; one1.Zones.Add(zone); kept.Profiles.Add(one1);
         using (SettingsForm f = new SettingsForm(kept, "", null, delegate { }))
@@ -5999,6 +6031,9 @@ class App : Form {
             f.Read = delegate(string n) { return 1; }; f.Warn();
             Resized(f, new Size((int)(1200 * k), (int)(800 * k)));
             Expect(s, "at the default size the picture is large and the rows scroll", Clipped.Shown(one("banner")) + " " + (pic.Height >= (int)(300 * k) && pic.Height <= (int)(340 * k)) + " " + (area.Height >= (int)(112 * k) - 1) + " " + area.VerticalScroll.Visible + " " + page.VerticalScroll.Visible, "True True True True False");
+            Resized(f, new Size((int)(1900 * k), (int)(1200 * k)));
+            Expect(s, "in a large window the picture grows and the rows keep room", (pic.Height > (int)(500 * k)) + " " + (area.Height > (int)(250 * k)), "True True");
+            Resized(f, new Size((int)(1200 * k), (int)(800 * k)));
             ((RadioButton)one("fingers3")).Checked = true;
             Func<string> row = delegate { return Clipped.Shown(one("action-3-tap")) + " " + Clipped.Shown(one("windowsdoes-3-tap")) + " " + one("windowsdoes-3-tap").Text; };
             Expect(s, "a gesture Windows has says what Windows does", row() + " " + Clipped.Shown(one("windows-3-tap")), "False True Search True");
